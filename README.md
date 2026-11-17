@@ -10,7 +10,7 @@
 > **The browser built from scratch for autonomous AI agents, not human eyes.**  
 > **No Chromium. No Playwright. No Puppeteer. No Selenium. No CDP.**
 
-DOSH is a standalone agent browser engineered from the ground up: an owned HTTP/2 transport, our own DOM event model (`minidom.js`), an agent-tuned V8 engine (`doshgentv8`), an LLM-native action compiler, and an in-memory control plane (DOSH Control Protocol).
+DOSH is a standalone agent browser engineered from the ground up: an owned HTTP/2 transport, our own DOM event model (`minidom.js`), an agent-tuned V8 engine (`doshgentv8`) {note: the project is still using the original V8 developed by google llc the DoshgentV8 is underdevelopment}, an LLM-native action compiler, and an in-memory control plane (DOSH Control Protocol).
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
