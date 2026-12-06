@@ -51,9 +51,16 @@ doshgentv8-core 51/51 on the from-source engine, boot 15.5ms vs QuickJS
 see the build_native.sh header; they un-blocked xcodebuild-free version
 lookup, SDK 27.2 arm64e.x1 tbds that lld<24 cannot parse, and the macOS 27
 ld64 mis-aligned LINKEDIT). The 15.9 tree in `doshgentv8/base/` remains the
-next rebase target; the stock prebuilt crate is still the DEFAULT link until
-the from-source artifact is adopted as the shipped engine. Both engines run
-the same `minidom.js` unchanged. See `doshgentv8/README.md` for the fork plan.
+next rebase target. ADOPTION IS WIRED (2026-12-06): the root workspace
+carries the same `[patch.crates-io]`, so `V8_FROM_SOURCE=1` builds THE
+PRODUCT (`dosh`) against the from-source fork — VERIFIED end-to-end: the
+74 MB release binary browses (live example.com fetch, JS eval, ACD
+projection) on the fork, dosh-browser-core 365/365 and doshgentv8-core 51/51
+run against the from-source build, Python 1381/1381 on the fork .so.
+Without `V8_FROM_SOURCE=1` the vendored build.rs fetches the stock prebuilt
+(rusty_v8's documented contract — the default stays fast; the fork build
+is the documented invocation). Both engines run the same `minidom.js`
+unchanged. See `doshgentv8/README.md` for the fork plan.
 
 If a page cannot be handled this way, the answer is to *implement more of the
 engine*, not to reach for a browser binary. A capability gap is a bug report

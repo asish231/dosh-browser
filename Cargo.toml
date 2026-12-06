@@ -12,3 +12,16 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+
+# Branch B ADOPTION (2026-12-06): the Rust product (dosh) compiles OUR
+# patched V8 tree from source when V8_FROM_SOURCE=1 — the same vendored
+# fork the engine workspace uses (host clock, seeded RNG, capability
+# gates, isolate fuel as real C++ patches). Without V8_FROM_SOURCE the
+# vendored build.rs fetches the stock prebuilt binary (the documented
+# default until adoption is complete).
+# Working invocation (CLT-only machines):
+#   V8_FROM_SOURCE=1 GN_ARGS="v8_enable_temporal_support=false" \
+#   SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk \
+#   cargo build --release --bin dosh
+[patch.crates-io]
+v8 = { path = "doshgentv8/vendor/v8" }
