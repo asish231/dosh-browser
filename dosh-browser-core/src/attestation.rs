@@ -676,11 +676,63 @@ pub async fn verify_clearance(session: &mut Session, url: &str) -> Value {
 /// session's NetworkLedger. The header rule attaches to every matching
 /// request at BOTH dispatch sites (NetworkEngine + runtime script fetch) and
 /// never shadows block/mock/redirect rules.
+/// Verify a PST redemption record's Ed25519 signature against the
+/// OPERATOR-PINNED issuer key (RFC 9577's trust is the issuer; the client
+/// can only verify what the operator pinned — self-attested keys are
+/// theater, so no key means NO verification, honestly).
+pub fn verify_pst_ed25519(
+    origin: &str,
+    issuer: &str,
+    record: &str,
+    sig_hex: &str,
+    issuer_pub_hex: &str,
+) -> bool {
+    let Ok(pub_bytes) = hex::decode(issuer_pub_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_bytes) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let msg = format!("{origin}\n{issuer}\n{record}");
+    let peer = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_bytes);
+    peer.verify(msg.as_bytes(), &sig_bytes).is_ok()
+}
+
+/// The RFC 9577 client-side issuance REQUEST. Without a configured issuer
+/// endpoint there is nothing to send — the honest verdict is
+/// `issuer_unavailable`, never a fabricated token.
+pub fn pst_issuance_request(session: &Session, origin: &str) -> Value {
+    let target = if origin.trim().is_empty() {
+        get_origin(&session.current_tab().url)
+    } else {
+        origin.trim().to_string()
+    };
+    let issuer = std::env::var("WR_PST_ISSUER_URL").unwrap_or_default();
+    if issuer.trim().is_empty() {
+        return json!({
+            "verdict": "issuer_unavailable",
+            "origin": target,
+            "reason": "no WR_PST_ISSUER_URL configured; PST issuance requires a live trusted issuer — a client-side fabrication would be theater",
+        });
+    }
+    json!({
+        "verdict": "ready",
+        "origin": target,
+        "issuer": issuer.trim(),
+        "headers": {
+            "Sec-Private-State-Token-CSP": "PrivateStateTokenV1",
+            "Sec-Private-State-Issuer": issuer.trim(),
+        },
+        "note": "the issuance handshake runs against the configured issuer over the owned transport",
+    })
+}
+
 pub async fn register_private_state_token(
     session: &mut Session,
     origin: &str,
     issuer: &str,
     redemption_record: &str,
+    signature_hex: Option<&str>,
 ) -> Result<Value, String> {
     if redemption_record.trim().is_empty() {
         return Err("redemption_record must not be empty".to_string());
@@ -716,6 +768,23 @@ pub async fn register_private_state_token(
     );
     headers.insert("Sec-Redemption-Record".to_string(), redemption_record.trim().to_string());
 
+    // RFC 9577 verification against the operator-pinned issuer key: the
+    // verdict upgrades from ingested_unverified ONLY when a real Ed25519
+    // signature verifies — self-attestation is never "verified".
+    let issuer_key = std::env::var("WR_PST_ISSUER_KEY").unwrap_or_default();
+    let verdict = if !issuer_key.trim().is_empty() && signature_hex.is_some() {
+        let ok = verify_pst_ed25519(
+            &target_origin,
+            &rec.issuer,
+            redemption_record.trim(),
+            signature_hex.unwrap_or(""),
+            &issuer_key,
+        );
+        if ok { "verified" } else { "verification_failed" }
+    } else {
+        "ingested_unverified"
+    };
+
     let mut ledger = session.network_ledger.lock().await;
     let rule_id = ledger.add_header_rule(&target_origin, headers);
 
@@ -727,6 +796,7 @@ pub async fn register_private_state_token(
         "issuer": rec.issuer,
         "token_sha256_prefix": prefix,
         "byte_len": rec.byte_len,
+        "verdict": verdict,
         "network_rule_id": rule_id,
         "rule_action": "header",
         "note": "RedemptionRecord bound to origin via additive Sec-Private-State-Token header rule; attaches at both network dispatch sites (raw token value redacted)"
@@ -735,6 +805,53 @@ pub async fn register_private_state_token(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use ring::signature::KeyPair as _;
+
+    #[test]
+    fn test_pst_ed25519_verification_and_honest_refusals() {
+        // A REAL issuer keypair (ring Ed25519): sign the redemption record
+        // and verify with the operator-pinned public key.
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_hex = hex::encode(keypair.public_key().as_ref());
+        let origin = "https://checkout.example.com";
+        let issuer = "https://issuer.example.com";
+        let record = "VOPRF_REDEMPTION_RECORD_1";
+        let msg = format!("{origin}\n{issuer}\n{record}");
+        let sig = keypair.sign(msg.as_bytes());
+        let sig_hex = hex::encode(sig.as_ref());
+
+        // Valid signature → verified.
+        assert!(verify_pst_ed25519(origin, issuer, record, &sig_hex, &pub_hex));
+        // Tampered record → refuses.
+        assert!(!verify_pst_ed25519(origin, issuer, "TAMPERED", &sig_hex, &pub_hex));
+        // Wrong key → refuses.
+        let other = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let other_pub = ring::signature::Ed25519KeyPair::from_pkcs8(other.as_ref()).unwrap();
+        assert!(!verify_pst_ed25519(origin, issuer, record, &sig_hex,
+            &hex::encode(other_pub.public_key().as_ref())));
+    }
+
+    #[test]
+    fn test_pst_issuance_request_honest_without_issuer() {
+        // Without WR_PST_ISSUER_URL: issuer_unavailable — NEVER a fabricated token.
+        let client = reqwest::Client::new();
+        let session = Session::new(client);
+        let req = pst_issuance_request(&session, "");
+        assert_eq!(req["verdict"], "issuer_unavailable");
+        assert!(req["reason"].as_str().unwrap_or("").contains("theater"),
+            "the refusal names why: {req}");
+        // With an issuer configured: the request SHAPE is ready.
+        std::env::set_var("WR_PST_ISSUER_URL", "https://pst-issuer.example.com");
+        let req2 = pst_issuance_request(&session, "https://a.test");
+        std::env::remove_var("WR_PST_ISSUER_URL");
+        assert_eq!(req2["verdict"], "ready");
+        assert_eq!(req2["origin"], "https://a.test");
+        assert_eq!(req2["headers"]["Sec-Private-State-Token-CSP"], "PrivateStateTokenV1");
+    }
+
     use super::*;
 
     #[tokio::test]
@@ -837,9 +954,11 @@ mod tests {
             "https://checkout.example.com",
             "https://issuer.cloudflare.com",
             "VOPRF_REDEMPTION_RECORD_BASE64_PAYLOAD",
+            None,
         )
         .await
         .unwrap();
+        assert_eq!(pst["verdict"], "ingested_unverified", "no issuer key + no signature is the honest verdict");
         let pst_str = serde_json::to_string(&pst).unwrap();
         assert_eq!(pst["registered"], true);
         assert_eq!(pst["bound"], true);

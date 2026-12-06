@@ -880,10 +880,41 @@ async def load_frames(
                         document.js_info["sandbox"] = (
                             "sandboxed; allow-scripts" if document.scripts_allowed else "sandboxed"
                         )
+                    # S20 (flags): the sandbox grants ride the realm as a
+                    # PRELUDE script so page JS observes spec behavior —
+                    # window.open returns null without allow-popups, and
+                    # form.submit() refuses without allow-forms.
+                    frame_html = document.html
+                    if document.sandboxed:
+                        grants = document.sandbox or ""
+                        flags = {
+                            "forms": "allow-forms" in grants.split(),
+                            "popups": "allow-popups" in grants.split(),
+                            "sameOrigin": "allow-same-origin" in grants.split(),
+                        }
+                        prelude = (
+                            "<script>globalThis.__wrSandbox = "
+                            + json.dumps(flags) + ";</script>"
+                        )
+                        # Insert before the first script so the flags exist
+                        # before any page script observes them.
+                        lower = frame_html.find("<script")
+                        if lower >= 0:
+                            frame_html = frame_html[:lower] + prelude + frame_html[lower:]
+                        else:
+                            frame_html = prelude + frame_html
+                        document.js_info["sandbox_flags"] = flags
                     frame_inbox = _frame_inbox(ref, document.url, url, parent_messages)
-                    frame_seed = storage_seed_for(document.url) if storage_seed_for is not None else None
+                    # S20 (allow-same-origin): without the token the frame
+                    # gets a UNIQUE OPAQUE origin — its storage is seeded
+                    # empty and never shares the real URL's partition.
+                    seed_url = document.url
+                    if document.sandboxed and "allow-same-origin" not in (document.sandbox or "").split():
+                        seed_url = f"about:sandboxed/{ref}/{hash(document.url) & 0xFFFFFF:06x}"
+                        document.js_info["sandbox_opaque_origin"] = seed_url
+                    frame_seed = storage_seed_for(seed_url) if storage_seed_for is not None else None
                     document.html, frame_js = await run_scripts(
-                        document.html,
+                        frame_html,
                         document.url,
                         client,
                         force=(js == "always"),

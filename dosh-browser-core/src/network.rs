@@ -327,6 +327,8 @@ impl NetworkEngine {
             config,
             client,
             cookie_jar,
+            #[cfg(feature = "tls-parity")]
+            parity_client,
             ordered_jar: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
             insecure_client,
             ip_filter,
@@ -702,6 +704,60 @@ impl NetworkEngine {
             }
         }
 
+        // H1b: THE PARITY DISPATCH. When the operator armed WR_TLS=parity
+        // (and the tls-parity feature is compiled in), the wreq Chrome-146
+        // client SERVES the request: the emulation stack owns the TLS/h2
+        // wire shape, the persona headers ride, and the §5.4-ordered Cookie
+        // header comes from the ordered jar (never a scrambled order). The
+        // response finishes through the SAME shared pipeline — identical
+        // ledger, cache, and sealed evidence to the default lane.
+        #[cfg(feature = "tls-parity")]
+        if self.parity_client.is_some() {
+            let pclient = self.parity_client.as_ref().unwrap();
+            let parsed_p = Url::parse(&req.url).map_err(|e| e.to_string())?;
+            let mut parity_headers = req_headers.clone();
+            if let Some(ordered) = self.cookie_header_for(&parsed_p).await {
+                if let (Ok(ck), Ok(cv)) = (
+                    wreq::header::HeaderName::from_lowercase(b"cookie"),
+                    wreq::header::HeaderValue::from_str(&ordered),
+                ) {
+                    parity_headers.insert(ck, cv);
+                }
+            }
+            let method_p = wreq::Method::from_bytes(req.method.as_bytes())
+                .map_err(|e| format!("invalid method {}: {e}", req.method))?;
+            let mut builder_p = pclient.request(method_p, req.url.clone());
+            for (hk, hv) in parity_headers.iter() {
+                builder_p = builder_p.header(hk.clone(), hv.clone());
+            }
+            if let Some(ref b) = req.body {
+                builder_p = builder_p.body(b.clone());
+            }
+            let t0_p = crate::telemetry::epoch_ms_f64();
+            let wresp = builder_p.send().await.map_err(|e| format!("parity dispatch: {e}"))?;
+            let status_p = wresp.status().as_u16();
+            // wreq reports the final target as the URI (no redirects by
+            // default in the parity lane — an honest one-hop contract).
+            let final_url_p = wresp.uri().to_string();
+            let mut resp_headers_p: HashMap<String, String> = wresp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            resp_headers_p.insert("x-webresearch-transport".to_string(), "wreq-parity".to_string());
+            // Single-shot body read with the arrival stamp (wreq exposes
+            // bytes(), not a chunk stream; the evidence contract keeps the
+            // total-byte stamp and the duration).
+            let mut arrivals_p: Vec<(usize, f64)> = Vec::new();
+            let raw_p: Vec<u8> = wresp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            let now_p = crate::telemetry::epoch_ms_f64();
+            arrivals_p.push((raw_p.len(), now_p));
+            let ttfb_p = Some(now_p - t0_p);
+            return self
+                .finish_fetch_result(req, status_p, final_url_p, resp_headers_p, raw_p, arrivals_p, ttfb_p, t0_p, stale_cache)
+                .await;
+        }
+
         // Build reqwest request
         let method = req.method.parse().unwrap_or(reqwest::Method::GET);
         let mut builder = self.client.request(method.clone(), &req.url).headers(req_headers.clone());
@@ -784,6 +840,57 @@ impl NetworkEngine {
             resp_headers.insert("x-webresearch-tls".to_string(), tls_val);
         }
 
+        // ---- N1/N4: chunked body read with real arrival timestamps --------
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        let mut arrivals: Vec<(usize, f64)> = Vec::new();
+        let mut ttfb_ms: Option<f64> = None;
+        {
+            use futures_util::StreamExt as _;
+            let mut chunk_stream = resp;
+            while let Some(chunk) = chunk_stream
+                .chunk()
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                let now = crate::telemetry::epoch_ms_f64();
+                if ttfb_ms.is_none() {
+                    ttfb_ms = Some(now - t0_ms);
+                }
+                raw_bytes.extend_from_slice(&chunk);
+                arrivals.push((raw_bytes.len(), now));
+            }
+        }
+
+        self.finish_fetch_result(
+            req,
+            status,
+            final_url,
+            resp_headers,
+            raw_bytes,
+            arrivals,
+            ttfb_ms,
+            t0_ms,
+            stale_cache,
+        )
+        .await
+    }
+
+    /// The SHARED response pipeline (H1b): ledger, sealed evidence, cache,
+    /// CORS validation, truncation, kind classification — every transport
+    /// (reqwest default, insecure TLS-proceed, wreq parity) finishes here
+    /// so a parity request and a default request leave the SAME evidence.
+    async fn finish_fetch_result(
+        &self,
+        req: NetworkRequest,
+        status: u16,
+        final_url: String,
+        mut resp_headers: HashMap<String, String>,
+        raw_bytes: Vec<u8>,
+        arrivals: Vec<(usize, f64)>,
+        ttfb_ms: Option<f64>,
+        t0_ms: f64,
+        stale_cache: Option<CacheEntry>,
+    ) -> Result<FetchResult, String> {
         let content_type = resp_headers
             .get("content-type")
             .cloned()
@@ -813,29 +920,6 @@ impl NetworkEngine {
             }
         }
 
-        // ---- N1/N4: chunked body read with real arrival timestamps --------
-        // Each chunk's byte-end offset + epoch-ms is recorded so SSE event
-        // boundaries can be stamped with when they actually arrived. This is
-        // measured, not simulated.
-        let mut raw_bytes: Vec<u8> = Vec::new();
-        let mut arrivals: Vec<(usize, f64)> = Vec::new();
-        let mut ttfb_ms: Option<f64> = None;
-        {
-            use futures_util::StreamExt as _;
-            let mut chunk_stream = resp;
-            while let Some(chunk) = chunk_stream
-                .chunk()
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                let now = crate::telemetry::epoch_ms_f64();
-                if ttfb_ms.is_none() {
-                    ttfb_ms = Some(now - t0_ms);
-                }
-                raw_bytes.extend_from_slice(&chunk);
-                arrivals.push((raw_bytes.len(), now));
-            }
-        }
         let duration_ms = Some(crate::telemetry::epoch_ms_f64() - t0_ms);
         let truncated = raw_bytes.len() > self.config.max_bytes;
         let body_slice = if truncated {
@@ -931,6 +1015,7 @@ impl NetworkEngine {
             truncated,
                     raw: Vec::new(),
         })
+
     }
 
     /// Execute a preflight OPTIONS request for CORS.
@@ -973,6 +1058,9 @@ mod tests {
     use super::*;
     use crate::robots::RobotsPolicy;
 
+    /// Serializes WR_TLS env manipulation (parallel tests share the env).
+    static H1B_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[tokio::test]
     async fn test_h1b_ordered_cookie_header_follows_rfc6265_5_4() {
         // H1b §4-§5.4: the parity adapter's Cookie header orders by
@@ -1006,7 +1094,11 @@ mod tests {
         // WR_TLS=parity arms the wreq lane; without it the constructor
         // refuses LOUDLY (tested in parity.rs on the unarmed build).
         // Here: the DEFAULT build state never arms parity silently.
+        // (Under the lock: the sibling test sets WR_TLS briefly and both
+        // tests construct engines that read the shared env.)
+        let _guard = H1B_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let engine = NetworkEngine::default();
+        drop(_guard);
         #[cfg(feature = "tls-parity")]
         {
             // On a parity build without the env var: not armed.
@@ -1014,6 +1106,27 @@ mod tests {
                 "parity arms ONLY on WR_TLS=parity (silent arming is a coherence violation)");
         }
         let _ = engine;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "tls-parity")]
+    async fn test_h1b_parity_dispatch_arms_on_env() {
+        // WR_TLS=parity + the feature → the engine's dispatch lane IS the
+        // wreq client (the H1b swap). Serialization against the unarmed
+        // tests: this is the only test that touches WR_TLS.
+        let key = "WR_H1B_TEST_MUTEX";
+        let _guard = H1B_ENV_LOCK.lock().unwrap();
+        let _ = key;
+        std::env::set_var("WR_TLS", "parity");
+        let engine = NetworkEngine::default();
+        std::env::remove_var("WR_TLS");
+        assert!(engine.parity_client.is_some(),
+            "WR_TLS=parity on a tls-parity build arms the wreq dispatch lane");
+        // And the shared pipeline is the SAME the default lane uses: the
+        // ordered jar exists on both lanes (§5.4 evidence).
+        let url = url::Url::parse("https://x.test/").unwrap();
+        engine.record_ordered_cookie("a=1; Path=/", &url).await;
+        assert_eq!(engine.cookie_header_for(&url).await.unwrap(), "a=1");
     }
 
     #[tokio::test]

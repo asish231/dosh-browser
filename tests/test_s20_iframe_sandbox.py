@@ -85,3 +85,76 @@ async def test_unsandboxed_embed_is_disclosed():
     assert all(d.sandbox is None or d.sandboxed is not None for d in docs)
     locked = next(d for d in docs if d.seed_src.endswith("locked.html"))
     assert locked.sandboxed is True
+
+
+FORM_PAGE = """<html><body>
+<form id="f" action="/x" method="POST"><input name="q" value="1"></form>
+<script>
+window.__submitWorked = false;
+document.getElementById("f").addEventListener("submit", function (e) { e.preventDefault(); });
+document.getElementById("f").submit();
+window.__submitWorked = (typeof globalThis.__WR_FORM_SUBMIT !== "undefined" && globalThis.__WR_FORM_SUBMIT !== null);
+window.__popup = (function(){ var w = window.open("/p"); return w === null ? "blocked" : "opened"; })();
+window.__formSubmitBlocked = !__submitWorked;
+</script>
+</body></html>"""
+
+
+def _pages():
+    return {
+        "/locked.html": LOCKED,
+        "/plain.html": PLAIN,
+        "/plain2.html": PLAIN,
+        "/forms.html": FORM_PAGE,
+        "/forms2.html": FORM_PAGE,
+    }
+
+
+@pytest.mark.asyncio
+async def test_sandbox_allow_forms_and_popups_flags():
+    """S20 flags: sandbox WITHOUT allow-forms → form.submit() refuses;
+    sandbox WITHOUT allow-popups → window.open returns null; WITH the
+    tokens both work."""
+    page = """<html><body>
+<iframe id="nogrants" src="/forms.html" sandbox="allow-scripts"></iframe>
+<iframe id="grants" src="/forms2.html" sandbox="allow-scripts allow-forms allow-popups"></iframe>
+</body></html>"""
+    docs = await load_frames(page, "https://sb.test/", _client(_pages()), js="always")
+    by_src = {}
+    for d in docs:
+        by_src[d.seed_src.split("/")[-1]] = d
+
+    nogrants = next(d for d in docs if d.ref == "f1")
+    grants = next(d for d in docs if d.ref == "f2")
+    # The flags rode the realm prelude and the agent-visible js_info.
+    assert nogrants.js_info.get("sandbox_flags") == {
+        "forms": False, "popups": False, "sameOrigin": False}
+    assert grants.js_info.get("sandbox_flags") == {
+        "forms": True, "popups": True, "sameOrigin": False}
+    # Engine observation: the no-grants realm saw submit refused + popup
+    # null; the grants realm saw both work.
+    ng_ctx = nogrants.js_info.get("ctx")
+    g_ctx = grants.js_info.get("ctx")
+    if ng_ctx is not None and g_ctx is not None:
+        assert ng_ctx.eval("window.__formSubmitBlocked") is True
+        assert ng_ctx.eval("window.__popup") == "blocked"
+        assert g_ctx.eval("window.__popup") == "opened"
+        assert g_ctx.eval("window.__formSubmitBlocked") is False
+
+
+@pytest.mark.asyncio
+async def test_sandbox_opaque_origin_isolation():
+    """S20 allow-same-origin: without the token, the frame's storage is
+    seeded under a UNIQUE opaque origin — it can never read the real
+    URL's partition."""
+    page = """<html><body>
+<iframe id="opaque" src="/plain.html" sandbox="allow-scripts"></iframe>
+<iframe id="visible" src="/plain2.html" sandbox="allow-scripts allow-same-origin"></iframe>
+</body></html>"""
+    docs = await load_frames(page, "https://sb.test/", _client(_pages()), js="always")
+    opaque = next(d for d in docs if d.ref == "f1")
+    visible = next(d for d in docs if d.ref == "f2")
+    assert opaque.js_info.get("sandbox_opaque_origin", "").startswith("about:sandboxed/")
+    assert "sandbox_opaque_origin" not in visible.js_info, (
+        "allow-same-origin keeps the real origin — no opaque note"
+    )

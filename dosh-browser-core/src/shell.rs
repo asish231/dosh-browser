@@ -2793,7 +2793,8 @@ pub async fn execute_command(
             let origin = args.get("origin").and_then(|v| v.as_str()).unwrap_or("");
             let issuer = args.get("issuer").and_then(|v| v.as_str()).unwrap_or("");
             let token = args.get("token").and_then(|v| v.as_str()).unwrap_or("");
-            let pst = crate::attestation::register_private_state_token(session, origin, issuer, token).await?;
+            let sig_opt = args.get("signature").and_then(|v| v.as_str());
+            let pst = crate::attestation::register_private_state_token(session, origin, issuer, token, sig_opt).await?;
             Ok(serde_json::to_value(&pst)?)
         }
         "skillion.install" => {

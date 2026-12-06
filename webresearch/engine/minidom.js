@@ -1559,6 +1559,12 @@
   }
   Element.prototype.submit = function (submitter) {
     if (this.nodeName !== "form") return;
+    /* S20: a sandboxed realm without allow-forms gets spec behavior —
+       submission refuses with a console error, no __WR_FORM_SUBMIT. */
+    if (global.__wrSandbox && global.__wrSandbox.forms === false) {
+      try { console.error("form submission blocked: sandbox without allow-forms"); } catch (ce) {}
+      return;
+    }
     var action = this.getAttribute("action") || (global.location ? global.location.href : "");
     var method = (this.getAttribute("method") || "GET").toUpperCase();
     var enctype = (this.getAttribute("enctype") || "application/x-www-form-urlencoded").toLowerCase();
@@ -10901,7 +10907,14 @@ var decl = new CSSStyleDeclaration(el);
   };
   global.open = function (url, name, features) {
     /* Popups become tabs the host loads; the synchronous return value is an
-       inert stub so scripts that touch the window object do not crash. */
+       inert stub so scripts that touch the window object do not crash.
+       S20: a sandboxed realm without allow-popups gets spec behavior —
+       window.open returns null and NOTHING is queued (the host never
+       sees a popup request). */
+    if (global.__wrSandbox && global.__wrSandbox.popups === false) {
+      try { console.error("popup blocked: sandbox without allow-popups"); } catch (ce) {}
+      return null;
+    }
     var target = String(url == null ? "" : url);
     global.__WR_POPUPS.push({ url: target, name: String(name == null ? "" : name) });
     var stub = {

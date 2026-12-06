@@ -58,7 +58,26 @@ Notable, user-visible changes to DOSH Browser. Dates are UTC.
   honestly on a wrong key; unarmed stores stay plaintext AND every
   write/read reports `secrets_encryption: none` — no theater key stored
   beside the ciphertext.
-- **H1b staged core**: the engine network layer carries the ordered
+- **H1b COMPLETE — the dispatch swap**: with `WR_TLS=parity` on a `tls-parity`
+  build, the wreq Chrome-146 client now SERVES the engine's requests
+  (persona headers + the §5.4-ordered Cookie header), and the response
+  finishes through the SAME shared pipeline as the default lane (identical
+  ledger, sealed evidence, cache) — extracted into `finish_fetch_result`
+  so parity and default requests leave the same evidence. The response is
+  stamped `x-webresearch-transport: wreq-parity`. Ordered-jar store:
+  RFC 6265 §5.4 Cookie headers (longest-path-first, oldest-first).
+- **S20 sandbox flags complete**: `allow-forms` (form.submit refuses in
+  the realm + console error), `allow-popups` (window.open returns null,
+  nothing queued), `allow-same-origin` (a sandboxed frame's storage seeds
+  under a UNIQUE opaque origin, never the real URL's partition).
+- **PST (RFC 9577) client protocol**: real Ed25519 verification of
+  redemption records against the operator-pinned issuer key
+  (`WR_PST_ISSUER_KEY` + `signature`) — the registration verdict upgrades
+  from `ingested_unverified` to `verified` only when the signature
+  verifies; issuance requests report `issuer_unavailable` honestly without
+  a configured `WR_PST_ISSUER_URL` (a client-side fabrication would be
+  theater).
+- **H1b staged core (earlier)**: the engine network layer carries the ordered
   cookie store (RFC 6265 §5.4: longest-path-first, oldest-first Cookie
   headers — a scrambled order is a fingerprint) and the parity selection
   gate: `WR_TLS=parity` arms the wreq Chrome-146 client on a

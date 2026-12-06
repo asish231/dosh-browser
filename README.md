@@ -357,7 +357,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest tests/            # Python companion (or: uv sync --all-extras && uv run pytest tests/)
 ```
 
-As of 2026-12-05: **359 Rust core tests**, **51 doshgentv8-core tests**, and **1,373 Python tests** pass; 8 Python tests self-skip when optional dependencies are absent. Counts drift — the doc-drift gate test (`tests/test_doc_drift_gate.py`) pins the docs to the registries.
+As of 2026-12-05: **361 Rust core tests**, **51 doshgentv8-core tests**, and **1,375 Python tests** pass; 8 Python tests self-skip when optional dependencies are absent. Counts drift — the doc-drift gate test (`tests/test_doc_drift_gate.py`) pins the docs to the registries.
 
 ## Repository Layout
 
