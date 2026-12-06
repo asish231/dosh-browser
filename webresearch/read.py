@@ -181,7 +181,7 @@ def _decorate(
     if login_info.get("verdict") and login_info.get("verdict_message"):
         extra += f"\nLOGIN VERDICT: {login_info['verdict']} — {login_info['verdict_message']}"
     view = f"{page.view}\n\n{extra}".strip()
-    engine = info.get("engine") or ("quickjs" if js_ran else "html")
+    engine = info.get("engine") or ("doshgentv8" if js_ran else "html")
     return page.model_copy(
         update={
             "view": view,

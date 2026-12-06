@@ -7116,9 +7116,13 @@ static base::RandomNumberGenerator* ensure_rng_exists(
 }
 
 base::RandomNumberGenerator* Isolate::random_number_generator() {
-  // TODO(bmeurer) Initialized lazily because it depends on flags; can
-  // be fixed once the default isolate cleanup is done.
-  return ensure_rng_exists(&random_number_generator_, v8_flags.random_seed);
+  // doshgentv8: an injected per-isolate seed (deterministic replay) takes
+  // precedence over the global --random-seed flag. random_seed_ == 0 means
+  // "unset", falling back to the flag / entropy. The seed must be injected
+  // before the first Math.random() call, since the RNG is created lazily once.
+  int seed = random_seed_ != 0 ? static_cast<int>(random_seed_)
+                               : v8_flags.random_seed;
+  return ensure_rng_exists(&random_number_generator_, seed);
 }
 
 base::RandomNumberGenerator* Isolate::fuzzer_rng() {

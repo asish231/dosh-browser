@@ -179,6 +179,10 @@ pub enum ActorCommand {
         parena: crate::parena::Parena,
         reply: Sender<()>,
     },
+    SyncParena {
+        tree_json: String,
+        reply: Sender<Result<usize, String>>,
+    },
     Shutdown,
 }
 
@@ -617,6 +621,19 @@ impl DoshActorHandle {
         rx.recv().map_err(|e| format!("actor recv error: {e}"))
     }
 
+    /// Synchronize the actor's live page arena in-place from a post-mutation tree JSON.
+    pub fn sync_parena(&self, tree_json: &str) -> Result<usize, String> {
+        let (tx, rx) = channel();
+        self.inner
+            .sender
+            .send(ActorCommand::SyncParena {
+                tree_json: tree_json.to_string(),
+                reply: tx,
+            })
+            .map_err(|e| format!("actor send error: {e}"))?;
+        rx.recv().map_err(|e| format!("actor recv error: {e}"))?
+    }
+
     /// Explicitly request the actor to shut down.
     pub fn shutdown(&self) {
         let _ = self.inner.sender.send(ActorCommand::Shutdown);
@@ -852,6 +869,10 @@ impl DoshActor {
                 ActorCommand::SetParena { parena, reply } => {
                     engine.set_parena(parena);
                     let _ = reply.send(());
+                }
+                ActorCommand::SyncParena { tree_json, reply } => {
+                    let res = engine.sync_parena_from_tree_json(&tree_json);
+                    let _ = reply.send(res);
                 }
                 ActorCommand::Shutdown => {
                     break;

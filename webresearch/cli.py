@@ -13,7 +13,7 @@ from webresearch.search import search, search_images
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="webresearch",
-        description="LLM-native browser. QuickJS mini-DOM, not Chromium.",
+        description="LLM-native browser. doshgentv8 V8 mini-DOM, not Chromium.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 

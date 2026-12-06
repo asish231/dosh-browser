@@ -63,7 +63,7 @@ impl Default for NetworkConfig {
             enable_tracker_blocking: true,
             bot_auth: None,
             max_bytes: 10 * 1024 * 1024, // 10 MB cap
-            user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36".to_string(),
+            user_agent: crate::persona::PERSONA_UA.to_string(),
         }
     }
 }
@@ -75,11 +75,46 @@ pub struct NetworkRequest {
     pub method: String,
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
+    /// D1: multipart/form-data payload (file uploads). When present the
+    /// dispatch builds a reqwest multipart form — exact bytes, no
+    /// lossy string round-trip.
+    pub multipart: Option<MultipartPayload>,
     pub client_origin: Option<String>,
     pub caused_by: Option<String>,
     pub is_subresource: bool,
     /// Sanitized JS call-site hint for the launch point (N9).
     pub initiator_stack: Vec<String>,
+}
+
+/// A multipart/form-data part carrying raw file bytes (D1).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MultipartFile {
+    pub field: String,
+    pub filename: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The multipart payload: text fields + file parts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MultipartPayload {
+    pub fields: Vec<(String, String)>,
+    pub files: Vec<MultipartFile>,
+}
+
+impl MultipartPayload {
+    /// The exact wire size (fields + file bytes + framing) — the ledger
+    /// records this so the upload's size is observable without the body.
+    pub fn wire_bytes(&self) -> usize {
+        let mut n = 0usize;
+        for (k, v) in &self.fields {
+            n += k.len() + v.len() + 160; // boundary/disposition framing
+        }
+        for f in &self.files {
+            n += f.field.len() + f.filename.len() + f.mime.len() + 200 + f.bytes.len();
+        }
+        n + 40
+    }
 }
 
 impl NetworkRequest {
@@ -89,6 +124,7 @@ impl NetworkRequest {
             method: "GET".to_string(),
             headers: HashMap::new(),
             body: None,
+            multipart: None,
             client_origin: None,
             caused_by: None,
             is_subresource: false,
@@ -128,11 +164,32 @@ impl std::fmt::Display for NetworkError {
 impl std::error::Error for NetworkError {}
 
 /// Central Network Coordinator for Dosh-Browser.
+/// The ordered-jar record (H1b / topic 01 §4-§5.4). The reqwest Jar cannot
+/// be iterated, so the parity lane keeps a parallel, ORDERED store; the
+/// Cookie header it emits follows RFC 6265 §5.4: longer paths first,
+/// older cookies first.
+#[derive(Clone, Debug)]
+pub struct OrderedCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub created_ms: u64,
+}
+
 #[derive(Clone)]
 pub struct NetworkEngine {
     pub config: NetworkConfig,
     client: Client,
     pub cookie_jar: Arc<reqwest::cookie::Jar>,
+    /// H1b: the parity lane (WR_TLS=parity + the tls-parity feature). When
+    /// armed, dispatch goes through the wreq Chrome-146 client with the
+    /// persona headers and the §5.4-ordered Cookie adapter.
+    #[cfg(feature = "tls-parity")]
+    pub parity_client: Option<wreq::Client>,
+    /// The ordered cookie store the parity adapter reads (the reqwest Jar
+    /// is not iterable; this store is updated at every set_cookie).
+    pub ordered_jar: std::sync::Arc<tokio::sync::Mutex<Vec<OrderedCookie>>>,
     /// Retry client with `danger_accept_invalid_certs(true)`, used only for
     /// requests to hosts listed in `WEBRESEARCH_TLS_PROCEED_HOSTS` (an explicit
     /// operator decision; recorded in the network ledger as proceeded-unverified).
@@ -153,29 +210,106 @@ impl Default for NetworkEngine {
     }
 }
 
+/// SSRF-safe DNS resolver: resolves via tokio::net::lookup_host and vets
+/// EVERY resolved address against the IpFilter before the connector can dial
+/// it. This closes the DNS-rebinding TOCTOU (the old check-time resolution
+/// and the connect-time resolution were separate lookups — a short-TTL A
+/// record could pass the check and rebind by the connect). Any blocked
+/// address rejects the whole resolution: a rebinding DNS that mixes public
+/// and private answers must not let the connector pick the private one.
+pub struct FilteredResolver {
+    pub filter: IpFilter,
+}
+
+impl reqwest::dns::Resolve for FilteredResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let filter = self.filter.clone();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            for sa in &addrs {
+                if let Err(e) = filter.is_ip_allowed(sa.ip()) {
+                    return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: Box<dyn Iterator<Item = std::net::SocketAddr> + Send> =
+                Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Build the per-hop SSRF redirect policy: every redirect target is
+/// re-checked against the IpFilter before the hop is followed. The default
+/// reqwest policy (`limited(10)`) NEVER re-enters the caller's pipeline, so a
+/// 302 to a private/metadata IP bypassed the request-time check entirely —
+/// this closes the redirect-hop bypass (page-drivable today before this fix).
+fn ssrf_redirect_policy(filter: IpFilter) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if let Err(e) = filter.check_url(attempt.url()) {
+            return attempt.error(format!("SSRF: redirect hop blocked: {e}"));
+        }
+        // Allowed hops keep the default 10-redirect limit.
+        reqwest::redirect::Policy::limited(10).redirect(attempt)
+    })
+}
+
 impl NetworkEngine {
     /// Initialize a new NetworkEngine with the given configuration.
     pub fn new(config: NetworkConfig) -> Self {
         let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
+        let ip_filter = IpFilter::new(config.block_private_ips);
+        let resolver = Arc::new(FilteredResolver { filter: ip_filter.clone() });
+        let redirect = ssrf_redirect_policy(ip_filter.clone());
+        // The protected client must build; a silent fallback to an unprotected
+        // Client::new() would quietly drop the SSRF resolver and redirect
+        // policy — exactly the silent-protection-loss class this engine forbids.
         let client = Client::builder()
             .cookie_provider(Arc::clone(&cookie_jar))
+            .dns_resolver(resolver.clone())
+            .redirect(redirect)
             .build()
-            .unwrap_or_else(|_| Client::new());
+            .expect("protected reqwest client must build");
 
         // Build an accept-invalid-certs fallback client only when the operator
         // has explicitly listed proceed hosts. Per-request host matching is
         // delegated to tls_policy::decision_for_host at dispatch time.
+        // The insecure lane keeps the SAME SSRF resolver + redirect policy —
+        // invalid-cert proceeding is a TLS decision, not an SSRF carve-out.
         let insecure_client = if std::env::var("WEBRESEARCH_TLS_PROCEED_HOSTS").is_ok() {
             Client::builder()
                 .cookie_provider(Arc::clone(&cookie_jar))
+                .dns_resolver(resolver.clone())
+                .redirect(ssrf_redirect_policy(ip_filter.clone()))
                 .danger_accept_invalid_certs(true)
                 .build()
                 .ok()
         } else {
             None
         };
-
-        let ip_filter = IpFilter::new(config.block_private_ips);
+        // H1b: the parity selection is LOUD on both sides of the feature
+        // gate: armed + feature → the wreq Chrome-146 client is the
+        // engine's dispatch lane; selected without the feature → the
+        // constructor REFUSES (topic 01 §7: never silently serve the
+        // default lane under a parity selection).
+        #[cfg(feature = "tls-parity")]
+        let parity_client = if std::env::var("WR_TLS").as_deref() == Ok("parity") {
+            Some(crate::parity::parity::client()
+                .expect("WR_TLS=parity selected but the parity client failed to build"))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "tls-parity"))]
+        if std::env::var("WR_TLS").as_deref() == Ok("parity") {
+            panic!(
+                "WR_TLS=parity selected but this binary lacks the tls-parity feature \
+                 (build with --features tls-parity); refusing to serve the default \
+                 lane under a parity selection"
+            );
+        }
         let rate_limiter = RateLimiter::new(
             config.rate_limit_interval_ms,
             config.rate_limit_burst,
@@ -193,6 +327,7 @@ impl NetworkEngine {
             config,
             client,
             cookie_jar,
+            ordered_jar: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
             insecure_client,
             ip_filter,
             rate_limiter,
@@ -205,9 +340,87 @@ impl NetworkEngine {
         }
     }
 
-    /// Inject raw cookie header string for a URL into the live HTTP/2 cookie jar.
-    pub fn set_cookie(&self, cookie_str: &str, url: &Url) {
+    /// Inject raw cookie header string for a URL into the live HTTP/2 cookie jar
+    /// AND the ordered store the parity adapter reads (H1b §4).
+    pub async fn set_cookie(&self, cookie_str: &str, url: &Url) {
         self.cookie_jar.add_cookie_str(cookie_str, url);
+        self.record_ordered_cookie(cookie_str, url).await;
+    }
+
+    /// The ordered-store side of set_cookie: parse the Set-Cookie pair and
+    /// record (or delete on expiry) with RFC 6265 §5.4 ordering metadata.
+    pub async fn record_ordered_cookie(&self, cookie_str: &str, url: &Url) {
+        let mut parts = cookie_str.split(';');
+        let kv = parts.next().unwrap_or("");
+        let eq = kv.find('=').unwrap_or(kv.len());
+        let name = kv[..eq].trim().to_string();
+        let value = kv[eq.min(kv.len())..].trim_start_matches('=').to_string();
+        if name.is_empty() {
+            return;
+        }
+        let mut domain = String::new();
+        let mut path = String::new();
+        let mut expired = false;
+        for p in parts {
+            let pl = p.trim();
+            let low = pl.to_ascii_lowercase();
+            if let Some(d) = low.strip_prefix("domain=") {
+                domain = d.to_string();
+            } else if let Some(pa) = low.strip_prefix("path=") {
+                path = pa.to_string();
+            } else if low.starts_with("expires=") || low.starts_with("max-age=") {
+                let v = pl.split('=').nth(1).unwrap_or("");
+                if v.contains("1970") || v.trim() == "0" || v.trim() == "-1" {
+                    expired = true;
+                }
+            }
+        }
+        if domain.is_empty() {
+            domain = url.host_str().unwrap_or("").to_string();
+        }
+        if path.is_empty() {
+            path = "/".to_string();
+        }
+        let mut jar = self.ordered_jar.lock().await;
+        jar.retain(|c| !(c.name == name && c.domain == domain && c.path == path));
+        if !expired {
+            jar.push(OrderedCookie {
+                name,
+                value,
+                domain,
+                path,
+                created_ms: crate::telemetry::epoch_ms_f64() as u64,
+            });
+        }
+    }
+
+    /// RFC 6265 §5.4 Cookie header for a URL from the ORDERED store:
+    /// domain+path matched cookies, longest path first, oldest first.
+    pub async fn cookie_header_for(&self, url: &Url) -> Option<String> {
+        let host = url.host_str().unwrap_or("").to_lowercase();
+        let path = url.path().to_string();
+        let jar = self.ordered_jar.lock().await;
+        let mut matched: Vec<&OrderedCookie> = jar
+            .iter()
+            .filter(|c| {
+                let d = c.domain.trim_start_matches('.').to_lowercase();
+                (d.is_empty() || host == d || host.ends_with(&format!(".{d}")))
+                    && (path.starts_with(&c.path) || c.path == "/")
+            })
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        matched.sort_by(|a, b| {
+            b.path.len().cmp(&a.path.len()).then(a.created_ms.cmp(&b.created_ms))
+        });
+        Some(
+            matched
+                .iter()
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     }
 
     /// Primary entry point: process a request through the full network pipeline.
@@ -283,6 +496,7 @@ impl NetworkEngine {
                         kind,
                         body: rule.body,
                         truncated: false,
+                    raw: Vec::new(),
                     });
                 }
                 "redirect" if !rule.redirect_url.is_empty() => {
@@ -290,6 +504,15 @@ impl NetworkEngine {
                 }
                 _ => {}
             }
+        }
+
+        // 0b. Additive header rules (e.g. W3C Private State Token redemption):
+        // ALL matching header rules attach their headers. They never decide
+        // disposition — block/mock/redirect above already had their chance,
+        // and an origin-wide header rule must not shadow them.
+        {
+            let ledger = self.ledger.lock().await;
+            ledger.apply_header_rules(&req.url, &mut req.headers);
         }
 
         let parsed_url = Url::parse(&req.url)
@@ -331,6 +554,7 @@ impl NetworkEngine {
                         kind: "other".to_string(),
                         body: decision.surrogate,
                         truncated: false,
+                    raw: Vec::new(),
                     });
                 }
                 return Err(NetworkError::BlockedTracker(decision.entity));
@@ -405,6 +629,7 @@ impl NetworkEngine {
                         kind,
                         body,
                         truncated: false,
+                    raw: Vec::new(),
                     });
                 } else {
                     cached_entry = Some(entry);
@@ -480,7 +705,21 @@ impl NetworkEngine {
         // Build reqwest request
         let method = req.method.parse().unwrap_or(reqwest::Method::GET);
         let mut builder = self.client.request(method.clone(), &req.url).headers(req_headers.clone());
-        if let Some(ref b) = req.body {
+        if let Some(mp) = req.multipart.as_ref() {
+            // D1: file uploads ride multipart/form-data with exact bytes.
+            let mut form = reqwest::multipart::Form::new();
+            for (k, v) in &mp.fields {
+                form = form.text(k.clone(), v.clone());
+            }
+            for f in &mp.files {
+                let part = reqwest::multipart::Part::bytes(f.bytes.clone())
+                    .file_name(f.filename.clone())
+                    .mime_str(if f.mime.is_empty() { "application/octet-stream" } else { &f.mime })
+                    .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new()));
+                form = form.part(f.field.clone(), part);
+            }
+            builder = builder.multipart(form);
+        } else if let Some(ref b) = req.body {
             builder = builder.body(b.clone());
         }
 
@@ -569,6 +808,7 @@ impl NetworkEngine {
                     kind,
                     body,
                     truncated: false,
+                    raw: Vec::new(),
                 });
             }
         }
@@ -689,13 +929,19 @@ impl NetworkEngine {
             kind,
             body,
             truncated,
+                    raw: Vec::new(),
         })
     }
 
     /// Execute a preflight OPTIONS request for CORS.
     async fn execute_preflight(&self, client_origin: &str, target_url: &Url) -> Result<(), NetworkError> {
         let mut preflight_headers = HeaderMap::new();
-        preflight_headers.insert("origin", HeaderValue::from_str(client_origin).unwrap());
+        let origin_val = HeaderValue::from_str(client_origin).map_err(|e| {
+            NetworkError::HttpTransport(format!(
+                "preflight origin is not a valid header value: {e}"
+            ))
+        })?;
+        preflight_headers.insert("origin", origin_val);
         preflight_headers.insert("access-control-request-method", HeaderValue::from_static("GET"));
 
         let resp = self
@@ -726,6 +972,49 @@ impl NetworkEngine {
 mod tests {
     use super::*;
     use crate::robots::RobotsPolicy;
+
+    #[tokio::test]
+    async fn test_h1b_ordered_cookie_header_follows_rfc6265_5_4() {
+        // H1b §4-§5.4: the parity adapter's Cookie header orders by
+        // longest path first, then oldest first. (A real Chrome emits
+        // exactly this order; a scrambled order is a fingerprint.)
+        let engine = NetworkEngine::default();
+        let url = url::Url::parse("https://x.test/a/b/c").unwrap();
+        engine.set_cookie("root=1; Path=/", &url).await;
+        engine.set_cookie("short=2; Path=/a", &url).await;
+        engine.set_cookie("deep=3; Path=/a/b/c", &url).await;
+        engine.set_cookie("wide=4; Path=/a/b", &url).await;
+        let header = engine.cookie_header_for(&url).await.unwrap();
+        assert_eq!(header, "deep=3; wide=4; short=2; root=1",
+            "longest path first, then oldest first: {header}");
+
+        // Domain matching: a subdomain sees the parent's cookie; a sibling
+        // host does not.
+        let other = url::Url::parse("https://other.test/").unwrap();
+        assert!(engine.cookie_header_for(&other).await.is_none(),
+            "no cross-origin leak from the ordered jar");
+
+        // Expiry removes the record (deletion cookies).
+        engine.set_cookie("root=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT", &url).await;
+        let header2 = engine.cookie_header_for(&url).await.unwrap();
+        assert!(!header2.contains("root=1"), "expired cookies drop: {header2}");
+    }
+
+    #[tokio::test]
+    async fn test_h1b_parity_selection_gate() {
+        // The feature-gate contract (topic 01 §7): with the feature ON,
+        // WR_TLS=parity arms the wreq lane; without it the constructor
+        // refuses LOUDLY (tested in parity.rs on the unarmed build).
+        // Here: the DEFAULT build state never arms parity silently.
+        let engine = NetworkEngine::default();
+        #[cfg(feature = "tls-parity")]
+        {
+            // On a parity build without the env var: not armed.
+            assert!(engine.parity_client.is_none(),
+                "parity arms ONLY on WR_TLS=parity (silent arming is a coherence violation)");
+        }
+        let _ = engine;
+    }
 
     #[tokio::test]
     async fn test_network_engine_ssrf_blocked() {
@@ -767,6 +1056,101 @@ mod tests {
         assert!(res.body.contains("surrogate: google-analytics"));
     }
 
+    /// Hermetic local HTTP sink: accepts one connection, captures the raw
+    /// request head, replies 200. Uses OUR transport only (no external net).
+    fn spawn_request_sink() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read until end of headers (requests here are body-less GETs).
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                );
+                let _ = stream.flush();
+            }
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn test_header_rule_actually_lands_on_request_and_block_still_fires() {
+        let mut cfg = NetworkConfig::default();
+        cfg.block_private_ips = false; // hermetic localhost sink
+        cfg.enable_cache = false;
+        let engine = NetworkEngine::new(cfg);
+        let (addr, rx) = spawn_request_sink();
+        let base = format!("http://{}", addr);
+
+        {
+            let mut ledger = engine.ledger.lock().await;
+            // Origin-wide PST header rule FIRST, narrower block rule SECOND.
+            let mut hdrs = HashMap::new();
+            hdrs.insert("Sec-Private-State-Token".to_string(), "RR_PAYLOAD_123".to_string());
+            hdrs.insert("Sec-Redemption-Record".to_string(), "RR_PAYLOAD_123".to_string());
+            ledger.add_header_rule(&base, hdrs);
+            ledger.add_rule(&format!("{}/blocked", base), "block", 0, "", "", "");
+        }
+
+        // 1. The header rule attaches to a real dispatched request.
+        let req = NetworkRequest::new(&format!("{}/catalog/item-1", base));
+        let res = engine.fetch(req).await.expect("fetch should succeed");
+        assert_eq!(res.status, 200);
+        let raw = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("sink got request");
+        let lower = raw.to_lowercase();
+        assert!(lower.contains("sec-private-state-token: rr_payload_123"), "PST header must land on the wire, got:\n{raw}");
+        assert!(lower.contains("sec-redemption-record: rr_payload_123"));
+
+        // 2. The later block rule STILL fires despite the origin-wide header rule.
+        let blocked_req = NetworkRequest::new(&format!("{}/blocked/x", base));
+        let blocked = engine.fetch(blocked_req).await;
+        let err = match blocked {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("block rule must not be shadowed by header rule"),
+        };
+        assert!(err.contains("blocked by rule"), "got: {err}");
+
+        // 3. Ledger evidence: the PUBLIC record redacts token-bearing header
+        // values (N8 default); the SEALED evidence keeps the real value for
+        // authorized reveal. The wire capture above proves actual delivery.
+        let ledger = engine.ledger.lock().await;
+        let sent = ledger.records().iter().find(|r| r.url.contains("catalog")).unwrap();
+        assert_eq!(sent.request_headers.get("sec-private-state-token").map(|s| s.as_str()), Some("[REDACTED]"));
+        assert_eq!(sent.network_sent, Some(true));
+        let sealed = ledger.sealed_for(sent.id).expect("sealed evidence captured");
+        assert_eq!(sealed.headers.get("Sec-Private-State-Token").map(|s| s.as_str()), Some("RR_PAYLOAD_123"));
+    }
+
+    #[tokio::test]
+    async fn test_preflight_invalid_origin_is_error_not_panic() {
+        let mut cfg = NetworkConfig::default();
+        cfg.block_private_ips = false;
+        let engine = NetworkEngine::new(cfg);
+        // A client origin with a non-header-safe byte must error, never panic.
+        let bad_origin = "https://example.com\u{0000}";
+        let url = Url::parse("http://127.0.0.1:9/").unwrap();
+        let res = engine.execute_preflight(bad_origin, &url).await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("not a valid header value"));
+    }
+
     #[tokio::test]
     async fn test_network_engine_robots_disallow() {
         let mut cfg = NetworkConfig::default();
@@ -783,3 +1167,58 @@ mod tests {
         assert!(matches!(res, Err(NetworkError::BlockedRobots(_))));
     }
 }
+
+    /// Regression (topic 01, Phase 0): a redirect hop to a private/metadata
+    /// IP must be blocked. reqwest's default `Policy::limited(10)` never
+    /// re-enters the caller's pipeline, so before the per-hop policy a 302
+    /// from any reachable page to `169.254.169.254` bypassed the SSRF check
+    /// entirely — page-drivable cloud-metadata theft.
+    #[tokio::test]
+    async fn test_redirect_hop_to_private_ip_blocked() {
+        // A sink on 127.0.0.1 that replies 302 -> the cloud metadata service.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        // Allow the loopback sink explicitly (the test's "public" origin)
+        // while the private/metadata blocklists stay fully armed.
+        let mut cfg = NetworkConfig::default();
+        cfg.enable_cache = false;
+        let mut engine = NetworkEngine::new(cfg);
+        engine
+            .ip_filter
+            .add_allow_cidr(&format!("{}/32", addr.ip()))
+            .unwrap();
+
+        let req = NetworkRequest::new(&format!("http://{addr}/start"));
+        let res = engine.fetch(req).await;
+        let err = res.err().expect("redirect to the metadata service must fail");
+        assert!(
+            err.to_string().contains("redirect hop blocked"),
+            "the per-hop SSRF policy must fire, got: {err}"
+        );
+    }
+
+    /// Regression (topic 01, Phase 0): the FilteredResolver vets every resolved
+    /// address — resolving `localhost` (-> 127.0.0.1) with the private block
+    /// armed must reject the resolution at connect time, closing the
+    /// separate-resolution DNS-rebinding TOCTOU.
+    #[tokio::test]
+    async fn test_filtered_resolver_blocks_private_dns() {
+        use std::str::FromStr;
+        let resolver = FilteredResolver { filter: IpFilter::new(true) };
+        let name = reqwest::dns::Name::from_str("localhost").expect("valid name");
+        let resolving = reqwest::dns::Resolve::resolve(&resolver, name);
+        let outcome = resolving.await;
+        assert!(outcome.is_err(), "localhost resolves to 127.0.0.1; the resolver must reject it with the private block armed");
+    }

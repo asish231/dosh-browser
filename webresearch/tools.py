@@ -5,9 +5,13 @@ from __future__ import annotations
 SHELL_TOOL = {
     "name": "browser_shell",
     "description": (
-        "Agent-native browser terminal. Use command=help for JSON commands: open, actions, act, net, "
-        "console, eval, skill.*, db, storage, snapshot/diff, layers, frames, tabs, video, read, history, "
-        "cookies, wait, caps, screenshot, frame.eval, ref, trace, watch. "
+        "Agent-native browser terminal. Use command=help for JSON commands: open, actions, act, select, net, "
+        "console, eval, skill.*, db, storage, snapshot/diff, checkpoint/restore, state.snapshot/diff/rollback, "
+        "layers, frames, tabs, video, video.transcript/audio_only/sweep, read (diff=true + since_hashes), "
+        "history, cookies, wait, caps, heap, screenshot, frame.eval, ref, trace, watch, assist, "
+        "sdk.compile/list/call/remove, step, step.reset, cost, cost.record/history/reset, "
+        "contract.assert/template, research.plan/checkpoint/resume/track/list/delete, "
+        "attestation.inspect/handshake/resume, psta.register, gate. "
         "No OS shell. Capture begins on attachment. Scripts run in an isolated bounded control realm."
     ),
     "parameters": {
@@ -28,17 +32,19 @@ TOOLS: list[dict] = [
         "function": {
             "name": "browser_search",
             "description": (
-                "Search the web for an agent. Tries Google HTML first, DuckDuckGo if blocked. "
-                "Prefer this over opening google.com. Returns numbered hits [n] with url + snippet."
+                "Search the web for an agent. Waterfall Google -> Bing -> DuckDuckGo -> Yahoo -> DDG Lite "
+                "with automatic fallback when an engine blocks. Prefer this over opening google.com. "
+                "Returns numbered hits [n] with url + snippet. Accepts q (or query)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "q": {"type": "string"},
+                    "q": {"type": "string", "description": "Search query (query is an accepted alias)"},
+                    "query": {"type": "string", "description": "Alias for q"},
                     "max_hits": {"type": "integer", "default": 8},
-                    "engine": {"type": "string", "enum": ["auto", "google", "ddg"], "default": "auto"},
+                    "engine": {"type": "string", "enum": ["auto", "google", "bing", "ddg", "yahoo", "lite"], "default": "auto"},
                 },
-                "required": ["q"],
+                "anyOf": [{"required": ["q"]}, {"required": ["query"]}],
             },
         },
     },
@@ -67,7 +73,7 @@ TOOLS: list[dict] = [
         "function": {
             "name": "browser_read",
             "description": (
-                "Open a URL. Runs page JS in the built-in QuickJS mini-DOM (not Chromium). "
+                "Open a URL. Runs page JS in the built-in doshgentv8 V8 mini-DOM (not Chromium). "
                 "Returns compact text, numbered links [n], forms, inspect refs [eN], and any bot challenge."
             ),
             "parameters": {
@@ -386,7 +392,7 @@ TOOLS: list[dict] = [
         "function": {
             "name": "browser_frames",
             "description": (
-                "List iframe documents loaded in isolated QuickJS contexts. Returns [fN] refs, "
+                "List iframe documents loaded in isolated doshgentv8 contexts. Returns [fN] refs, "
                 "parent refs, URLs, status, JS counts, challenge flags, and HTML excerpts."
             ),
             "parameters": {
@@ -742,4 +748,229 @@ TOOLS: list[dict] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_dialogs",
+            "description": (
+                "List pending page dialogs (alert/confirm/prompt) recorded by the engine. "
+                "Stage answers with browser_respond_dialog, then re-run the triggering action."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"session_id": {"type": "string"}},
+                "required": ["session_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_login_wall",
+            "description": (
+                "Report the login wall detected on the current page (provider, form evidence), "
+                "or null when none was detected. Detection only — never fills credentials."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"session_id": {"type": "string"}},
+                "required": ["session_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_video_transcript",
+            "description": (
+                "Fetch a video's transcript/subtitles via yt-dlp (--write-subs --skip-download). "
+                "Captures the real subtitle file, sha256-hashes it, and returns plain text. "
+                "No subtitles or absent yt-dlp is reported honestly, never faked. "
+                "Policy: DRM services and known piracy mirrors are refused."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "url": {"type": "string"},
+                    "langs": {"type": "string", "description": "yt-dlp subtitle language selector (default en.*)", "default": "en.*"},
+                    "dest_dir": {"type": "string"},
+                    "use_session": {"type": "boolean", "description": "Pass session cookies to the extractor (default true)"},
+                    "max_bytes": {"type": "integer"},
+                    "timeout": {"type": "number"},
+                },
+                "required": ["session_id", "url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_video_audio_only",
+            "description": (
+                "Download the best AUDIO-ONLY format (yt-dlp -f ba), hashed and size-checked. "
+                "Strict ba: no silent fallback to a muxed video file. Direct audio-file URLs stream "
+                "through the session transport. Absent yt-dlp is reported as a missing capability."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "url": {"type": "string"},
+                    "dest_dir": {"type": "string"},
+                    "use_session": {"type": "boolean"},
+                    "max_bytes": {"type": "integer"},
+                    "timeout": {"type": "number"},
+                },
+                "required": ["session_id", "url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_video_sweep",
+            "description": (
+                "Queue N URLs through the video download lane: per-URL sha256/size/verdict, "
+                "persisted to the workspace audit table. A total byte budget stops the queue "
+                "honestly (remaining URLs reported skipped). Max 50 URLs per call."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "URLs to download and verify"},
+                    "dest_dir": {"type": "string"},
+                    "use_session": {"type": "boolean"},
+                    "max_bytes": {"type": "integer", "description": "Per-URL byte cap"},
+                    "total_max_bytes": {"type": "integer", "description": "Total byte budget across the sweep"},
+                    "timeout": {"type": "number"},
+                },
+                "required": ["session_id", "urls"],
+            },
+        },
+    },
 ]
+
+
+# ---------------------------------------------------------------------------
+# MCP-only extras: the stdio MCP server hosts ONE shared session and offers a
+# few convenience tools beyond the shared agent surface. Schemas live HERE
+# (single source of truth); mcp.py derives its tool list from TOOLS + these.
+# ---------------------------------------------------------------------------
+
+MCP_EXTRA_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_navigate",
+            "description": "Open a URL, execute client-side JavaScript in the doshgentv8 mini-DOM, and return the structured Page snapshot.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The absolute HTTP/HTTPS URL to open"},
+                    "js": {"type": "string", "enum": ["auto", "always", "never"], "default": "auto"},
+                    "max_chars": {"type": "integer", "default": 8000},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_tabs",
+            "description": "Manage multi-tab browsing: list open tabs, open a new tab, switch tabs, or close a tab.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "new", "switch", "close"]},
+                    "tab_id": {"type": "string", "description": "Target tab ID for switch or close"},
+                    "url": {"type": "string", "description": "Optional initial URL for a new tab"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_tls_proceed",
+            "description": "Add a host to the runtime TLS proceed allowlist so overridable certificate errors (untrusted chain, expired, etc.) are accepted without an interstitial. Only works for overridable errors; wrong-host and HSTS-pinned hosts are never overridable.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "Hostname to allow (e.g. 'erp.aktu.ac.in')"},
+                },
+                "required": ["host"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_solve_recaptcha",
+            "description": "Solve the current page's reCAPTCHA v2 challenge through the challenge protocol (anchor -> reload -> payload -> userverify) with vision tile classification. Returns whether a g-recaptcha-response token was obtained (never the token itself). Server-side acceptance is the site's decision.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_rounds": {"type": "integer", "default": 8, "description": "Challenge rounds to attempt"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_add_captcha_token",
+            "description": "Add a captcha token to session cookies for retrying blocked requests.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "token": {"type": "string", "description": "The solved captcha token value"},
+                    "provider": {"type": "string", "enum": ["datadome", "recaptcha", "hcaptcha", "cloudflare"], "description": "The captcha provider"},
+                },
+                "required": ["token", "provider"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_stealth",
+            "description": "Configure or inspect humanised stealth mode (biological Bézier trajectories with tremor, keystroke cadences, smoothed wheel scrolling). Defaults to false for maximum speed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "True to enable humanised stealth mode, False for fast execution mode. Omit to query current state."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_token_usage",
+            "description": "Report total tokens burned by dosh-browser during this session across all web navigation, scraping, and reading tasks.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_acd",
+            "description": "Retrieve the full Agent Content Document (ACD 2.0) with micro-ML semantic classifications (ArticleBody, ProductCard, SearchResult), DOM tag provenance (CSS path & XPath), and clustered collections.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_blocks": {"type": "integer", "default": 200},
+                },
+            },
+        },
+    },
+]
+
+
+def tool_names() -> list[str]:
+    """Every shared agent tool name (the dispatch surface contract)."""
+    return [t["function"]["name"] for t in TOOLS]

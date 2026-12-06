@@ -249,11 +249,55 @@ impl Default for NetworkRecord {
 pub struct RequestRule {
     pub id: u64,
     pub pattern: String,
-    pub action: String, // "block" | "mock" | "redirect"
+    pub action: String, // "block" | "mock" | "redirect" | "header"
     pub status: u16,
     pub body: String,
+    /// Byte-exact binary mock body (base64) — the String body is lossy for
+    /// binary payloads (Topic 11: image dims must decode from real bytes).
+    pub body_b64: Option<String>,
     pub content_type: String,
     pub redirect_url: String,
+    /// Additive request headers for `action == "header"` rules. All matching
+    /// header rules attach their headers; they never decide disposition.
+    pub headers: HashMap<String, String>,
+}
+
+/// True when a rule decides request disposition (block/mock/redirect).
+/// Header rules are additive and must never shadow a disposition rule.
+pub fn is_disposition_action(action: &str) -> bool {
+    matches!(action, "block" | "mock" | "redirect")
+}
+
+/// The shared API-traffic predicate used by BOTH `net.apis` discovery and the
+/// Site-as-SDK compiler, so the two surfaces can never diverge.
+///
+/// Honest source forms: the Rust transport records `source = "network"`
+/// (NetworkEngine dispatch), `"runtime"` (record_runtime_batch), `"cache"`
+/// (RFC 9111 hit), `"rule_mock"` / `"rule_block"` (operator rules). The
+/// initiator kind lives in `initiator_type` ("fetch"/"xmlhttprequest"/...),
+/// NOT in `source` — matching source against "fetch"/"xhr" matches nothing.
+pub fn is_api_record(r: &NetworkRecord) -> bool {
+    // Static assets are NEVER API endpoints regardless of how they were
+    // fetched (the .css-as-endpoint bug: a CSS request carried
+    // initiator_type "fetch" and compiled as a site API — the endpoint
+    // filter was too loose; topic 11's audit finding).
+    const STATIC_ASSET_EXTS: &[&str] = &[
+        ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg",
+        ".ico", ".woff", ".woff2", ".ttf", ".eot", ".webp", ".avif", ".map",
+        ".txt", ".html", ".htm",
+    ];
+    let lower = r.url.to_lowercase();
+    for ext in STATIC_ASSET_EXTS {
+        if lower.ends_with(ext) {
+            return false;
+        }
+    }
+    r.url.contains("/api/")
+        || r.content_type.to_lowercase().contains("json")
+        || r.initiator_type == "fetch"
+        || r.initiator_type == "xmlhttprequest"
+        || r.url.ends_with(".json")
+        || r.url.ends_with(".graphql")
 }
 
 pub struct NetworkLedger {
@@ -307,14 +351,68 @@ impl NetworkLedger {
     ) -> u64 {
         let id = self.next_rule_id;
         self.next_rule_id += 1;
+        // Legacy `header` rules carried their headers as a JSON object in
+        // `body`; lift them into the typed field so both forms apply.
+        let headers = if action == "header" {
+            serde_json::from_str::<HashMap<String, String>>(body).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         self.rules.push(RequestRule {
             id,
             pattern: pattern.to_string(),
             action: action.to_string(),
             status,
             body: body.to_string(),
+            body_b64: None,
             content_type: content_type.to_string(),
             redirect_url: redirect_url.to_string(),
+            headers,
+        });
+        id
+    }
+
+    /// Add a mock rule whose body is BINARY (byte-exact, base64-carried) —
+    /// the image lane and any binary subresource mock needs real bytes.
+    pub fn add_mock_bytes_rule(
+        &mut self,
+        pattern: &str,
+        status: u16,
+        body: &[u8],
+        content_type: &str,
+    ) -> u64 {
+        let id = self.next_rule_id;
+        self.next_rule_id += 1;
+        self.rules.push(RequestRule {
+            id,
+            pattern: pattern.to_string(),
+            action: "mock".to_string(),
+            status,
+            body: String::new(),
+            body_b64: Some(base64::engine::general_purpose::STANDARD.encode(body)),
+            content_type: content_type.to_string(),
+            redirect_url: String::new(),
+            headers: HashMap::new(),
+        });
+        id
+    }
+
+    /// Add an additive request-header rule (e.g. W3C Private State Token
+    /// redemption). Header rules attach headers to every matching request
+    /// and never block/mock/redirect it.
+    pub fn add_header_rule(&mut self, pattern: &str, headers: HashMap<String, String>) -> u64 {
+        let id = self.next_rule_id;
+        self.next_rule_id += 1;
+        self.rules.push(RequestRule {
+            id,
+            pattern: pattern.to_string(),
+            action: "header".to_string(),
+            status: 200,
+            body: String::new(),
+            body_b64: None,
+            content_type: String::new(),
+            redirect_url: String::new(),
+            headers,
         });
         id
     }
@@ -325,8 +423,35 @@ impl NetworkLedger {
         self.rules.len() < before
     }
 
+    /// First matching DISPOSITION rule (block/mock/redirect). Additive header
+    /// rules are skipped here so an origin-wide header rule can never shadow
+    /// a later block/mock rule (the old first-match-any semantics did).
     pub fn match_rule(&self, url: &str) -> Option<&RequestRule> {
-        self.rules.iter().find(|r| url.contains(&r.pattern))
+        self.rules
+            .iter()
+            .find(|r| is_disposition_action(&r.action) && url.contains(&r.pattern))
+    }
+
+    /// ALL matching header rules, in insertion order.
+    pub fn matching_header_rules(&self, url: &str) -> Vec<&RequestRule> {
+        self.rules
+            .iter()
+            .filter(|r| r.action == "header" && url.contains(&r.pattern))
+            .collect()
+    }
+
+    /// Additively merge every matching header rule into `headers`. All
+    /// matching rules attach; on a duplicate header name the later rule wins
+    /// (documented, deterministic). Returns the number of rules applied.
+    pub fn apply_header_rules(&self, url: &str, headers: &mut HashMap<String, String>) -> usize {
+        let matching = self.matching_header_rules(url);
+        let n = matching.len();
+        for rule in matching {
+            for (k, v) in &rule.headers {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
+        n
     }
 
     pub fn append(&mut self, mut record: NetworkRecord) -> u64 {
@@ -823,14 +948,7 @@ impl NetworkLedger {
         let mut endpoints: HashMap<(String, String), Value> = HashMap::new();
 
         for r in &self.records {
-            let is_api = r.url.contains("/api/")
-                || r.content_type.to_lowercase().contains("json")
-                || r.initiator_type == "fetch"
-                || r.initiator_type == "xmlhttprequest"
-                || r.url.ends_with(".json")
-                || r.url.ends_with(".graphql");
-
-            if !is_api {
+            if !is_api_record(r) {
                 continue;
             }
 
@@ -1543,6 +1661,121 @@ mod tests {
         assert_eq!(view["count"], 1);
         assert_eq!(view["rows"][0]["timing"]["ttfb_ms"], 45.0);
         assert_eq!(view["rows"][0]["id"], 1);
+    }
+
+    // ---- Additive header rules + disposition shadowing fix --------------
+
+    #[test]
+    fn test_header_rule_does_not_shadow_block_or_mock() {
+        let mut ledger = NetworkLedger::new(50, false);
+        // Origin-wide header rule registered FIRST (the PST registration shape).
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Sec-Private-State-Token".to_string(), "RR_TOKEN".to_string());
+        let h_id = ledger.add_header_rule("https://shop.example.com", hdrs);
+        // Later, narrower block + mock rules.
+        let b_id = ledger.add_rule("https://shop.example.com/track", "block", 0, "", "", "");
+        let m_id = ledger.add_rule("https://shop.example.com/api/config", "mock", 200, "{}", "application/json", "");
+
+        // Disposition matching skips the header rule entirely.
+        let blocked = ledger.match_rule("https://shop.example.com/track/x").unwrap();
+        assert_eq!(blocked.id, b_id);
+        assert_eq!(blocked.action, "block");
+        let mocked = ledger.match_rule("https://shop.example.com/api/config").unwrap();
+        assert_eq!(mocked.id, m_id);
+        // A URL with only the header rule matching has NO disposition rule.
+        assert!(ledger.match_rule("https://shop.example.com/catalog").is_none());
+        // But the header rule still applies there.
+        let mut headers = HashMap::new();
+        let applied = ledger.apply_header_rules("https://shop.example.com/catalog", &mut headers);
+        assert_eq!(applied, 1);
+        assert_eq!(headers.get("Sec-Private-State-Token").map(|s| s.as_str()), Some("RR_TOKEN"));
+        // Header rules apply even on URLs that will be blocked (disposition wins).
+        assert_eq!(ledger.matching_header_rules("https://shop.example.com/track/x").len(), 1);
+        assert!(h_id > 0);
+    }
+
+    #[test]
+    fn test_header_rules_are_additive_and_later_wins_duplicates() {
+        let mut ledger = NetworkLedger::new(50, false);
+        let mut h1 = HashMap::new();
+        h1.insert("X-One".to_string(), "1".to_string());
+        h1.insert("X-Shared".to_string(), "first".to_string());
+        ledger.add_header_rule("example.com", h1);
+        let mut h2 = HashMap::new();
+        h2.insert("X-Two".to_string(), "2".to_string());
+        h2.insert("X-Shared".to_string(), "second".to_string());
+        ledger.add_header_rule("example.com", h2);
+        let mut headers = HashMap::new();
+        headers.insert("X-Caller".to_string(), "keep".to_string());
+        let n = ledger.apply_header_rules("https://example.com/api", &mut headers);
+        assert_eq!(n, 2);
+        assert_eq!(headers["X-One"], "1");
+        assert_eq!(headers["X-Two"], "2");
+        assert_eq!(headers["X-Shared"], "second");
+        assert_eq!(headers["X-Caller"], "keep");
+        // Non-matching URL gets nothing.
+        let mut other = HashMap::new();
+        assert_eq!(ledger.apply_header_rules("https://elsewhere.org/", &mut other), 0);
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn test_legacy_header_rule_body_json_is_lifted() {
+        // The pre-fix psta.register path passed headers as JSON in `body`.
+        let mut ledger = NetworkLedger::new(50, false);
+        ledger.add_rule(
+            "https://x.example.com",
+            "header",
+            200,
+            r#"{"Sec-Private-State-Token":"LEGACY_RR"}"#,
+            "application/json",
+            "",
+        );
+        let mut headers = HashMap::new();
+        assert_eq!(ledger.apply_header_rules("https://x.example.com/a", &mut headers), 1);
+        assert_eq!(headers["Sec-Private-State-Token"], "LEGACY_RR");
+        assert!(ledger.match_rule("https://x.example.com/a").is_none());
+    }
+
+    #[test]
+    fn test_is_api_record_matches_real_transport_sources() {
+        // Real source forms recorded by the Rust pipeline.
+        let net_rec = NetworkRecord {
+            source: "network".into(),
+            url: "https://a.example.com/api/v1/items".into(),
+            content_type: "application/json".into(),
+            initiator_type: "fetch".into(),
+            ..Default::default()
+        };
+        assert!(is_api_record(&net_rec));
+        let runtime_rec = NetworkRecord {
+            source: "runtime".into(),
+            url: "https://a.example.com/graphql".into(),
+            initiator_type: "xmlhttprequest".into(),
+            ..Default::default()
+        };
+        assert!(is_api_record(&runtime_rec));
+        // JSON content-type alone qualifies (even initiator "other").
+        let json_rec = NetworkRecord {
+            source: "network".into(),
+            url: "https://a.example.com/data".into(),
+            content_type: "application/json; charset=utf-8".into(),
+            initiator_type: "other".into(),
+            ..Default::default()
+        };
+        assert!(is_api_record(&json_rec));
+        // A CSS subresource is not an API.
+        let css_rec = NetworkRecord {
+            source: "network".into(),
+            url: "https://a.example.com/static/app.css".into(),
+            content_type: "text/css".into(),
+            initiator_type: "link".into(),
+            ..Default::default()
+        };
+        assert!(!is_api_record(&css_rec));
+        // The old sdk.rs predicate (source == "fetch"|"xhr") matched NOTHING:
+        assert_ne!(net_rec.source, "fetch");
+        assert_ne!(net_rec.source, "xhr");
     }
 
     #[test]

@@ -34,6 +34,27 @@ pub struct SessionSlot {
     pub attachments: AtomicU64,
     /// Epoch-millis of creation, for idle reporting.
     pub created_ms: u64,
+    /// S4 (topics 09/12): the session's WRITE lease. `lease_id` is None
+    /// when unleased; an active lease fences every other writer.
+    pub lease: tokio::sync::Mutex<Option<Lease>>,
+    /// The highest fencing token ever issued for this session. A writer
+    /// must carry a token >= the session's `fence_high_water` to act —
+    /// a stale lease holder (crashed, network-partitioned) can never
+    /// overwrite a newer writer's work.
+    pub fence_high_water: AtomicU64,
+}
+
+/// A writer lease over one session (S4).
+#[derive(Clone, Debug)]
+pub struct Lease {
+    pub lease_id: String,
+    /// Monotonic fencing token; strictly increasing per session.
+    pub fencing_token: u64,
+    /// Epoch-ms when the lease expires (self-healing after a crashed
+    /// holder: an expired lease may be stolen without an explicit
+    /// release, and the token bump fences the dead holder forever).
+    pub expires_ms: u64,
+    pub heartbeat_ms: u64,
 }
 
 impl SessionSlot {
@@ -42,6 +63,8 @@ impl SessionSlot {
             session: Arc::new(Mutex::new(session)),
             attachments: AtomicU64::new(0),
             created_ms: now_ms(),
+            lease: tokio::sync::Mutex::new(None),
+            fence_high_water: AtomicU64::new(0),
         }
     }
 }
@@ -132,6 +155,82 @@ impl SessionRegistry {
             }
         }
     }
+
+    /// S4: acquire (or steal an expired) WRITE lease on a session.
+    /// Returns the lease with its fencing token. An ACTIVE foreign lease is
+    /// refused; an EXPIRED one is stolen with a token bump (the dead
+    /// holder's token is fenced by the high-water mark forever).
+    pub async fn lease_acquire(&self, id: &str, ttl_ms: u64) -> Result<Lease, String> {
+        let slot = self.get(id).await.ok_or_else(|| format!("no session '{id}'"))?;
+        let mut lease = slot.lease.lock().await;
+        let now = now_ms();
+        if let Some(active) = lease.as_ref() {
+            if active.expires_ms > now {
+                return Err(format!(
+                    "session '{id}' is leased until {} (lease {})",
+                    active.expires_ms, active.lease_id
+                ));
+            }
+            // Expired: steal with a token bump — the old holder is fenced.
+        }
+        let token = slot.fence_high_water.fetch_add(1, Ordering::SeqCst) + 1;
+        let new_lease = Lease {
+            lease_id: format!("lease-{token}-{now}"),
+            fencing_token: token,
+            expires_ms: now + ttl_ms,
+            heartbeat_ms: now,
+        };
+        *lease = Some(new_lease.clone());
+        Ok(new_lease)
+    }
+
+    /// S4: release a lease (only the holder may release).
+    pub async fn lease_release(&self, id: &str, lease_id: &str) -> Result<(), String> {
+        let slot = self.get(id).await.ok_or_else(|| format!("no session '{id}'"))?;
+        let mut lease = slot.lease.lock().await;
+        match lease.as_ref() {
+            Some(active) if active.lease_id == lease_id => {
+                *lease = None;
+                Ok(())
+            }
+            Some(active) => Err(format!(
+                "lease '{}' is not the active lease ('{}')",
+                lease_id, active.lease_id
+            )),
+            None => Err("session has no active lease".to_string()),
+        }
+    }
+
+    /// S4: renew (heartbeat) an active lease; refuses when the lease is
+    /// gone or was stolen (a stale holder learns it lost the session).
+    pub async fn lease_renew(&self, id: &str, lease_id: &str, ttl_ms: u64) -> Result<Lease, String> {
+        let slot = self.get(id).await.ok_or_else(|| format!("no session '{id}'"))?;
+        let mut lease = slot.lease.lock().await;
+        match lease.as_mut() {
+            Some(active) if active.lease_id == lease_id => {
+                let now = now_ms();
+                active.expires_ms = now + ttl_ms;
+                active.heartbeat_ms = now;
+                Ok(active.clone())
+            }
+            _ => Err(format!("lease '{lease_id}' is no longer active")),
+        }
+    }
+
+    /// S4: the fencing check — a writer's token must be >= the session's
+    /// high-water mark. A stale holder (expired + stolen lease) fails this
+    /// even if it still believes it owns the session.
+    pub async fn fencing_valid(&self, id: &str, token: u64) -> bool {
+        match self.get(id).await {
+            Some(slot) => {
+                let high = slot.fence_high_water.load(Ordering::SeqCst);
+                // Valid when the token IS the current high-water (the
+                // latest issued lease) — older tokens are fenced.
+                token == high
+            }
+            None => false,
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -203,5 +302,49 @@ mod tests {
         let (id, _slot) = reg.attach(None, false).await.unwrap();
         assert!(!id.is_empty());
         assert!(reg.get(&id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_lease_is_exclusive_then_releasable() {
+        let reg = SessionRegistry::new(client());
+        let (id, _slot) = reg.create().await;
+        let l1 = reg.lease_acquire(&id, 60_000).await.unwrap();
+        assert_eq!(l1.fencing_token, 1, "first token is 1");
+        // A second writer is refused while the lease is active.
+        let refused = reg.lease_acquire(&id, 60_000).await;
+        assert!(refused.is_err(), "an active lease is exclusive");
+        // The holder releases; a second acquire gets a HIGHER token.
+        reg.lease_release(&id, &l1.lease_id).await.unwrap();
+        let l2 = reg.lease_acquire(&id, 60_000).await.unwrap();
+        assert_eq!(l2.fencing_token, 2, "tokens are strictly increasing");
+        assert!(reg.fencing_valid(&id, l2.fencing_token).await);
+        assert!(
+            !reg.fencing_valid(&id, l1.fencing_token).await,
+            "the OLD token is fenced once a newer lease exists"
+        );
+        // Only the holder may release.
+        assert!(reg.lease_release(&id, &l1.lease_id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_expired_lease_is_stolen_and_old_holder_fenced() {
+        let reg = SessionRegistry::new(client());
+        let (id, _slot) = reg.create().await;
+        // TTL 1ms — the lease expires immediately.
+        let l1 = reg.lease_acquire(&id, 1).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // The second writer steals the EXPIRED lease (self-healing) and
+        // the dead holder's token is fenced forever.
+        let l2 = reg.lease_acquire(&id, 60_000).await.unwrap();
+        assert!(l2.fencing_token > l1.fencing_token);
+        assert!(
+            !reg.fencing_valid(&id, l1.fencing_token).await,
+            "a crashed holder's token must be fenced after the steal"
+        );
+        // The stale holder cannot even renew — it learns it lost the lease.
+        assert!(reg.lease_renew(&id, &l1.lease_id, 60_000).await.is_err());
+        // The new holder renews fine (heartbeat).
+        let renewed = reg.lease_renew(&id, &l2.lease_id, 60_000).await.unwrap();
+        assert!(renewed.expires_ms >= l2.expires_ms);
     }
 }

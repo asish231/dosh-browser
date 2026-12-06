@@ -4,7 +4,7 @@ import asyncio
 import unittest
 
 from quickjs import Context
-from webresearch.engine.runtime import MINIDOM_JS, _host_parse_html, run_scripts
+from webresearch.engine.runtime import _host_eval, MINIDOM_JS, _host_parse_html, run_scripts
 from webresearch.fetch import FetchResult, make_client
 from webresearch.forms import forms
 from webresearch.mcp import McpServer
@@ -117,7 +117,7 @@ class DragAndDropEdgesTests(unittest.TestCase):
                 await session.goto("https://test.local/")
                 ctx = session.current_tab.ctx
                 self.assertIsNotNone(ctx)
-                ctx.eval("__dragSelector('#drag', 0, 180, 3, null, false)")
+                _host_eval(ctx, "__dragSelector('#drag', 0, 180, 3, null, false)")
                 res = ctx.eval("window.log.join(',')")
                 return res
             finally:

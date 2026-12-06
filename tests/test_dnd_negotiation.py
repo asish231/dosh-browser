@@ -23,7 +23,7 @@ import httpx
 import pytest
 from quickjs import Context
 
-from webresearch.engine.runtime import MINIDOM_JS, _host_parse_html
+from webresearch.engine.runtime import _host_eval, MINIDOM_JS, _host_parse_html
 from webresearch.session import Session
 
 BASE = "https://dnd.test"
@@ -83,7 +83,7 @@ async def _drag(page: str, dy: int = 190) -> str:
     session = Session(_client(page), "s_dnd_neg")
     await session.goto(f"{BASE}/", max_chars=20_000)
     ctx = session.current_tab.ctx
-    assert ctx.eval("__dragSelector('#src', 0, %d, 3, null, false)" % dy)
+    assert _host_eval(ctx, "__dragSelector('#src', 0, %d, 3, null, false)" % dy)
     return ctx.eval("window.__ev.join(',')")
 
 
@@ -284,7 +284,7 @@ async def test_non_draggable_source_never_initiates_native_dnd():
     session = Session(_client(page), "s_dnd_phantom")
     await session.goto(f"{BASE}/", max_chars=20_000)
     ctx = session.current_tab.ctx
-    assert ctx.eval("__dragSelector('#fake', 0, 50, 3, null, false)")
+    assert _host_eval(ctx, "__dragSelector('#fake', 0, 50, 3, null, false)")
     ev = ctx.eval("window.__ev.join(',')").split(",")
     # A real browser fires ONLY pointer/mouse events for a non-draggable
     # element: no dragstart, no drag, no dragend — the old heuristic produced
@@ -319,6 +319,6 @@ async def test_dragstart_prevent_default_aborts_native_drag():
     session = Session(_client(page), "s_dnd_abort")
     await session.goto(f"{BASE}/", max_chars=20_000)
     ctx = session.current_tab.ctx
-    assert ctx.eval("__dragSelector('#src', 0, 190, 3, null, false)")
+    assert _host_eval(ctx, "__dragSelector('#src', 0, 190, 3, null, false)")
     ev = ctx.eval("window.__ev.join(',')")
     assert ev == "start", f"a canceled dragstart must abort the whole sequence: {ev}"

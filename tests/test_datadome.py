@@ -138,6 +138,84 @@ class SolveReportingTest(unittest.TestCase):
         self.assertIn("drag", kinds)
         self.assertIn("dropzone", kinds)
 
+    def test_ten_step_pointer_cascade_and_attestation_handshake_lifecycle(self) -> None:
+        import asyncio
+        import json
+        import httpx
+        from webresearch import attestation
+        from webresearch.session import Session
+
+        html = """<!doctype html><html><body>
+        <div class="cf-turnstile" data-sitekey="0x4AAA"></div>
+        <button id="pay">Pay Now</button>
+        <div id="events"></div>
+        <script>
+        var log = [];
+        var btn = document.getElementById('pay');
+        ['pointerover','mouseover','pointerenter','mouseenter','pointermove','mousemove','pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(evName) {
+          btn.addEventListener(evName, function(e) {
+            log.push({ type: evName, trusted: !!e.isTrusted, t: e.timeStamp || 0 });
+          });
+        });
+        btn.addEventListener('click', function() {
+          document.getElementById('events').textContent = JSON.stringify(log);
+        });
+        </script></body></html>"""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                s = Session(client, "att_test")
+                await s.goto("https://shop.example.com/checkout")
+                # 1. Inspect detects Turnstile interstitial and 0 layer contradictions
+                rep = attestation.inspect_attestation(s)
+                self.assertEqual(rep["status"], "human_handshake_required")
+                self.assertEqual(rep["wall"]["kind"], "cloudflare:turnstile")
+                self.assertEqual(rep["layers"]["layer1_transport"]["contradictions"], 0)
+                self.assertEqual(rep["layers"]["layer2_runtime"]["contradictions"], 0)
+
+                # 2. Initiate active human handshake
+                hs = attestation.initiate_handshake(s)
+                self.assertEqual(hs["status"], "human_handshake_required")
+                cp_id = hs["checkpoint_id"]
+
+                # 3. Resume with clearance cookie (secret redacted in output)
+                resumed = attestation.resume_handshake(
+                    s, checkpoint_id=cp_id, cookie_header="cf_clearance=SECRET_CF_VAL; Path=/"
+                )
+                self.assertEqual(resumed["status"], "resumed")
+                self.assertEqual(resumed["ingested_cookie_names"], ["cf_clearance"])
+                self.assertNotIn("SECRET_CF_VAL", json.dumps(resumed))
+
+                # 4. Register W3C RFC 9577 Private State Token
+                pst = attestation.register_private_state_token(
+                    s, origin="https://shop.example.com", redemption_record="RR_TOKEN_SECRET_XYZ"
+                )
+                self.assertTrue(pst["registered"])
+                self.assertNotIn("RR_TOKEN_SECRET_XYZ", json.dumps(pst))
+
+                # 5. Act on button and verify 10-step pointer + mouse cascade & dwell dt > 0
+                act_ref = next(a.ref for a in s.action_surface().actions if a.label == "Pay Now")
+                await s.act(act_ref)
+                ev_raw = s.current_tab.ctx.eval("document.getElementById('events').textContent")
+                events = json.loads(ev_raw)
+                names = [e["type"] for e in events]
+                self.assertEqual(
+                    names,
+                    [
+                        "pointerover", "mouseover", "pointerenter", "mouseenter",
+                        "pointermove", "mousemove", "pointerdown", "mousedown",
+                        "pointerup", "mouseup", "click",
+                    ],
+                )
+                down_t = next(e["t"] for e in events if e["type"] == "mousedown")
+                up_t = next(e["t"] for e in events if e["type"] == "mouseup")
+                self.assertGreaterEqual(up_t - down_t, 45)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

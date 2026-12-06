@@ -104,7 +104,7 @@ class CategoryATests(unittest.TestCase):
         async def run():
             client = httpx.AsyncClient()
             out, info = await run_scripts(html, "https://example.com/", client, force=True)
-            self.assertIn('data-perm-state="granted"', out)
+            self.assertIn('data-perm-state="denied"', out)
             self.assertIn('data-clipboard="ok"', out)
             # M2: enumerateDevices reports the engine's real virtual
             # devices (audio input/output), honestly labeled — the old

@@ -17,7 +17,7 @@ import httpx
 import pytest
 from quickjs import Context
 
-from webresearch.engine.runtime import MINIDOM_JS
+from webresearch.engine.runtime import _host_eval, MINIDOM_JS, _take_host_lane
 from webresearch.session import Session
 
 
@@ -386,6 +386,7 @@ async def test_contenteditable_typing_via_action_surface():
 def test_minidom_contenteditable_property_and_enter():
     ctx = Context()
     ctx.eval(MINIDOM_JS)
+    _take_host_lane(ctx)
     ctx.eval("""
         __load({t: 'html', c: [{t: 'body', c: []}]}, 'https://example.com');
         var ed = document.createElement('div');
@@ -399,7 +400,7 @@ def test_minidom_contenteditable_property_and_enter():
     assert ctx.eval("ed.isContentEditable") is True
     assert ctx.eval("plain.isContentEditable") is False
     # Document-relative path: [html, body, ed]
-    ctx.eval("__typePath([0, 0, 0], '!', null, false)")
+    _host_eval(ctx, "__typePath([0, 0, 0], '!', null, false)")
     assert ctx.eval("ed.textContent") == "hello!"
     assert ctx.eval("globalThis.__lastInput") == "insertText:!"
 

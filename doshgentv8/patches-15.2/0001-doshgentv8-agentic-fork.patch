@@ -1,0 +1,181 @@
+From: dosh-browser authors <dev@doshbrowser.org>
+Subject: [PATCH] doshgentv8 agentic fork: host-clock, seeded RNG, capability gates, fuel, WAASM
+
+Flag-gated policy overlays on stock V8 15.2 (OFF/default = stock behavior):
+  * host-clock injection (JSDate::CurrentTimeValue)
+  * per-isolate seeded RNG (Isolate::random_number_generator)
+  * eval gate (GlobalEval), WebAssembly compile/instantiate gate
+  * WAASM import capability gate (InstanceBuilder::ProcessImports)
+  * fuel infrastructure (consume_fuel); Liftoff per-block call-site is a
+    separate deeper change (LiftoffCompiler has no isolate_ member).
+---
+diff --git a/src/execution/isolate.h b/src/execution/isolate.h
+--- a/src/execution/isolate.h
++++ b/src/execution/isolate.h
+@@ -2221,7 +2221,37 @@
+   size_t elements_deletion_counter() { return elements_deletion_counter_; }
+   void set_elements_deletion_counter(size_t value) {
+     elements_deletion_counter_ = value;
++  }
++
++  // doshgentv8 agentic policy overlays (flag-gated; OFF = stock V8 behavior).
++  bool has_virtual_time() const { return has_virtual_time_; }
++  int64_t virtual_time() const { return virtual_time_; }
++  void set_virtual_time(int64_t time_ms) {
++    has_virtual_time_ = true;
++    virtual_time_ = time_ms;
++  }
++  void clear_virtual_time() { has_virtual_time_ = false; }
++  uint64_t random_seed() const { return random_seed_; }
++  void set_random_seed(uint64_t seed) { random_seed_ = seed; }
++  bool is_eval_allowed() const { return eval_allowed_; }
++  void set_eval_allowed(bool allowed) { eval_allowed_ = allowed; }
++  bool is_wasm_allowed() const { return wasm_allowed_; }
++  void set_wasm_allowed(bool allowed) { wasm_allowed_ = allowed; }
++  bool fuel_enabled() const { return fuel_enabled_; }
++  void enable_fuel(uint64_t budget) { fuel_enabled_ = true; fuel_ = budget; }
++  void disable_fuel() { fuel_enabled_ = false; }
++  uint64_t fuel_remaining() const { return fuel_; }
++  bool consume_fuel(uint64_t units) {
++    if (!fuel_enabled_) return true;
++    if (fuel_ < units) { fuel_ = 0; return false; }
++    fuel_ -= units;
++    return true;
+   }
++  uint32_t waasm_capabilities_mask() const { return waasm_capabilities_mask_; }
++  void set_waasm_capabilities_mask(uint32_t mask) { waasm_capabilities_mask_ = mask; }
++  bool is_waasm_capability_allowed(uint32_t cap) const {
++    return (waasm_capabilities_mask_ & cap) != 0;
++  }
+ 
+ #if V8_ENABLE_WEBASSEMBLY
+   void AddSharedWasmMemory(DirectHandle<WasmMemoryObject> memory_object);
+@@ -3049,6 +3079,16 @@
+ 
+   bool is_frozen_ = false;
+ 
++  // doshgentv8 agentic policy overlay state.
++  bool has_virtual_time_ = false;
++  int64_t virtual_time_ = 0;
++  uint64_t random_seed_ = 0;
++  bool eval_allowed_ = true;
++  bool wasm_allowed_ = true;
++  bool fuel_enabled_ = false;
++  uint64_t fuel_ = 0;
++  uint32_t waasm_capabilities_mask_ = 0x3F;
++
+   friend class HandleScopeImplementer;
+   friend class GlobalSafepoint;
+   friend class heap::HeapTester;
+diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
+--- a/src/execution/isolate.cc
++++ b/src/execution/isolate.cc
+@@ -7086,9 +7086,12 @@
+ }
+ 
+ base::RandomNumberGenerator* Isolate::random_number_generator() {
+-  // TODO(bmeurer) Initialized lazily because it depends on flags; can
+-  // be fixed once the default isolate cleanup is done.
+-  return ensure_rng_exists(&random_number_generator_, v8_flags.random_seed);
++  // doshgentv8: an injected per-isolate seed (deterministic replay) takes
++  // precedence over the global --random-seed flag. random_seed_ == 0 means
++  // "unset", falling back to the flag / entropy. Inject before first use.
++  int seed = random_seed_ != 0 ? static_cast<int>(random_seed_)
++                               : v8_flags.random_seed;
++  return ensure_rng_exists(&random_number_generator_, seed);
+ }
+ 
+ base::RandomNumberGenerator* Isolate::fuzzer_rng() {
+diff --git a/src/objects/js-objects.cc b/src/objects/js-objects.cc
+--- a/src/objects/js-objects.cc
++++ b/src/objects/js-objects.cc
+@@ -5872,6 +5872,12 @@
+ int64_t JSDate::CurrentTimeValue(Isolate* isolate) {
+   if (v8_flags.log_timer_events) LOG(isolate, CurrentTimeEvent());
+   if (v8_flags.correctness_fuzzer_suppressions) return 4;
++
++  // doshgentv8 host-clock injection: a virtual host clock overrides the OS
++  // clock so replay reproduces wall-clock dependence deterministically.
++  if (isolate != nullptr && isolate->has_virtual_time()) {
++    return isolate->virtual_time();
++  }
+ 
+   // According to ECMA-262, section 15.9.1, page 117, the precision of
+   // the number in a Date object representing a particular instant in
+diff --git a/src/wasm/wasm-js.cc b/src/wasm/wasm-js.cc
+--- a/src/wasm/wasm-js.cc
++++ b/src/wasm/wasm-js.cc
+@@ -728,6 +728,12 @@
+   WasmJSApiScope js_api_scope{info, "WebAssembly.compile()"};
+   auto [isolate, i_isolate, thrower] = js_api_scope.isolates_and_thrower();
+   RecordCompilationMethod(i_isolate, kAsyncCompilation);
++
++  // doshgentv8: host capability gate on WebAssembly compilation.
++  if (!i_isolate->is_wasm_allowed()) {
++    thrower.CompileError("WebAssembly is disallowed by the host capability gate");
++    return js_api_scope.AssertException();
++  }
+ 
+   Local<Context> context = isolate->GetCurrentContext();
+   Local<Promise::Resolver> promise_resolver;
+@@ -1188,6 +1194,12 @@
+   auto [isolate, i_isolate, thrower] = js_api_scope.isolates_and_thrower();
+   i_isolate->CountUsage(
+       v8::Isolate::UseCounterFeature::kWebAssemblyInstantiation);
++
++  // doshgentv8: host capability gate on WebAssembly instantiation.
++  if (!i_isolate->is_wasm_allowed()) {
++    thrower.LinkError("WebAssembly is disallowed by the host capability gate");
++    return js_api_scope.AssertException();
++  }
+ 
+   Local<Context> context = isolate->GetCurrentContext();
+ 
+diff --git a/src/builtins/builtins-global.cc b/src/builtins/builtins-global.cc
+--- a/src/builtins/builtins-global.cc
++++ b/src/builtins/builtins-global.cc
+@@ -86,7 +86,8 @@
+   Handle<Object> x = args.atOrUndefined(isolate, 1);
+   DirectHandle<JSFunction> target = args.target();
+   DirectHandle<JSObject> target_global_proxy(target->global_proxy(), isolate);
+-  if (!Builtins::AllowDynamicFunction(isolate, target, target_global_proxy)) {
++  if (!isolate->is_eval_allowed() ||
++      !Builtins::AllowDynamicFunction(isolate, target, target_global_proxy)) {
+     isolate->CountUsage(v8::Isolate::kFunctionConstructorReturnedUndefined);
+     return ReadOnlyRoots(isolate).undefined_value();
+   }
+diff --git a/src/wasm/module-instantiate.cc b/src/wasm/module-instantiate.cc
+--- a/src/wasm/module-instantiate.cc
++++ b/src/wasm/module-instantiate.cc
+@@ -2004,6 +2004,31 @@
+   for (int index = 0; index < num_imports; ++index) {
+     const WasmImport& import = module_->import_table[index];
+ 
++    // doshgentv8: WAASM import capability gate — a module may only import
++    // waasm.* host functions the host has explicitly granted.
++    {
++      const char* wire = reinterpret_cast<const char*>(wire_bytes_.data());
++      std::string mod_name(wire + import.module_name.offset(),
++                           import.module_name.length());
++      if (mod_name == "waasm") {
++        std::string field(wire + import.field_name.offset(),
++                          import.field_name.length());
++        uint32_t cap = 0;
++        if (field == "read_dom") cap = 1;
++        else if (field == "act") cap = 2;
++        else if (field == "emit") cap = 4;
++        else if (field == "net_query") cap = 8;
++        else if (field == "log") cap = 16;
++        else if (field == "snapshot") cap = 32;
++        if (cap != 0 && !isolate_->is_waasm_capability_allowed(cap)) {
++          thrower_->LinkError(
++              "WAASM capability disallowed: waasm.%s without host grant",
++              field.c_str());
++          return false;
++        }
++      }
++    }
++
+     DirectHandle<Object> value = sanitized_imports_[index];
+ 
+     switch (import.kind) {

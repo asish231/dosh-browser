@@ -281,6 +281,64 @@ fn project_tree_into(
     Ok(count)
 }
 
+fn flatten_tree_nodes(
+    node: &serde_json::Value,
+    parent: u32,
+    out: &mut Vec<(parena::TagId, u32, Vec<(String, String)>, String)>,
+) -> Result<(), String> {
+    let obj = node
+        .as_object()
+        .ok_or_else(|| "tree node must be an object".to_string())?;
+    let tag = obj.get("t").and_then(|v| v.as_str()).unwrap_or("");
+    let text = obj.get("x").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let attrs_v = obj.get("a").cloned().unwrap_or(serde_json::json!({}));
+    let mut attrs: Vec<(String, String)> = attrs_v
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let tag_id = if tag == "#text" {
+        parena::TagId::TextNode
+    } else if tag == "document" {
+        parena::TagId::Document
+    } else {
+        parena::TagId::from_name(tag)
+    };
+    let my_id = out.len() as u32;
+    out.push((tag_id, parent, attrs, text));
+
+    if let Some(children) = obj.get("c").and_then(|v| v.as_array()) {
+        for child in children {
+            flatten_tree_nodes(child, my_id, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Synchronize an existing `Parena` in-place from a tree-JSON payload,
+/// preserving `epoch_id` and recording dirty-diff ranges so pre-mutation
+/// checkpoints remain rewindable. Returns the number of mutated/appended nodes.
+pub fn sync_parena_from_tree_json(
+    arena: &mut parena::Parena,
+    tree_json: &str,
+) -> Result<usize, String> {
+    let tree: serde_json::Value =
+        serde_json::from_str(tree_json).map_err(|e| format!("tree json parse: {e}"))?;
+    let mut flat = Vec::new();
+    flatten_tree_nodes(&tree, 0, &mut flat)?;
+    Ok(arena.sync_from_nodes(&flat))
+}
+
 /// Stage-1 pressure-graded near-heap-limit response.
 ///
 /// V8's contract for this callback: it fires when the heap approaches the
@@ -535,6 +593,38 @@ fn host_dispatch(
         return;
     }
 
+    if name == "__dosh_parena_sync" || name == "host_parena_sync" {
+        let tree_json = host_args.first().cloned().unwrap_or_default();
+        if let Ok(mut p_guard) = bridge.parena.lock() {
+            if let Some(p) = p_guard.as_mut() {
+                match sync_parena_from_tree_json(p, &tree_json) {
+                    Ok(changed) => {
+                        let s = v8::String::new(scope, &changed.to_string())
+                            .unwrap_or_else(|| v8::String::empty(scope));
+                        rv.set(s.into());
+                        return;
+                    }
+                    Err(e) => {
+                        let m = v8::String::new(scope, &e)
+                            .unwrap_or_else(|| v8::String::empty(scope));
+                        scope.throw_exception(m.into());
+                        return;
+                    }
+                }
+            } else if let Ok((arena, count)) = parena_from_tree_json(&tree_json) {
+                *p_guard = Some(arena);
+                let s = v8::String::new(scope, &count.to_string())
+                    .unwrap_or_else(|| v8::String::empty(scope));
+                rv.set(s.into());
+                return;
+            }
+        }
+        let m = v8::String::new(scope, "no active parena in engine")
+            .unwrap_or_else(|| v8::String::empty(scope));
+        scope.throw_exception(m.into());
+        return;
+    }
+
     if name == "__dosh_batch_read" || name == "host_batch_read" {
         let ids_json = host_args.first().cloned().unwrap_or_default();
         let ids: Vec<u32> = serde_json::from_str(&ids_json).unwrap_or_default();
@@ -686,6 +776,8 @@ const EXTENSIONS_SCRIPT: &str = r#"
     };
 
     // 5. Capability Gates: eval & wasm & network & waasm
+    const _NativeArrayBuffer = globalThis.ArrayBuffer;
+    const _NativeUint8Array = globalThis.Uint8Array;
     let _evalAllowed = true;
     let _wasmAllowed = true;
     let _waasmCaps = {
@@ -695,8 +787,132 @@ const EXTENSIONS_SCRIPT: &str = r#"
         net_query: true,
         log: true,
         snapshot: true,
+        image_decode: true,
+        kv_get: true,
+        kv_set: true,
+        on_delta: true,
     };
     let _origWebAssembly = typeof WebAssembly !== 'undefined' ? WebAssembly : undefined;
+    const _v8Module = _origWebAssembly ? _origWebAssembly.Module : undefined;
+
+    function __utf8Decode(bufOrBytes) {
+        if (!bufOrBytes) return "";
+        const u8 = (bufOrBytes instanceof _NativeArrayBuffer)
+            ? new _NativeUint8Array(bufOrBytes)
+            : (bufOrBytes instanceof _NativeUint8Array ? bufOrBytes : new _NativeUint8Array(bufOrBytes));
+        if (typeof TextDecoder !== 'undefined') {
+            try { return new TextDecoder().decode(u8); } catch (e) {}
+        }
+        let out = "";
+        let i = 0;
+        while (i < u8.length) {
+            const c = u8[i++];
+            if (c < 0x80) {
+                out += String.fromCharCode(c);
+            } else if ((c & 0xe0) === 0xc0 && i < u8.length) {
+                const c2 = u8[i++] & 0x3f;
+                out += String.fromCharCode(((c & 0x1f) << 6) | c2);
+            } else if ((c & 0xf0) === 0xe0 && i + 1 < u8.length) {
+                const c2 = u8[i++] & 0x3f;
+                const c3 = u8[i++] & 0x3f;
+                out += String.fromCharCode(((c & 0x0f) << 12) | (c2 << 6) | c3);
+            } else if ((c & 0xf8) === 0xf0 && i + 2 < u8.length) {
+                const c2 = u8[i++] & 0x3f;
+                const c3 = u8[i++] & 0x3f;
+                const c4 = u8[i++] & 0x3f;
+                let cp = (((c & 0x07) << 18) | (c2 << 12) | (c3 << 6) | c4) - 0x10000;
+                out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+            }
+        }
+        return out;
+    }
+
+    function __utf8Encode(str) {
+        const s = String(str == null ? "" : str);
+        if (typeof TextEncoder !== 'undefined') {
+            try {
+                const enc = new TextEncoder().encode(s);
+                if (enc instanceof _NativeUint8Array) return enc;
+            } catch (e) {}
+        }
+        const bytes = [];
+        for (let i = 0; i < s.length; i++) {
+            let c = s.charCodeAt(i);
+            if (c < 0x80) {
+                bytes.push(c);
+            } else if (c < 0x800) {
+                bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+            } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+                const c2 = s.charCodeAt(++i);
+                const cp = 0x10000 + (((c & 0x3ff) << 10) | (c2 & 0x3ff));
+                bytes.push(
+                    0xf0 | (cp >> 18),
+                    0x80 | ((cp >> 12) & 0x3f),
+                    0x80 | ((cp >> 6) & 0x3f),
+                    0x80 | (cp & 0x3f)
+                );
+            } else {
+                bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+            }
+        }
+        return new _NativeUint8Array(bytes);
+    }
+
+    // Skillion §4 fix: marshal control-realm / Proxy-wrapped Uint8Array, Array<number>,
+    // sliced views, or hex strings into a genuine V8 ArrayBuffer before WebAssembly compile.
+    globalThis.__toWasmBufferSource = function(src) {
+        if (!src) return src;
+        if (src instanceof _NativeArrayBuffer) return src;
+        if (_v8Module && (src instanceof _v8Module)) return src;
+        if (typeof src === 'string') {
+            const clean = src.trim();
+            if (/^[0-9a-fA-F]+$/.test(clean) && clean.length % 2 === 0) {
+                const out = new _NativeUint8Array(clean.length / 2);
+                for (let i = 0; i < clean.length; i += 2) {
+                    out[i >> 1] = parseInt(clean.slice(i, i + 2), 16);
+                }
+                return out.buffer;
+            }
+        }
+        if (typeof src.byteLength === 'number') {
+            const len = src.byteLength | 0;
+            const out = new _NativeUint8Array(len);
+            for (let i = 0; i < len; i++) {
+                out[i] = src[i] & 0xff;
+            }
+            return out.buffer;
+        }
+        if (Array.isArray(src) || typeof src.length === 'number') {
+            const len = src.length | 0;
+            const out = new _NativeUint8Array(len);
+            for (let i = 0; i < len; i++) {
+                out[i] = src[i] & 0xff;
+            }
+            return out.buffer;
+        }
+        return src;
+    };
+
+    function __checkWaasmCustomSectionCaps(mod) {
+        if (!_v8Module || typeof _v8Module.customSections !== 'function') return;
+        const capSections = _v8Module.customSections(mod, "waasm.capabilities");
+        if (capSections && capSections.length > 0) {
+            const rawText = __utf8Decode(capSections[0]);
+            let capJson = null;
+            try {
+                capJson = JSON.parse(rawText);
+            } catch (e) {
+                capJson = null;
+            }
+            if (Array.isArray(capJson)) {
+                for (const c of capJson) {
+                    if (!globalThis.__getCapabilityGate('waasm.' + c)) {
+                        throw new WebAssembly.LinkError("WAASM capability disallowed: " + c);
+                    }
+                }
+            }
+        }
+    }
 
     globalThis.__setCapabilityGate = function(cap, allowed) {
         if (cap === 'eval') _evalAllowed = !!allowed;
@@ -728,93 +944,213 @@ const EXTENSIONS_SCRIPT: &str = r#"
     // WAASM Host Namespace for Agent-Native WebAssembly
     globalThis.waasm = {
         _lastMemory: null,
+        _lastInstance: null,
+        _lastResult: "",
+        _scratchPtr: 32768,
         setMemory: function(mem) { this._lastMemory = mem; },
+        setInstance: function(inst) {
+            this._lastInstance = inst;
+            if (inst && inst.exports && inst.exports.memory) {
+                this._lastMemory = inst.exports.memory;
+            }
+        },
         getBufferView: function(ptr, len) {
             if (!this._lastMemory || !this._lastMemory.buffer) return null;
-            return new Uint8Array(this._lastMemory.buffer, ptr, len);
+            const buf = this._lastMemory.buffer;
+            const p = Math.max(0, ptr | 0);
+            const l = Math.max(0, Math.min(len | 0, buf.byteLength - p));
+            return new _NativeUint8Array(buf, p, l);
+        },
+        readUtf8: function(ptr, len) {
+            const view = this.getBufferView(ptr, len);
+            if (!view || view.byteLength === 0) return "";
+            return __utf8Decode(view);
+        },
+        writeUtf8: function(str, ptr, maxLen) {
+            const bytes = __utf8Encode(str);
+            this._lastResult = String(str == null ? "" : str);
+            if (!this._lastMemory || !this._lastMemory.buffer) return bytes.byteLength;
+            const buf = this._lastMemory.buffer;
+            const targetPtr = (typeof ptr === 'number' && ptr >= 0) ? (ptr | 0) : this._scratchPtr;
+            if (targetPtr >= buf.byteLength) return 0;
+            const cap = (typeof maxLen === 'number' && maxLen > 0)
+                ? Math.min(maxLen | 0, buf.byteLength - targetPtr)
+                : (buf.byteLength - targetPtr);
+            const n = Math.min(bytes.byteLength, cap);
+            new _NativeUint8Array(buf, targetPtr, n).set(bytes.subarray(0, n));
+            return n;
+        },
+        getLastResult: function() {
+            return this._lastResult;
         },
         read_dom: function(spec_ptr, spec_len) {
             if (!_waasmCaps.read_dom) throw new WebAssembly.LinkError("WAASM capability disallowed: read_dom");
+            const specStr = this.readUtf8(spec_ptr, spec_len);
             if (typeof globalThis.host_waasm_read_dom === 'function') {
-                return globalThis.host_waasm_read_dom(spec_ptr, spec_len);
+                const res = globalThis.host_waasm_read_dom(spec_ptr, spec_len, specStr);
+                if (typeof res === 'string') {
+                    return this.writeUtf8(res, this._scratchPtr);
+                }
+                return res | 0;
             }
             return 0;
         },
         act: function(actions_ptr, actions_len) {
             if (!_waasmCaps.act) throw new WebAssembly.LinkError("WAASM capability disallowed: act");
+            const actStr = this.readUtf8(actions_ptr, actions_len);
             if (typeof globalThis.host_waasm_act === 'function') {
-                return globalThis.host_waasm_act(actions_ptr, actions_len);
+                const res = globalThis.host_waasm_act(actions_ptr, actions_len, actStr);
+                if (typeof res === 'string') {
+                    return this.writeUtf8(res, this._scratchPtr);
+                }
+                return res | 0;
             }
             return 0;
         },
         emit: function(k_ptr, k_len, v_ptr, v_len) {
             if (!_waasmCaps.emit) throw new WebAssembly.LinkError("WAASM capability disallowed: emit");
+            const kStr = this.readUtf8(k_ptr, k_len);
+            const vStr = this.readUtf8(v_ptr, v_len);
             if (typeof globalThis.host_waasm_emit === 'function') {
-                return globalThis.host_waasm_emit(k_ptr, k_len, v_ptr, v_len);
+                const res = globalThis.host_waasm_emit(k_ptr, k_len, v_ptr, v_len, kStr, vStr);
+                return typeof res === 'number' ? (res | 0) : 1;
             }
             return 0;
         },
         net_query: function(query_ptr, query_len) {
             if (!_waasmCaps.net_query) throw new WebAssembly.LinkError("WAASM capability disallowed: net_query");
+            const qStr = this.readUtf8(query_ptr, query_len);
             if (typeof globalThis.host_waasm_net_query === 'function') {
-                return globalThis.host_waasm_net_query(query_ptr, query_len);
+                const res = globalThis.host_waasm_net_query(query_ptr, query_len, qStr);
+                if (typeof res === 'string') {
+                    return this.writeUtf8(res, this._scratchPtr);
+                }
+                return res | 0;
             }
             return 0;
         },
         log: function(level, msg_ptr, msg_len) {
             if (!_waasmCaps.log) throw new WebAssembly.LinkError("WAASM capability disallowed: log");
+            const mStr = this.readUtf8(msg_ptr, msg_len);
             if (typeof globalThis.host_waasm_log === 'function') {
-                return globalThis.host_waasm_log(level, msg_ptr, msg_len);
+                return globalThis.host_waasm_log(level, msg_ptr, msg_len, mStr) | 0;
             }
             return 0;
         },
         snapshot: function(kind) {
             if (!_waasmCaps.snapshot) throw new WebAssembly.LinkError("WAASM capability disallowed: snapshot");
             if (typeof globalThis.host_waasm_snapshot === 'function') {
-                return globalThis.host_waasm_snapshot(kind);
+                return globalThis.host_waasm_snapshot(kind) | 0;
             }
             return 0;
+        },
+        image_decode: function(ref_ptr, ref_len) {
+            if (!_waasmCaps.image_decode) throw new WebAssembly.LinkError("WAASM capability disallowed: image_decode");
+            const refStr = this.readUtf8(ref_ptr, ref_len);
+            if (typeof globalThis.host_waasm_image_decode === 'function') {
+                const res = globalThis.host_waasm_image_decode(ref_ptr, ref_len, refStr);
+                if (typeof res === 'string') {
+                    return this.writeUtf8(res, this._scratchPtr);
+                }
+                return res | 0;
+            }
+            return 0;
+        },
+        kv_get: function(k_ptr, k_len) {
+            if (!_waasmCaps.kv_get) throw new WebAssembly.LinkError("WAASM capability disallowed: kv_get");
+            const kStr = this.readUtf8(k_ptr, k_len);
+            if (typeof globalThis.host_waasm_kv_get === 'function') {
+                const res = globalThis.host_waasm_kv_get(k_ptr, k_len, kStr);
+                if (typeof res === 'string') {
+                    return this.writeUtf8(res, this._scratchPtr);
+                }
+                return res | 0;
+            }
+            return 0;
+        },
+        kv_set: function(k_ptr, k_len, v_ptr, v_len) {
+            if (!_waasmCaps.kv_set) throw new WebAssembly.LinkError("WAASM capability disallowed: kv_set");
+            const kStr = this.readUtf8(k_ptr, k_len);
+            const vStr = this.readUtf8(v_ptr, v_len);
+            if (typeof globalThis.host_waasm_kv_set === 'function') {
+                return globalThis.host_waasm_kv_set(k_ptr, k_len, v_ptr, v_len, kStr, vStr) | 0;
+            }
+            return 0;
+        },
+        deliverDelta: function(deltaPayload) {
+            if (!_waasmCaps.on_delta) throw new WebAssembly.LinkError("WAASM capability disallowed: on_delta");
+            if (!this._lastInstance || !this._lastInstance.exports || typeof this._lastInstance.exports.on_delta !== 'function') {
+                return false;
+            }
+            const jsonStr = typeof deltaPayload === 'string' ? deltaPayload : JSON.stringify(deltaPayload);
+            const written = this.writeUtf8(jsonStr, this._scratchPtr);
+            this._lastInstance.exports.on_delta(this._scratchPtr, written);
+            return true;
         }
     };
+
+    if (_origWebAssembly && _v8Module) {
+        const WrappedModule = function(source) {
+            const buf = globalThis.__toWasmBufferSource(source);
+            return new _v8Module(buf);
+        };
+        WrappedModule.prototype = _v8Module.prototype;
+        if (typeof _v8Module.customSections === 'function') {
+            WrappedModule.customSections = _v8Module.customSections.bind(_v8Module);
+        }
+        if (typeof _v8Module.exports === 'function') {
+            WrappedModule.exports = _v8Module.exports.bind(_v8Module);
+        }
+        if (typeof _v8Module.imports === 'function') {
+            WrappedModule.imports = _v8Module.imports.bind(_v8Module);
+        }
+        _origWebAssembly.Module = WrappedModule;
+    }
+
+    if (_origWebAssembly && _origWebAssembly.compile) {
+        const _v8Compile = _origWebAssembly.compile;
+        _origWebAssembly.compile = function(source) {
+            try {
+                const buf = globalThis.__toWasmBufferSource(source);
+                return _v8Compile.call(this, buf);
+            } catch (e) {
+                return Promise.reject(e);
+            }
+        };
+    }
 
     if (_origWebAssembly && _origWebAssembly.instantiate) {
         const _v8Instantiate = _origWebAssembly.instantiate;
         _origWebAssembly.instantiate = function(source, imports) {
             imports = imports || {};
-            if (source instanceof _origWebAssembly.Module) {
-                const capSections = _origWebAssembly.Module.customSections(source, "waasm.capabilities");
-                if (capSections && capSections.length > 0) {
-                    try {
-                        const dec = new TextDecoder();
-                        const capJson = JSON.parse(dec.decode(capSections[0]));
-                        if (Array.isArray(capJson)) {
-                            for (const c of capJson) {
-                                if (!globalThis.__getCapabilityGate('waasm.' + c)) {
-                                    return Promise.reject(new WebAssembly.LinkError("WAASM capability disallowed: " + c));
-                                }
-                            }
+            try {
+                let modOrBuf = source;
+                if (_v8Module && !(source instanceof _v8Module)) {
+                    modOrBuf = globalThis.__toWasmBufferSource(source);
+                    const probeMod = new _v8Module(modOrBuf);
+                    __checkWaasmCustomSectionCaps(probeMod);
+                } else if (_v8Module && (source instanceof _v8Module)) {
+                    __checkWaasmCustomSectionCaps(source);
+                }
+                if (!imports.waasm) {
+                    imports.waasm = globalThis.waasm;
+                } else {
+                    for (const k in imports.waasm) {
+                        if (!globalThis.__getCapabilityGate('waasm.' + k)) {
+                            return Promise.reject(new WebAssembly.LinkError("WAASM capability disallowed: " + k));
                         }
-                    } catch (e) {
-                        if (e instanceof WebAssembly.LinkError) return Promise.reject(e);
                     }
                 }
-            }
-            if (!imports.waasm) {
-                imports.waasm = globalThis.waasm;
-            } else {
-                for (const k in imports.waasm) {
-                    if (!globalThis.__getCapabilityGate('waasm.' + k)) {
-                        return Promise.reject(new WebAssembly.LinkError("WAASM capability disallowed: " + k));
+                return _v8Instantiate.call(this, modOrBuf, imports).then(function(res) {
+                    const inst = (res && res.instance) ? res.instance : res;
+                    if (inst) {
+                        globalThis.waasm.setInstance(inst);
                     }
-                }
+                    return res;
+                });
+            } catch (e) {
+                return Promise.reject(e);
             }
-            return _v8Instantiate.call(this, source, imports).then(function(res) {
-                const inst = (res && res.instance) ? res.instance : res;
-                if (inst && inst.exports && inst.exports.memory) {
-                    globalThis.waasm.setMemory(inst.exports.memory);
-                }
-                return res;
-            });
         };
     }
 
@@ -822,22 +1158,7 @@ const EXTENSIONS_SCRIPT: &str = r#"
         const _v8Instance = _origWebAssembly.Instance;
         _origWebAssembly.Instance = function(module, imports) {
             imports = imports || {};
-            const capSections = _origWebAssembly.Module.customSections(module, "waasm.capabilities");
-            if (capSections && capSections.length > 0) {
-                try {
-                    const dec = new TextDecoder();
-                    const capJson = JSON.parse(dec.decode(capSections[0]));
-                    if (Array.isArray(capJson)) {
-                        for (const c of capJson) {
-                            if (!globalThis.__getCapabilityGate('waasm.' + c)) {
-                                throw new WebAssembly.LinkError("WAASM capability disallowed: " + c);
-                            }
-                        }
-                    }
-                } catch (e) {
-                    if (e instanceof WebAssembly.LinkError) throw e;
-                }
-            }
+            __checkWaasmCustomSectionCaps(module);
             if (!imports.waasm) {
                 imports.waasm = globalThis.waasm;
             } else {
@@ -848,8 +1169,8 @@ const EXTENSIONS_SCRIPT: &str = r#"
                 }
             }
             const inst = new _v8Instance(module, imports);
-            if (inst && inst.exports && inst.exports.memory) {
-                globalThis.waasm.setMemory(inst.exports.memory);
+            if (inst) {
+                globalThis.waasm.setInstance(inst);
             }
             return inst;
         };
@@ -948,6 +1269,12 @@ const EXTENSIONS_SCRIPT: &str = r#"
         parenaStats: function() {
             const raw = globalThis.__dispatchHost("__dosh_parena_stats");
             return raw ? JSON.parse(raw) : null;
+        },
+        parenaSync: function(treeObjOrJson) {
+            const payload = typeof treeObjOrJson === 'string'
+                ? treeObjOrJson
+                : JSON.stringify(treeObjOrJson);
+            return Number(globalThis.__dispatchHost("__dosh_parena_sync", payload));
         }
     };
 })();
@@ -1285,6 +1612,33 @@ impl DoshEngine {
         let (arena, count) = parena_from_tree_json(tree_json)?;
         self.set_parena(arena);
         Ok(count)
+    }
+
+    /// Synchronize the live Parena in-place from a post-mutation tree JSON,
+    /// preserving `epoch_id` and recording dirty-diff ranges so pre-mutation
+    /// checkpoints remain rewindable.
+    pub fn sync_parena_from_tree_json(&mut self, tree_json: &str) -> Result<usize, String> {
+        let changed = {
+            let mut guard = self.parena.lock().map_err(|e| e.to_string())?;
+            if let Some(p) = guard.as_mut() {
+                sync_parena_from_tree_json(p, tree_json)?
+            } else {
+                let (arena, count) = parena_from_tree_json(tree_json)?;
+                *guard = Some(arena);
+                count
+            }
+        };
+        // The isolate is not entered on this path (this runs on the actor
+        // thread, outside eval_raw), so it must be entered before reporting
+        // the arena delta to V8's external-memory pacer.
+        unsafe {
+            self.isolate.enter();
+        }
+        self.report_external_parena();
+        unsafe {
+            self.isolate.exit();
+        }
+        Ok(changed)
     }
 
 
@@ -2879,5 +3233,136 @@ mod tests {
 
         let stats_json = engine.eval("JSON.stringify(dosh.parenaStats())").unwrap();
         assert!(stats_json.contains("\"node_count\":1"));
+    }
+
+    #[test]
+    fn test_waasm_arraybuffer_marshalling_and_linear_memory_syscalls() {
+        let mut engine = DoshEngine::new(Arc::new(DummySeam)).unwrap();
+
+        // Minimal valid WASM module: (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        let hex_add = "0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b";
+
+        // 1. Compile and instantiate from a Proxy-wrapped Uint8Array, plain Array, and hex string
+        let res = engine
+            .eval(&format!(
+                r#"
+                (function() {{
+                    const hex = "{hex_add}";
+                    const rawArr = [];
+                    for (let i = 0; i < hex.length; i += 2) {{
+                        rawArr.push(parseInt(hex.slice(i, i + 2), 16));
+                    }}
+                    // Proxy-wrapped Uint8Array (simulates control-realm / minidom shim)
+                    const proxyU8 = new Proxy(new Uint8Array(rawArr), {{
+                        get(t, p) {{ return t[p]; }}
+                    }});
+                    const modFromProxy = new WebAssembly.Module(proxyU8);
+                    const inst1 = new WebAssembly.Instance(modFromProxy);
+
+                    const modFromArray = new WebAssembly.Module(rawArr);
+                    const inst2 = new WebAssembly.Instance(modFromArray);
+
+                    const modFromHex = new WebAssembly.Module(hex);
+                    const inst3 = new WebAssembly.Instance(modFromHex);
+
+                    return JSON.stringify([
+                        inst1.exports.add(2, 3),
+                        inst2.exports.add(10, 32),
+                        inst3.exports.add(100, 23)
+                    ]);
+                }})()
+                "#
+            ))
+            .expect("WAASM marshalling eval");
+        assert_eq!(res, "[5,42,123]");
+
+        // 2. Linear-memory readUtf8 / writeUtf8 / syscalls + deliverDelta
+        let mem_res = engine
+            .eval(
+                r#"
+                (function() {
+                    const mem = new WebAssembly.Memory({ initial: 1 });
+                    globalThis.waasm.setMemory(mem);
+                    const written = globalThis.waasm.writeUtf8('{"projection":"actions"}', 128);
+                    const readBack = globalThis.waasm.readUtf8(128, written);
+
+                    let capturedSpec = "";
+                    globalThis.host_waasm_read_dom = function(ptr, len, decoded) {
+                        capturedSpec = decoded;
+                        return '{"actions":[{"ref":"r1"}]}';
+                    };
+                    const respLen = globalThis.waasm.read_dom(128, written);
+                    const respStr = globalThis.waasm.readUtf8(globalThis.waasm._scratchPtr, respLen);
+
+                    let deltaReceived = "";
+                    globalThis.waasm.setInstance({
+                        exports: {
+                            memory: mem,
+                            on_delta: function(ptr, len) {
+                                deltaReceived = globalThis.waasm.readUtf8(ptr, len);
+                            }
+                        }
+                    });
+                    const delivered = globalThis.waasm.deliverDelta({ seq: 1, tag: "button" });
+
+                    return JSON.stringify({
+                        readBack,
+                        capturedSpec,
+                        respStr,
+                        delivered,
+                        deltaReceived: JSON.parse(deltaReceived)
+                    });
+                })()
+                "#,
+            )
+            .expect("WAASM linear memory syscalls");
+        let parsed: serde_json::Value = serde_json::from_str(&mem_res).unwrap();
+        assert_eq!(parsed["readBack"], "{\"projection\":\"actions\"}");
+        assert_eq!(parsed["capturedSpec"], "{\"projection\":\"actions\"}");
+        assert_eq!(parsed["respStr"], "{\"actions\":[{\"ref\":\"r1\"}]}");
+        assert_eq!(parsed["delivered"], true);
+        assert_eq!(parsed["deltaReceived"]["tag"], "button");
+    }
+
+    #[test]
+    fn test_parena_live_dom_sync_and_checkpoint_rewind_in_engine() {
+        let mut engine = DoshEngine::new(Arc::new(DummySeam)).unwrap();
+        let initial_tree = r##"{"t":"document","a":{},"c":[{"t":"div","a":{"id":"app","data-mode":"start"},"c":[{"t":"#text","a":{},"x":"HelloInitial"}]}]}"##;
+        let count = engine.set_parena_from_tree_json(initial_tree).unwrap();
+        assert_eq!(count, 3);
+
+        // Take checkpoint in JS
+        let cp_id: u64 = engine.eval("dosh.checkpoint()").unwrap().parse().unwrap();
+
+        // Sync mutated tree in JS via dosh.parenaSync
+        let mutated_tree = r##"{"t":"document","a":{},"c":[{"t":"div","a":{"id":"app","data-mode":"active"},"c":[{"t":"#text","a":{},"x":"HelloMutated"},{"t":"span","a":{"id":"badge"},"c":[]}]}]}"##;
+        let changed: usize = engine
+            .eval(&format!("dosh.parenaSync({mutated_tree:?})"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(changed, 3); // div attr changed, #text changed, span added
+
+        let node1 = engine.eval("JSON.stringify(dosh.parenaNode(1))").unwrap();
+        assert!(node1.contains("\"active\""));
+        let node2 = engine.eval("JSON.stringify(dosh.parenaNode(2))").unwrap();
+        assert!(node2.contains("\"HelloMutated\""));
+        let stats = engine.eval("JSON.stringify(dosh.parenaStats())").unwrap();
+        assert!(stats.contains("\"node_count\":4"));
+
+        // Rewind to pre-mutation checkpoint
+        let reverted: usize = engine
+            .eval(&format!("dosh.rewind({cp_id})"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(reverted > 0);
+
+        let node1_after = engine.eval("JSON.stringify(dosh.parenaNode(1))").unwrap();
+        assert!(node1_after.contains("\"start\""));
+        let node2_after = engine.eval("JSON.stringify(dosh.parenaNode(2))").unwrap();
+        assert!(node2_after.contains("\"HelloInitial\""));
+        let stats_after = engine.eval("JSON.stringify(dosh.parenaStats())").unwrap();
+        assert!(stats_after.contains("\"node_count\":3"));
     }
 }

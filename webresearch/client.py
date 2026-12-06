@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
 
 
 class Client:
-    def __init__(self, base_url: str = "http://127.0.0.1:4747", timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:4747",
+        timeout: float = 30.0,
+        *,
+        api_token: str | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._http = httpx.AsyncClient(base_url=self.base_url, timeout=timeout)
+        # S16: the server's auth middleware reads `x-api-token` (or a
+        # Bearer token). The SDK must authenticate when the operator arms
+        # WR_API_TOKEN — the old client sent nothing and broke against an
+        # armed server. Explicit parameter wins; env var is the default
+        # so `Client()` works both ways.
+        token = api_token if api_token is not None else os.environ.get("WR_API_TOKEN", "")
+        headers = {"x-api-token": token} if token else {}
+        self._http = httpx.AsyncClient(
+            base_url=self.base_url, timeout=timeout, headers=headers
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()

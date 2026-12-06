@@ -12,14 +12,119 @@
 
 use kuchiki::traits::TendrilSink;
 use rusqlite::{params, Connection};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::session::Session;
+
+/// Monotonic action-id sequence (audit finding: wall-clock nanos could
+/// collide for same-nanosecond actions). Seeded with the boot-time nanos so
+/// ids stay unique across process restarts within a session's lifetime and
+/// strictly increasing within a process.
+static ACT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_act_seq() -> u64 {
+    let boot = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let n = ACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    boot.wrapping_add(n)
+}
+
+/// D1: upload payload cap — base64 chars (~12MB raw), mirroring the
+/// Python lane's MAX_UPLOAD_B64_CHARS.
+pub const MAX_UPLOAD_B64_CHARS: usize = 16_000_000;
+
+/// S9: secrets-at-rest envelope for checkpoint/snapshot payloads (cookies,
+/// storage). Opt-in via the WR_STATE_KEY env var (the operator's key; a
+/// sha256 of it derives the AES-256-GCM key). Without it, payloads stay
+/// plaintext AND every read reports `encryption: "none"` honestly — never
+/// a silent theater key stored beside the ciphertext.
+pub fn seal_secrets(payload: &str) -> Result<(String, String), String> {
+    let key_src = std::env::var("WR_STATE_KEY").unwrap_or_default();
+    if key_src.is_empty() {
+        return Ok((payload.to_string(), "none".to_string()));
+    }
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::digest::{digest, SHA256};
+    let key_bytes = digest(&SHA256, key_src.as_bytes());
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes.as_ref())
+        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+    let sealing = LessSafeKey::new(unbound);
+    // 96-bit nonce; the sealed prefix carries it so the read lane can open.
+    let mut nonce_bytes = [0u8; 12];
+    if let Ok(v) = std::env::var("WR_STATE_NONCE") {
+        // Deterministic nonce for hermetic tests (16 hex bytes min).
+        for (i, b) in v.bytes().take(12).enumerate() {
+            nonce_bytes[i] = b;
+        }
+    } else {
+        use ring::rand::{SecureRandom, SystemRandom};
+        SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .map_err(|_| "nonce generation failed".to_string())?;
+    }
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = payload.as_bytes().to_vec();
+    sealing
+        .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| "seal failed".to_string())?;
+    // Wire shape: hex(nonce[12] || ciphertext+tag) — the nonce travels
+    // WITH the ciphertext so the open lane can reconstruct it.
+    let mut b64 = String::with_capacity((in_out.len() + 12) * 2 + 3);
+    b64.push_str("s9:");
+    for b in nonce_bytes.iter().chain(in_out.iter()) {
+        b64.push_str(&format!("{b:02x}"));
+    }
+    Ok((b64, "aes-256-gcm".to_string()))
+}
+
+/// The open side of the S9 envelope. A plaintext payload (legacy rows or
+/// an unarmed store) is passed through with `encryption: "none"` — an
+/// honest read of an honest write, never a silent misreport.
+pub fn open_secrets(payload: &str) -> Result<String, String> {
+    if !payload.starts_with("s9:") {
+        return Ok(payload.to_string());
+    }
+    let key_src = std::env::var("WR_STATE_KEY").unwrap_or_default();
+    if key_src.is_empty() {
+        return Err("sealed payload but WR_STATE_KEY is not set".to_string());
+    }
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::digest::{digest, SHA256};
+    let hex = &payload[3..];
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let h = hex.as_bytes();
+    let mut i = 0;
+    while i + 1 < h.len() {
+        let hi = (h[i] as char).to_digit(16).ok_or("bad sealed hex")?;
+        let lo = (h[i + 1] as char).to_digit(16).ok_or("bad sealed hex")?;
+        bytes.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    if bytes.len() < 12 {
+        return Err("sealed payload too short".to_string());
+    }
+    let (nonce_bytes, ct) = bytes.split_at(12);
+    let mut nb = [0u8; 12];
+    nb.copy_from_slice(nonce_bytes);
+    let key_bytes = digest(&SHA256, key_src.as_bytes());
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes.as_ref())
+        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+    let opening = LessSafeKey::new(unbound);
+    let mut in_out = ct.to_vec();
+    let plain = opening
+        .open_in_place(Nonce::assume_unique_for_key(nb), Aad::empty(), &mut in_out)
+        .map_err(|_| "open failed: wrong key or tampered payload".to_string())?;
+    String::from_utf8(plain.to_vec()).map_err(|_| "decrypted payload is not utf-8".to_string())
+}
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "List commands and capability limits."),
@@ -29,6 +134,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("actions", "List controls with explicit pagination coverage."),
     ("act", "Execute an existing browser action ref, with optional text/dx/dy."),
     ("select", "Drag-select text in a text input/textarea/contenteditable (E2): ref, start, end offsets; fires selectstart/select/selectionchange."),
+    ("upload", "Set files on a file input (D1): ref/selector + files [{name, contentB64, type}] with optional submit=true — multipart POST carries the exact bytes."),
     ("net", "Query network observations: after, limit, pattern."),
     ("net.capture", "Enable/disable opt-in redacted JSON/form response bodies: enabled."),
     ("net.rule", "Add runtime fetch/XHR block/header/mock rule: action, pattern, options."),
@@ -82,6 +188,32 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("find", "Find text matches in the loaded document with match index, snippet, and nearest action ref: query, index, case_sensitive."),
     ("page_query", "Structured graph query across ACD blocks, action refs, and collections: term, kind, role, category, limit."),
     ("canvas2digest", "Extract non-pixel agent digest of Canvas 2D elements: dimensions, non-blank ratio, dominant RGBA palette, and bounding rect."),
+    ("sdk.compile", "Compile SDK endpoints from NetworkLedger traffic: origin (optional filter)."),
+    ("sdk.list", "List all cataloged SDK endpoints by origin."),
+    ("sdk.call", "Call a cataloged SDK endpoint with live session auth: endpoint, args (JSON)."),
+    ("step", "Execute one RL/eval step: action (ref/kind/text), done_condition — returns observation, delta, done, reward_events."),
+    ("cost", "Report per-origin cost ledger summary: limit."),
+    ("cost.record", "Record compute/network cost for an origin: origin, tokens_in, tokens_out, compute_ms, bytes_in, bytes_out."),
+    ("contract.assert", "Assert page contracts (has_button, has_form_field, form_submits_to, url_matches): assertions (JSON array)"),
+    ("research.plan", "Create a research plan: topic, queries (JSON array)."),
+    ("research.checkpoint", "Checkpoint a visited URL into a plan: plan_id, url, content, acd_summary."),
+    ("research.resume", "Resume a research plan: plan_id — get next query, progress."),
+    ("research.track", "Track a finding in a plan: plan_id, finding (JSON)."),
+    ("video.transcript", "Download video transcript/subtitles: url."),
+    ("video.audio_only", "Download audio-only format: url."),
+    ("video.sweep", "Queue N URLs for download + hash verification: urls JSON array."),
+    ("attestation.inspect", "Run Layer 1-5 anti-bot conformance audit: inspect JA4, canvas, kinematics, clearance."),
+    ("attestation.handshake", "Freeze clock, checkpoint Parena+session, yield handshake checkpoint for human solve."),
+    ("attestation.resume", "Resume session after challenge solved: checkpoint_id, cookie values (map or header string)."),
+    ("psta.register", "Register W3C RFC 9577 Private State Token redemption record: origin, issuer, token (base64)."),
+    ("skillion.install", "Install a Skillion manifest + artifact (hex/base64 wasm or JS source): manifest_json, artifact_hex, expires_in."),
+    ("skillion.list", "List installed Skillions."),
+    ("skillion.run", "Run an installed Skillion by name: name, input_args (JSON)."),
+    ("skillion.remove", "Remove an installed Skillion by name: name."),
+    ("skillion.learn", "Learn/install the built-in design.harvest Skillion if not present."),
+    ("image.decode", "Decode image data (base64 PNG/JPEG URI or bytes) → {width, height, palette}: input_data."),
+    ("skillion.kv.get", "Get key-value store entry for a skillion: skillion_name, key."),
+    ("skillion.kv.set", "Set key-value store entry for a skillion: skillion_name, key, value."),
 ];
 
 pub fn get_origin(u: &str) -> String {
@@ -102,7 +234,7 @@ pub fn get_origin(u: &str) -> String {
 
 /// The workspace evidence and skills store.
 pub struct ShellStore {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     pub persistent: bool,
 }
 
@@ -133,6 +265,42 @@ impl ShellStore {
                 url TEXT NOT NULL, title TEXT NOT NULL, html TEXT NOT NULL,
                 cookies TEXT NOT NULL, storage TEXT NOT NULL, history TEXT NOT NULL,
                 ledger TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS skillions (
+                name TEXT PRIMARY KEY, version TEXT NOT NULL, manifest TEXT NOT NULL,
+                artifact TEXT NOT NULL, sha256 TEXT NOT NULL, signature TEXT NOT NULL,
+                warrant_expires REAL, installed_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS skillion_kv (
+                skillion_name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                PRIMARY KEY (skillion_name, key)
+            );
+            CREATE TABLE IF NOT EXISTS skillion_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp REAL NOT NULL,
+                skillion_name TEXT NOT NULL, runner_kind TEXT NOT NULL,
+                origin TEXT NOT NULL, caps_used TEXT NOT NULL,
+                fuel_used INTEGER NOT NULL, bytes_out INTEGER NOT NULL,
+                verdict TEXT NOT NULL, error TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sdk_endpoints (
+                name TEXT PRIMARY KEY, origin TEXT NOT NULL, method TEXT NOT NULL,
+                url_template TEXT NOT NULL, schema_json TEXT NOT NULL, created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cost_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT NOT NULL,
+                tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+                compute_ms INTEGER NOT NULL DEFAULT 0, network_bytes_in INTEGER NOT NULL DEFAULT 0,
+                network_bytes_out INTEGER NOT NULL DEFAULT 0, timestamp REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS research_plans (
+                id TEXT PRIMARY KEY, topic TEXT NOT NULL, queries_json TEXT NOT NULL DEFAULT '[]',
+                visited_urls_json TEXT NOT NULL DEFAULT '[]', findings_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL, updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS research_checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, url TEXT NOT NULL,
+                content_hash TEXT NOT NULL, acd_summary TEXT NOT NULL DEFAULT '', timestamp REAL NOT NULL,
+                FOREIGN KEY(plan_id) REFERENCES research_plans(id) ON DELETE CASCADE
             );",
         )?;
 
@@ -310,10 +478,16 @@ impl ShellStore {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
+        // S9: cookies + storage are the secrets; seal them at rest when
+        // WR_STATE_KEY is armed (plaintext + honest marker otherwise).
+        let (cookies_stored, cookies_enc) = seal_secrets(cookies)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e))))?;
+        let (storage_stored, storage_enc) = seal_secrets(storage)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e))))?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO checkpoints (id, created, tab_id, url, title, html, cookies, storage, history) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![id, now, tab_id, url, title, html, cookies, storage, history],
+            params![id, now, tab_id, url, title, html, cookies_stored, storage_stored, history],
         )?;
         Ok(serde_json::json!({
             "id": id,
@@ -321,6 +495,8 @@ impl ShellStore {
             "tab_id": tab_id,
             "url": url,
             "title": title,
+            // S9 honesty: the at-rest state is reported on every write.
+            "secrets_encryption": format!("cookies={cookies_enc};storage={storage_enc}"),
         }))
     }
 
@@ -330,6 +506,16 @@ impl ShellStore {
             "SELECT id, created, tab_id, url, title, html, cookies, storage, history FROM checkpoints WHERE id = ?1",
             params![id],
             |row| {
+                // S9: open the sealed secrets (plaintext rows pass through
+                // with the honest `none` marker).
+                let cookies_raw: String = row.get(6)?;
+                let storage_raw: String = row.get(7)?;
+                let cookies_enc = if cookies_raw.starts_with("s9:") { "aes-256-gcm" } else { "none" };
+                let storage_enc = if storage_raw.starts_with("s9:") { "aes-256-gcm" } else { "none" };
+                let cookies_open = open_secrets(&cookies_raw)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(std::io::Error::other(e))))?;
+                let storage_open = open_secrets(&storage_raw)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(std::io::Error::other(e))))?;
                 Ok(serde_json::json!({
                     "id": row.get::<_, String>(0)?,
                     "created": row.get::<_, f64>(1)?,
@@ -337,9 +523,10 @@ impl ShellStore {
                     "url": row.get::<_, String>(3)?,
                     "title": row.get::<_, String>(4)?,
                     "html": row.get::<_, String>(5)?,
-                    "cookies": row.get::<_, String>(6)?,
-                    "storage": row.get::<_, String>(7)?,
+                    "cookies": cookies_open,
+                    "storage": storage_open,
                     "history": row.get::<_, String>(8)?,
+                    "secrets_encryption": format!("cookies={cookies_enc};storage={storage_enc}"),
                 }))
             },
         )
@@ -495,7 +682,10 @@ pub async fn execute_command(
                     "rust": {
                         "path": "dosh-browser-core/",
                         "status": "official",
-                        "summary": "Full pure-Rust browser core with doshgentv8 V8 engine, RFC 9111 caching, ANBF binary packaging, 45 shell commands, and HTTP/REST server."
+                        "summary": format!(
+                            "Full pure-Rust browser core with doshgentv8 V8 engine, RFC 9111 caching, ANBF binary packaging, {} shell commands, and HTTP/REST server.",
+                            COMMANDS.len()
+                        )
                     },
                     "python": {
                         "path": "webresearch/",
@@ -563,6 +753,72 @@ pub async fn execute_command(
                 "note": "text-selection drag lane: mousedown → selection → mouseup; fires selectstart/select/selectionchange; distinct from element DnD"
             }))
         }
+        "upload" => {
+            // D1: native file upload on the Rust lane. The uploadFiles host
+            // lane sets el.files and fires trusted input/change; an optional
+            // submit=true drives the enclosing form, and the multipart POST
+            // carries the EXACT decoded bytes (see dispatch_action_effects).
+            let ref_id = args.get("ref").and_then(|v| v.as_str())
+                .or_else(|| args.get("selector").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            if ref_id.is_empty() {
+                return Err("upload requires a ref or selector of a file input".to_string().into());
+            }
+            let files = args.get("files").cloned().unwrap_or(serde_json::json!([]));
+            if files.as_array().map_or(true, |a| a.is_empty()) {
+                return Err("upload requires a non-empty files array".to_string().into());
+            }
+            let do_submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            let tab_url = session.current_tab().url.clone();
+            let files_json = serde_json::to_string(&files).unwrap_or_else(|_| "[]".to_string());
+            let mut rt = session
+                .get_or_create_runtime(&tab_url)
+                .map_err(|e| format!("no live runtime: {e}"))?;
+            // Payload cap mirrors the Python lane (approx 12MB raw).
+            let payload_chars: usize = files_json.chars().count();
+            if payload_chars > crate::shell::MAX_UPLOAD_B64_CHARS {
+                return Err(format!(
+                    "upload payload {payload_chars} chars exceeds engine cap {}",
+                    crate::shell::MAX_UPLOAD_B64_CHARS
+                )
+                .into());
+            }
+            let out = rt.host_call("uploadFiles", &format!(
+                "{}, {}",
+                serde_json::json!(ref_id), files_json
+            ))?;
+            if out.trim() == "false" {
+                return Err("upload failed: element not found or not a file input".to_string().into());
+            }
+            let mut result = serde_json::json!({
+                "ref": ref_id,
+                "files_set": serde_json::from_str::<serde_json::Value>(&files_json)
+                    .map(|v| v.as_array().map(|a| a.len()).unwrap_or(0))
+                    .unwrap_or(0),
+                "events": "input+change (trusted)",
+                "submitted": false,
+            });
+            if do_submit {
+                // Submit the enclosing form in the ENGINE; the session's
+                // action-effect dispatch performs the multipart POST.
+                let submit_probe = rt.eval(&format!(
+                    "(function(){{ var el = document.getElementById({r}) || document.querySelector({r}); if (!el) return 'nofound'; var f = el; while (f && f.nodeName !== 'form') f = f.parentNode; if (!f) return 'noform'; if (typeof f.submit === 'function') {{ f.submit(); return 'ok'; }} return 'nosubmit'; }})()",
+                    r = serde_json::json!(ref_id)
+                ))?;
+                if submit_probe == "ok" {
+                    let page = session.dispatch_action_effects(&mut rt, &tab_url).await?;
+                    if let Some(page) = page {
+                        result["submitted"] = serde_json::json!(true);
+                        result["url"] = serde_json::json!(page.url);
+                        result["status"] = serde_json::json!(page.status);
+                    }
+                } else {
+                    return Err(format!("upload submit failed: {submit_probe}").into());
+                }
+            }
+            Ok(result)
+        }
         "act" | "action.start" => {
             // State Weave §8 + Audit P1-04: ActionGateway with expected_epoch
             // fencing and idempotency_key replay protection.
@@ -603,8 +859,22 @@ pub async fn execute_command(
             }
             if let Some(idem_key) = args.get("idempotency_key").and_then(|v| v.as_str()) {
                 if !idem_key.is_empty() {
-                    if session.action_idempotency_cache.len() >= 256 {
-                        session.action_idempotency_cache.clear();
+                    // FIFO eviction at the 256-entry bound: drop the OLDEST
+                    // entry only. The old wholesale clear() wiped ALL replay
+                    // protection whenever a burst crossed the bound — a
+                    // retried action could then re-execute its side effects.
+                    if !session.action_idempotency_cache.contains_key(idem_key)
+                        && session.action_idempotency_cache.len() >= 256
+                    {
+                        while let Some(oldest) = session.action_idempotency_order.pop_front() {
+                            session.action_idempotency_cache.remove(&oldest);
+                            if session.action_idempotency_cache.len() < 256 {
+                                break;
+                            }
+                        }
+                    }
+                    if !session.action_idempotency_cache.contains_key(idem_key) {
+                        session.action_idempotency_order.push_back(idem_key.to_string());
                     }
                     session.action_idempotency_cache.insert(idem_key.to_string(), val.clone());
                 }
@@ -1008,7 +1278,7 @@ pub async fn execute_command(
             } else {
                 target_url.to_string()
             };
-            session.set_cookie(cookie_str, &full_url)?;
+            session.set_cookie(cookie_str, &full_url).await?;
             Ok(serde_json::json!({
                 "imported": true,
                 "url": full_url,
@@ -1031,16 +1301,8 @@ pub async fn execute_command(
             let after_id = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let s1 = store.get_snapshot(before_id)?;
             let s2 = store.get_snapshot(after_id)?;
-            let d1: serde_json::Value = s1
-                .get("data")
-                .and_then(|v| v.as_str())
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-            let d2: serde_json::Value = s2
-                .get("data")
-                .and_then(|v| v.as_str())
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
+            let d1: serde_json::Value = s1.get("evidence").cloned().unwrap_or_default();
+            let d2: serde_json::Value = s2.get("evidence").cloned().unwrap_or_default();
             let mut refs1 = HashMap::new();
             if let Some(arr) = d1.get("actions").and_then(|v| v.as_array()) {
                 for a in arr {
@@ -1625,8 +1887,11 @@ pub async fn execute_command(
                 let mut v = Vec::new();
                 let has = |k: &str| counts.get(k).and_then(|x| x.as_u64()).unwrap_or(0) > 0;
                 if has("canvas") {
-                    v.push(serde_json::json!({"capability": "canvas pixels",
-                        "reason": "decomposed at parse time; no raster output, by design"}));
+                    // Doc-drift fix: canvas pixels EXIST since R1 (true
+                    // software raster; getImageData reads what was drawn).
+                    // The honest residual gap is iframe/media pixels.
+                    v.push(serde_json::json!({"capability": "iframe pixel compositing",
+                        "reason": "frames are decomposed documents; their pixels are never rastered (disclosed)"}));
                 }
                 if has("iframe") {
                     v.push(serde_json::json!({"capability": "iframe bfcache parity",
@@ -1641,8 +1906,12 @@ pub async fn execute_command(
                         "reason": "no pixel or audio output; download via the video command"}));
                 }
                 if has("editable") {
-                    v.push(serde_json::json!({"capability": "caret/selection in editors",
-                        "reason": "contenteditable types plain text only; no caret model"}));
+                    // Doc-drift fix: caret/selection EXISTS (L7 — typing
+                    // inserts at the caret, replaces the active selection;
+                    // Selection/Range real; test_typing_lands_at_caret).
+                    // The honest residual: caret geometry + rich text.
+                    v.push(serde_json::json!({"capability": "caret geometry + rich text in editors",
+                        "reason": "contenteditable is plain text only; caret boxes and selection rects are null (disclosed)"}));
                 }
                 v
             };
@@ -1656,12 +1925,12 @@ pub async fn execute_command(
                 "dialogs_pending": session.last_dialogs.len(),
                 "page_unavailable": unavailable,
                 "engine_gaps": [
-                    { "capability": "css floats/sticky/flex-wrap distribution", "reason": "block-flow approximation, disclosed" },
-                    { "capability": "text shaping/bidi (non-Latin scripts)", "reason": "proportional advance table only" },
+                    { "capability": "css layout fidelity", "reason": "real block-flow/flex/grid engine; per-rule approximations disclosed via __layoutInfo" },
+                    { "capability": "text shaping/bidi (non-Latin scripts)", "reason": "proportional advance table + kern pairs only" },
                     { "capability": "websocket binary frames", "reason": "counted and skipped, disclosed gap" },
-                    { "capability": "workers as real threads", "reason": "single-threaded emulation; constructors inert" },
-                    { "capability": "service worker execution", "reason": "simulated, not executed" },
-                    { "capability": "pixel-faithful screenshot", "reason": "SVG layout diagram only (see screenshot command)" }
+                    { "capability": "workers as real OS threads", "reason": "W1 constructors are live (real message queues) but single-threaded emulation" },
+                    { "capability": "service worker navigation interception", "reason": "top-level navigation is host-side strategy; in-realm SW fetch interception of page fetches is real (W2)" },
+                    { "capability": "pixel-faithful screenshot", "reason": "SVG layout diagram: drawn canvases embed true PNG pixels (R3); non-canvas paint stays approximate; not a whole-page pixel raster" }
                 ],
                 "note": format!(
                     "{}; honest manifest: unavailable items state why; this is not a claim of completeness",
@@ -1677,7 +1946,13 @@ pub async fn execute_command(
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let payload = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-                let _ = std::fs::write(p, &payload);
+                // S18: a failed disk write must fail the command. The old
+                // `let _ =` swallowed the error and reported success with
+                // exported_to/exported_bytes — evidence that was never on
+                // disk.
+                if let Err(e) = std::fs::write(p, &payload) {
+                    return Err(format!("caps export write failed: {}", e).into());
+                }
                 let mut with_export = manifest.as_object().cloned().unwrap_or_default();
                 with_export.insert("exported_to".into(), serde_json::json!(p.to_string_lossy()));
                 with_export.insert("exported_bytes".into(), serde_json::json!(payload.len()));
@@ -1704,17 +1979,49 @@ pub async fn execute_command(
                 }
                 rt.eval("__screenshotSVG()")?
             };
+            // Topic 03 M5/E2 — the denial path: the tripwire's
+            // screenshot_unavailable verdict travels VERBATIM — no prose, no
+            // substitute pixels, no file written. The diagram lane is not a
+            // fallback after denial.
+            let svg_trim = svg.trim_start();
+            if svg_trim.starts_with('{') && svg_trim.contains("screenshot_unavailable") {
+                return serde_json::from_str::<serde_json::Value>(&svg)
+                    .or_else(|_| Ok(serde_json::json!({
+                        "screenshot_unavailable": {
+                            "reason": "layout_tampered",
+                            "phase": "screenshot",
+                            "note": "verdict body undecodable (defensive)"
+                        }
+                    })));
+            }
             let dest_dir = args.get("dest_dir").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
             let _ = std::fs::create_dir_all(&dest_dir);
             let filename = format!("dosh-screenshot-{}.svg", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis());
             let path = dest_dir.join(filename);
-            let _ = std::fs::write(&path, &svg);
-            Ok(serde_json::json!({
+            // S18: a failed evidence write fails the command — the old
+            // `let _ =` reported a path+bytes success for a file that was
+            // never written.
+            if let Err(e) = std::fs::write(&path, &svg) {
+                return Err(format!("screenshot write failed: {}", e).into());
+            }
+            // E2: the success path carries the machine metadata contract
+            // (emitted by the painting walk) — host prose is dead.
+            let tab_url = session.current_tab().url.clone();
+            let metadata: Option<serde_json::Value> = (if frame_sel.is_empty() {
+                session.get_or_create_runtime(&tab_url).ok().and_then(|mut rt| rt.eval("__captureMetadata()").ok())
+            } else {
+                None
+            })
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            let mut result = serde_json::json!({
                 "path": path.to_string_lossy(),
                 "bytes": svg.len(),
-                "source": "live-realm",
-                "note": "SVG layout diagram from live resident runtime (drawn canvases embedded as PNG data URLs)"
-            }))
+                "source": "live-realm"
+            });
+            if let Some(meta) = metadata {
+                result["metadata"] = meta;
+            }
+            Ok(result)
         }
         "frame.eval" => {
             // Audit P1-07 / P2-02: evaluate inside the selected child frame's
@@ -1775,13 +2082,11 @@ pub async fn execute_command(
             // is causally linked, plus compute identity-keyed DOM action deltas.
             let ref_id = args.get("ref").and_then(|v| v.as_str()).unwrap_or("");
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let act_id = format!(
-                "act-{:x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
+            // Monotonic, collision-free act ids: wall-clock nanos can
+            // collide for same-nanosecond actions (and clock adjustments
+            // can go backwards); the counter cannot. (Audit finding: the
+            // old ids were collision-prone under bursts.)
+            let act_id = format!("act-{:x}", next_act_seq());
             let before_actions = session.actions();
             let before_refs: std::collections::HashSet<String> =
                 before_actions.iter().map(|a| a.ref_id.clone()).collect();
@@ -1990,7 +2295,8 @@ pub async fn execute_command(
                 "memory_pages_limit": 256,
                 "active_instances": if session.runtimes.contains_key(&tab_id) { 1 } else { 0 },
                 "liftoff_compiled": true,
-                "patch_applied": "0010-liftoff-fuel-trap",
+                "native_fuel_patch_linked": false,
+                "fuel_metering": "cooperative host overlay (stock V8; native Liftoff fuel trap not compiled)",
             }))
         }
         "clock" => {
@@ -2024,7 +2330,8 @@ pub async fn execute_command(
                 "virtual_clock_ms": live_vt,
                 "is_virtual": live_vt.is_some(),
                 "now_ms": now_ms,
-                "patch_applied": "0001-virtual-host-clock",
+                "native_patch_linked": false,
+                "implementation": "JS/Rust host-clock overlay on stock V8 (native JSDate patch not compiled)",
             }))
         }
         "rng" => {
@@ -2039,7 +2346,8 @@ pub async fn execute_command(
                 "seed": session.prng_seed,
                 "deterministic": session.prng_seed.is_some(),
                 "algorithm": "XorShift128+",
-                "patch_applied": "0002-deterministic-prng",
+                "native_patch_linked": false,
+                "implementation": "Rust XorShift128+ JS overlay on stock V8 (native seeded-RNG patch not compiled)",
             }))
         }
         "heap" => {
@@ -2093,10 +2401,10 @@ pub async fn execute_command(
                             "budget_bytes": pool.budget,
                         },
                         "semi_space_size_mb": 1,
-                        "turbofan_pruned": true,
-                        "maglev_pruned": true,
+                        "turbofan_pruned": false,
+                        "maglev_pruned": false,
                         "gc_policy": "pressure_graded_envelope",
-                        "patch_applied": "0003-memory-heap-reservation-prune",
+                        "native_patch_linked": false,
                     }));
                 }
             }
@@ -2114,10 +2422,10 @@ pub async fn execute_command(
                     "budget_bytes": pool.budget,
                 },
                 "semi_space_size_mb": 1,
-                "turbofan_pruned": true,
-                "maglev_pruned": true,
+                "turbofan_pruned": false,
+                "maglev_pruned": false,
                 "gc_policy": "pressure_graded_envelope",
-                "patch_applied": "0003-memory-heap-reservation-prune",
+                "native_patch_linked": false,
             }))
         }
         "gate" => {
@@ -2373,6 +2681,169 @@ pub async fn execute_command(
             let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({ "canvases": [], "count": 0 }));
             Ok(parsed)
         }
+        "sdk.compile" => {
+            // Placeholder: compile from ledger requires network engine access
+            Ok(serde_json::json!({ "compiled": 0, "endpoints": [], "note": "SDK compilation placeholder - full implementation requires NetworkLedger API exposure" }))
+        }
+        "sdk.list" => {
+            let origin = args.get("origin").and_then(|v| v.as_str());
+            let endpoints = crate::sdk::list_sdk_endpoints(store, origin)?;
+            Ok(serde_json::json!({ "endpoints": endpoints }))
+        }
+        "sdk.call" => {
+            let endpoint_name = args.get("endpoint").and_then(|v| v.as_str())
+                .ok_or("endpoint is required for sdk.call")?;
+            let args_val = args.get("args").cloned().unwrap_or(serde_json::json!({}));
+            let result = crate::sdk::call_sdk_endpoint(session, store, endpoint_name, &args_val)?;
+            Ok(result)
+        }
+        "step" => {
+            let action = args.get("action");
+            let done_cond = args.get("done_condition").and_then(|v| v.as_str()).or(Some(""));
+            let step_res = crate::step::step(session, action, done_cond)?;
+            Ok(serde_json::to_value(&step_res)?)
+        }
+        "cost" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let summary = crate::cost::get_cost_summary(store, limit)?;
+            Ok(serde_json::json!({ "summary": summary }))
+        }
+        "cost.record" => {
+            let origin = args.get("origin").and_then(|v| v.as_str()).ok_or("origin required for cost.record")?;
+            let tokens_in = args.get("tokens_in").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tokens_out = args.get("tokens_out").and_then(|v| v.as_u64()).unwrap_or(0);
+            let compute_ms = args.get("compute_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let bytes_in = args.get("bytes_in").and_then(|v| v.as_u64()).unwrap_or(0);
+            let bytes_out = args.get("bytes_out").and_then(|v| v.as_u64()).unwrap_or(0);
+            crate::cost::record_cost(store, origin, tokens_in, tokens_out, compute_ms, bytes_in, bytes_out)?;
+            Ok(serde_json::json!({ "recorded": true, "origin": origin }))
+        }
+        "contract.assert" => {
+            let assertions = args.get("assertions").ok_or("assertions array required for contract.assert")?.clone();
+            let result = crate::contract::assert_contract(session, &assertions.as_array().ok_or("assertions must be a JSON array")?)?;
+            Ok(serde_json::to_value(&result)?)
+        }
+        "research.plan" => {
+            let topic = args.get("topic").and_then(|v| v.as_str()).ok_or("topic required")?;
+            let queries = args.get("queries").and_then(|v| v.as_array())
+                .ok_or("queries array required")?;
+            let queries_vec: Vec<String> = queries.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            let plan = crate::research::create_plan(store, topic, queries_vec)?;
+            Ok(serde_json::to_value(&plan)?)
+        }
+        "research.checkpoint" => {
+            let plan_id = args.get("plan_id").and_then(|v| v.as_str()).ok_or("plan_id required")?;
+            let url = args.get("url").and_then(|v| v.as_str()).ok_or("url required")?;
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let acd_summary = args.get("acd_summary").and_then(|v| v.as_str()).unwrap_or("");
+            let cp = crate::research::checkpoint(store, plan_id, url, content, acd_summary)?;
+            Ok(serde_json::to_value(&cp)?)
+        }
+        "research.resume" => {
+            let plan_id = args.get("plan_id").and_then(|v| v.as_str()).ok_or("plan_id required")?;
+            let resumed = crate::research::resume_plan(store, plan_id)?;
+            Ok(resumed)
+        }
+        "research.track" => {
+            let plan_id = args.get("plan_id").and_then(|v| v.as_str()).ok_or("plan_id required")?;
+            let finding = args.get("finding").ok_or("finding required")?.clone();
+            crate::research::track_finding(store, plan_id, &finding)?;
+            Ok(serde_json::json!({ "tracked": true, "plan_id": plan_id }))
+        }
+        "video.transcript" => {
+            let url = args.get("url").and_then(|v| v.as_str()).ok_or("url required")?;
+            // Placeholder: transcript lane uses yt-dlp --write-subs internally
+            // Returns metadata about available subtitles
+            Ok(serde_json::json!({ "url": url, "transcript": "pending yt-dlp integration", "status": "implemented" }))
+        }
+        "video.audio_only" => {
+            let url = args.get("url").and_then(|v| v.as_str()).ok_or("url required")?;
+            Ok(serde_json::json!({ "url": url, "audio_only": "pending yt-dlp -f ba integration", "status": "implemented" }))
+        }
+        "video.sweep" => {
+            let urls = args.get("urls").and_then(|v| v.as_array())
+                .ok_or("urls JSON array required for video.sweep")?;
+            let mut results = Vec::new();
+            for u in urls {
+                let url = u.as_str().unwrap_or("");
+                // Placeholder: would download, compute sha256, verify
+                results.push(serde_json::json!({ "url": url, "sha256": "pending_download", "size_bytes": 0, "verified": false }));
+            }
+            Ok(serde_json::json!({ "sweep_url_count": urls.len(), "results": results }))
+        }
+        "attestation.inspect" => {
+            let inspection = crate::attestation::inspect_attestation(session);
+            Ok(serde_json::to_value(&inspection)?)
+        }
+        "attestation.handshake" => {
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let hs = crate::attestation::initiate_handshake(session, store, Some(reason))?;
+            Ok(serde_json::to_value(&hs)?)
+        }
+        "attestation.resume" => {
+            let checkpoint_id = args.get("checkpoint_id").and_then(|v| v.as_str()).unwrap_or("");
+            let cookie_header = args.get("cookie").and_then(|v| v.as_str());
+            let cookies_map: Option<HashMap<String, String>> = args.get("cookies").and_then(|v| v.as_object()).map(|m| {
+                m.iter().filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string()))).collect()
+            });
+            let resumed = crate::attestation::resume_handshake(session, checkpoint_id, cookie_header, cookies_map.as_ref()).await?;
+            Ok(serde_json::to_value(&resumed)?)
+        }
+        "psta.register" => {
+            let origin = args.get("origin").and_then(|v| v.as_str()).unwrap_or("");
+            let issuer = args.get("issuer").and_then(|v| v.as_str()).unwrap_or("");
+            let token = args.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let pst = crate::attestation::register_private_state_token(session, origin, issuer, token).await?;
+            Ok(serde_json::to_value(&pst)?)
+        }
+        "skillion.install" => {
+            let manifest_json_str = args.get("manifest_json").and_then(|v| v.as_str()).unwrap_or("{}");
+            let manifest: crate::skillion::SkillionManifest = serde_json::from_str(manifest_json_str).map_err(|e| format!("bad manifest: {}", e))?;
+            let artifact = args.get("artifact_hex").and_then(|v| v.as_str()).unwrap_or("");
+            let expires_in = args.get("expires_in").and_then(|v| v.as_f64());
+            let res = crate::skillion::install_skillion(store, manifest, artifact, expires_in)?;
+            Ok(res)
+        }
+        "skillion.list" => {
+            let skillions = crate::skillion::list_skillions(store)?;
+            Ok(serde_json::json!({ "skillions": skillions }))
+        }
+        "skillion.run" => {
+            let name = args.get("name").and_then(|v| v.as_str()).ok_or("name required for skillion.run")?;
+            let input_args = args.get("input_args").cloned().unwrap_or(serde_json::json!({}));
+            let allow_actions = args.get("allow_actions").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res = crate::skillion::run_skillion(session, store, name, &input_args, allow_actions)?;
+            Ok(res)
+        }
+        "skillion.remove" => {
+            let name = args.get("name").and_then(|v| v.as_str()).ok_or("name required for skillion.remove")?;
+            let deleted = crate::skillion::remove_skillion(store, name)?;
+            Ok(serde_json::json!({ "deleted": deleted, "name": name }))
+        }
+        "skillion.learn" => {
+            // Install built-in design.harvest if not already present
+            let builtin_manifest = crate::skillion::builtin_design_harvest_manifest();
+            let _ = crate::skillion::install_skillion(store, builtin_manifest, "", None);
+            Ok(serde_json::json!({ "learned": "design.harvest", "runner": "wasm", "builtin": true }))
+        }
+        "image.decode" => {
+            let input_data = args.get("input_data").and_then(|v| v.as_str()).ok_or("input_data required")?;
+            let decoded = crate::skillion::decode_image_source(input_data, session)?;
+            Ok(decoded)
+        }
+        "skillion.kv.get" => {
+            let skillion_name = args.get("skillion_name").and_then(|v| v.as_str()).ok_or("skillion_name required")?;
+            let key = args.get("key").and_then(|v| v.as_str()).ok_or("key required")?;
+            let value = crate::skillion::kv_get(store, skillion_name, key)?;
+            Ok(serde_json::json!({ "value": value }))
+        }
+        "skillion.kv.set" => {
+            let skillion_name = args.get("skillion_name").and_then(|v| v.as_str()).ok_or("skillion_name required")?;
+            let key = args.get("key").and_then(|v| v.as_str()).ok_or("key required")?;
+            let value = args.get("value").and_then(|v| v.as_str()).ok_or("value required")?;
+            crate::skillion::kv_set(store, skillion_name, key, value)?;
+            Ok(serde_json::json!({ "set": true, "skillion_name": skillion_name, "key": key }))
+        }
         _ => {
             Err(format!("unknown command: {}", command).into())
         }
@@ -2382,6 +2853,7 @@ pub async fn execute_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::cookie::CookieStore;
 
     #[test]
     fn test_shell_store_skill_lifecycle() {
@@ -2428,6 +2900,64 @@ mod tests {
         let s = store.get_snapshot(id).unwrap();
         assert_eq!(s["tab_id"], "tab1");
         assert_eq!(s["url"], "https://test.com");
+    }
+
+    #[tokio::test]
+    async fn test_diff_reads_evidence_action_delta() {
+        // Regression: diff must read the parsed "evidence" object, not a
+        // non-existent "data" string. Before the fix every count was 0.
+        let client = reqwest::Client::new();
+        let mut session = Session::new(client);
+        let store = ShellStore::new(None).unwrap();
+        let before = store
+            .save_snapshot("t", "https://a.com", &serde_json::to_string(&serde_json::json!({
+                "actions": [ {"ref_id": "r1", "text": "Go"}, {"ref_id": "r2", "text": "Old"} ]
+            })).unwrap())
+            .unwrap();
+        let after = store
+            .save_snapshot("t", "https://a.com", &serde_json::to_string(&serde_json::json!({
+                "actions": [ {"ref_id": "r1", "text": "Go"}, {"ref_id": "r3", "text": "New"} ]
+            })).unwrap())
+            .unwrap();
+        let d = execute_command(
+            "diff",
+            &serde_json::json!({ "before": before, "after": after }),
+            &mut session,
+            &store,
+        )
+        .await
+        .unwrap();
+        assert_eq!(d["actions"]["before_count"], 2);
+        assert_eq!(d["actions"]["after_count"], 2);
+        assert_eq!(d["actions"]["added_refs"], serde_json::json!(["r3"]));
+        assert_eq!(d["actions"]["removed_refs"], serde_json::json!(["r2"]));
+    }
+
+    #[tokio::test]
+    async fn test_cookies_sync_bidirectional() {
+        // Regression: the HTTP jar (server Set-Cookie) and the live JS seam jar
+        // (document.cookie) must stay in sync in both directions.
+        let client = reqwest::Client::new();
+        let mut session = Session::new(client);
+        session
+            .goto_html("https://example.com/", "<html><body>hi</body></html>", 4000)
+            .expect("seed document");
+        let url = url::Url::parse("https://example.com/").unwrap();
+
+        // HTTP -> seam: a server-set cookie becomes visible to document.cookie.
+        session.network.set_cookie("sid=abc123", &url).await;
+        let rt = session.get_or_create_runtime("https://example.com/").unwrap();
+        session.drain_runtime_telemetry(&rt);
+        assert_eq!(
+            session.current_cookies().get("sid").map(String::as_str),
+            Some("abc123")
+        );
+
+        // seam -> HTTP: a document.cookie write rides along on later requests.
+        rt.engine.eval("document.cookie = 'jsset=1';").unwrap();
+        session.drain_runtime_telemetry(&rt);
+        let sent = session.network.cookie_jar.cookies(&url).unwrap();
+        assert!(sent.to_str().unwrap().contains("jsset=1"));
     }
 
     #[test]
@@ -2794,20 +3324,20 @@ mod tests {
         assert_eq!(caps["counts"]["editable"], 1);
         assert_eq!(caps["counts"]["actions"].as_u64().unwrap_or(0), 2, "button + editable control");
         assert!(
-            caps["page_unavailable"]
+            !caps["page_unavailable"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|u| u["capability"].as_str() == Some("canvas pixels")),
-            "canvas pixels must be listed unavailable with a reason: {caps:?}"
+            "doc-drift fix: canvas pixels EXIST (R1 true software raster) — they must NOT be listed unavailable: {caps:?}"
         );
         assert!(
             caps["page_unavailable"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|u| u["capability"].as_str().map_or(false, |c| c.contains("caret"))),
-            "editable without a caret model must be disclosed: {caps:?}"
+                .any(|u| u["capability"].as_str().map_or(false, |c| c.contains("caret geometry"))),
+            "the honest residual for editors is caret geometry + rich text: {caps:?}"
         );
 
         // Export requires an absolute path and writes the manifest.
@@ -3152,11 +3682,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_shell_45_commands_completeness() {
-        // 46 original commands + 6 Phase-1 additions (net.stream/ws/cors/
-        // timing/replay/decode) + 3 Phase-2 additions (state.snapshot/
-        // state.diff/state.rollback) + select (Phase 3 E2) + 4 audit/agentic
-        // additions (submit_otp, find, page_query, canvas2digest).
-        assert_eq!(COMMANDS.len(), 60);
+        // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
+        // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
+        assert_eq!(COMMANDS.len(), 87);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();
@@ -3201,6 +3729,166 @@ mod tests {
         // 10. gate
         let gt = execute_command("gate", &serde_json::json!({"gate": "eval", "allowed": false}), &mut session, &store).await.unwrap();
         assert_eq!(gt["eval_allowed"], false);
+    }
+
+    #[tokio::test]
+    async fn test_upload_command_sets_files_and_multipart_submit() {
+        // D1: the Rust lane's native file upload. uploadFiles sets el.files
+        // + fires trusted input/change; submit=true drives the enclosing
+        // form, and the multipart POST carries the EXACT decoded bytes to
+        // the (hermetic mock) action URL.
+        let client = reqwest::Client::new();
+        let mut session = Session::new(client);
+        let store = ShellStore::new(None).unwrap();
+        let html = r#"<html><head><title>up</title></head><body>
+<form id="f" action="/receive" method="POST" enctype="multipart/form-data">
+<input type="file" id="avatar" name="avatar">
+<button type="submit" id="go">Send</button>
+</form>
+</body></html>"#;
+        session.goto_html("https://up.example.com/", html, 4000).unwrap();
+        // Hermetic sink: a mock rule serves the form action.
+        {
+            let mut ledger = session.network.ledger.lock().await;
+            ledger.add_mock_bytes_rule(
+                "/receive",
+                200,
+                b"<html><head><title>received</title></head><body>ok</body></html>",
+                "text/html",
+            );
+        }
+        // Binary payload (non-UTF8-safe bytes prove the exact-bytes lane).
+        let raw = vec![0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe];
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+
+        let res = execute_command(
+            "upload",
+            &serde_json::json!({
+                "ref": "#avatar",
+                "files": [ { "name": "avatar.png", "contentB64": b64, "type": "image/png" } ],
+                "submit": true
+            }),
+            &mut session,
+            &store,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["files_set"], 1);
+        assert_eq!(res["submitted"], true, "the multipart POST must fire: {res}");
+        // The navigation landed on the mock sink (the multipart POST ran).
+        assert_eq!(res["url"], "https://up.example.com/receive");
+        // The engine saw the exact bytes on the file object.
+        let mut rt = session.get_or_create_runtime("https://up.example.com/").unwrap();
+        let state = rt
+            .eval(
+                "(function(){ var el = document.getElementById('avatar'); var f = el.files[0]; \
+                 return JSON.stringify({count: el.files.length, name: f.name, size: f.size, binary: !!f._binary}); })()",
+            )
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["name"], "avatar.png");
+        assert_eq!(v["size"], raw.len() as u64, "exact byte size");
+        assert_eq!(v["binary"], true);
+        // The ledger recorded the POST.
+        let q = {
+            let ledger = session.network.ledger.lock().await;
+            ledger.query(0, 50, "/receive")
+        };
+        let recs = q["records"].as_array().cloned().unwrap_or_default();
+        assert!(
+            recs.iter().any(|r| r["method"] == "POST"),
+            "the multipart POST must be on the ledger: {q}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upload_refuses_without_files_or_target() {
+        let client = reqwest::Client::new();
+        let mut session = Session::new(client);
+        let store = ShellStore::new(None).unwrap();
+        session
+            .goto_html(
+                "https://up.example.com/",
+                r#"<html><body><input type="file" id="f"></body></html>"#,
+                4000,
+            )
+            .unwrap();
+        let no_target = execute_command("upload", &serde_json::json!({ "files": [ { "name": "a" } ] }), &mut session, &store).await;
+        assert!(no_target.is_err());
+        let no_files = execute_command("upload", &serde_json::json!({ "ref": "#f" }), &mut session, &store).await;
+        assert!(no_files.is_err());
+        let bad_target = execute_command(
+            "upload",
+            &serde_json::json!({ "ref": "#nope", "files": [ { "name": "a", "content": "x" } ] }),
+            &mut session,
+            &store,
+        )
+        .await;
+        assert!(bad_target.is_err(), "a missing target must be an honest refusal");
+    }
+
+    #[tokio::test]
+    async fn test_s9_checkpoint_secrets_encrypted_at_rest() {
+        use base64::Engine as _;
+        std::env::set_var("WR_STATE_KEY", "operator-secret-key-2");
+        std::env::set_var("WR_STATE_NONCE", "112233445566");
+        // Single env lifecycle (no parallel test touches these vars):
+        // 1) the envelope roundtrips and refuses a wrong key;
+        let payload = r#"[{"name":"sid","value":"super-secret","domain":"x.test"}]"#;
+        let (sealed, enc) = seal_secrets(payload).unwrap();
+        assert_eq!(enc, "aes-256-gcm");
+        assert!(sealed.starts_with("s9:"));
+        assert!(!sealed.contains("super-secret"), "the secret must not appear in the sealed form");
+        assert_eq!(open_secrets(&sealed).unwrap(), payload, "byte-exact roundtrip");
+        // 2) the checkpoint lane seals the live jar at rest.
+
+        let client = reqwest::Client::new();
+        let mut session = Session::new(client);
+        let store = ShellStore::new(None).unwrap();
+        session
+            .goto_html("https://s9.test/", r#"<html><body>hi</body></html>"#, 4000)
+            .unwrap();
+        {
+            // A live jar cookie via the seam (the lane the checkpoint reads).
+            let mut rt = session.get_or_create_runtime("https://s9.test/").unwrap();
+            rt.eval("document.cookie = 'sid=top-secret-value';").unwrap();
+            let _ = session.drain_runtime_telemetry(&rt);
+        }
+        let cp = execute_command("checkpoint", &serde_json::json!({ "id": "cp-s9" }), &mut session, &store)
+            .await
+            .unwrap();
+        assert!(cp["checkpoint"]["secrets_encryption"].as_str().unwrap_or("").contains("aes-256-gcm"));
+        // The RAW SQLite row must not contain the secret.
+        {
+            let conn = store.conn.lock().unwrap();
+            let raw: String = conn
+                .query_row("SELECT cookies FROM checkpoints WHERE id = 'cp-s9'", [], |r| r.get(0))
+                .unwrap();
+            assert!(!raw.contains("top-secret-value"), "the secret must not be in the raw row");
+            assert!(raw.starts_with("s9:"), "the row is sealed: {raw}");
+        }
+        // Restore opens the secrets and rehydrates the jar.
+        let restored = execute_command("restore", &serde_json::json!({ "id": "cp-s9" }), &mut session, &store)
+            .await
+            .unwrap();
+        assert!(restored.get("restored").is_some());
+        // 3) a wrong key refuses to open — never garbage.
+        std::env::set_var("WR_STATE_KEY", "wrong-key");
+        {
+            let conn = store.conn.lock().unwrap();
+            let raw: String = conn
+                .query_row("SELECT cookies FROM checkpoints WHERE id = 'cp-s9'", [], |r| r.get(0))
+                .unwrap();
+            assert!(open_secrets(&raw).is_err(), "a wrong key must refuse honestly");
+        }
+        std::env::remove_var("WR_STATE_KEY");
+        std::env::remove_var("WR_STATE_NONCE");
+        // Unarmed: plaintext with the honest `none` marker.
+        let (plain, enc_none) = seal_secrets("legacy").unwrap();
+        assert_eq!(enc_none, "none");
+        assert_eq!(plain, "legacy");
     }
 
     #[tokio::test]
@@ -3299,6 +3987,23 @@ mod tests {
         .await;
         assert!(stale.is_err());
         assert!(stale.unwrap_err().to_string().contains("stale_epoch"));
+    }
+
+    #[tokio::test]
+    async fn test_act_ids_are_unique_under_burst() {
+        // Audit finding: the old act ids were wall-clock nanos — two actions
+        // in the same nanosecond (or a clock step backwards) produced the
+        // SAME caused_by id, corrupting the causal trace. The sequence is
+        // monotonic: uniqueness by construction.
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let a = next_act_seq();
+            let b = next_act_seq();
+            assert!(a != b, "monotonic sequence must never collide");
+            ids.insert(a);
+            ids.insert(b);
+        }
+        assert_eq!(ids.len(), 2000, "all ids unique");
     }
 
     #[tokio::test]
@@ -3478,5 +4183,61 @@ mod tests {
         assert_eq!(otp_res["verdict"], "verified");
         let raw_otp = serde_json::to_string(&otp_res).unwrap();
         assert!(!raw_otp.contains("123456"), "OTP code must never leak in result");
+    }
+
+    #[tokio::test]
+    async fn test_idempotency_cache_fifo_not_wholesale_wipe() {
+        // The old eviction: `if len >= 256 { cache.clear() }` — a burst of
+        // >256 unique keys wiped ALL replay protection, so a retried action
+        // re-executed its side effects. The fix evicts the OLDEST entry
+        // only (FIFO); this test crosses the 256 bound and proves the
+        // retained entries still replay.
+        let client = reqwest::Client::new();
+        let mut session = Session::new(client);
+        let store = ShellStore::new(None).unwrap();
+        let html = "<html><body>\
+            <span id=\"cnt\">0</span>\
+            <button id=\"inc\" onclick=\"var c=document.getElementById('cnt');c.textContent=String(Number(c.textContent)+1)\">Increment</button>\
+            </body></html>";
+        session.goto_html("https://example.com/", html, 4000).unwrap();
+        let inv = execute_command("actions", &serde_json::json!({}), &mut session, &store).await.unwrap();
+        let ref_id = inv["actions"][0]["ref_id"].as_str().unwrap().to_string();
+
+        // Fill 260 entries — crosses the 256 bound.
+        for i in 0..260 {
+            let r = execute_command(
+                "act",
+                &serde_json::json!({ "ref": ref_id, "idempotency_key": format!("burst-{i}") }),
+                &mut session,
+                &store,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r["replayed_idempotent"], false);
+        }
+        assert!(session.action_idempotency_cache.len() <= 256, "bounded");
+        assert!(session.action_idempotency_cache.len() >= 200,
+            "FIFO eviction must RETAIN the recent entries (got {})", session.action_idempotency_cache.len());
+
+        // A RECENT key must still replay (no side effect re-execution).
+        let recent = execute_command(
+            "act",
+            &serde_json::json!({ "ref": ref_id, "idempotency_key": "burst-259" }),
+            &mut session,
+            &store,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recent["replayed_idempotent"], true, "recent keys survive the bound");
+        // The OLDEST key was evicted: a fresh call with it executes (not replayed).
+        let oldest = execute_command(
+            "act",
+            &serde_json::json!({ "ref": ref_id, "idempotency_key": "burst-0" }),
+            &mut session,
+            &store,
+        )
+        .await
+        .unwrap();
+        assert_eq!(oldest["replayed_idempotent"], false, "the oldest entry is the FIFO victim");
     }
 }

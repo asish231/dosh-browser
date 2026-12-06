@@ -13,12 +13,17 @@ import json
 
 from quickjs import Context
 
+from webresearch.engine.runtime import _host_call, _host_eval
 from webresearch.engine.runtime import MINIDOM_JS, _host_parse_html
 
 
 def _ctx():
     ctx = Context()
     ctx.eval(MINIDOM_JS)
+    # T12-D1: take the host-lane credentials at boot (the dispatcher's
+    # self-destructing registration must be consumed by the host side).
+    from webresearch.engine.runtime import _take_host_lane
+    _take_host_lane(ctx)
     ctx.add_callable("host_parse_html", _host_parse_html)
     return ctx
 
@@ -628,12 +633,18 @@ def test_typing_lands_at_caret():
     ctx.eval("""
     __load({t:"document", c:[{t:"input", a:{type:"text", id:"field"}, c:[]}]}, "https://example.com/");
     """)
-    result = ctx.eval("""
+    ctx.eval("""
     (function() {
         var field = document.getElementById("field");
         field.value = "helo";
         field.setSelectionRange(3, 3);
-        __activateSelector("#field", "l", null, false, 1, false);
+        return true;
+    })()
+    """)
+    _host_eval(ctx, '__activateSelector("#field", "l", null, false, 1, false)')
+    result = ctx.eval("""
+    (function() {
+        var field = document.getElementById("field");
         return JSON.stringify({
             value: field.value,
             caret: field.selectionStart
@@ -651,12 +662,18 @@ def test_backspace_at_caret():
     ctx.eval("""
     __load({t:"document", c:[{t:"input", a:{type:"text", id:"field"}, c:[]}]}, "https://example.com/");
     """)
-    result = ctx.eval("""
+    # T12-D1: the key-press minter is host-lane only; the old global is gone.
+    ctx.eval("""
     (function() {
         var field = document.getElementById("field");
         field.value = "helloo";
         field.setSelectionRange(5, 5);
-        __pressKey("#field", "Backspace", false);
+    })()
+    """)
+    _host_call(ctx, "pressKey", ["#field", "Backspace", False])
+    result = ctx.eval("""
+    (function() {
+        var field = document.getElementById("field");
         return JSON.stringify({
             value: field.value,
             caret: field.selectionStart

@@ -60,6 +60,17 @@ pub mod network;
 pub mod tls_policy;
 pub mod identity;
 pub mod daemon_client;
+pub mod datadome;
+pub mod attestation;
+pub mod skillion;
+pub mod sdk;
+pub mod step;
+pub mod cost;
+pub mod contract;
+pub mod research;
+pub mod nav_ledger;
+pub mod parity;
+pub mod persona;
 
 #[cfg(test)]
 mod tests {

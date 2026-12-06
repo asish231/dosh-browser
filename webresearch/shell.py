@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 from collections import deque
 from dataclasses import asdict
@@ -16,7 +17,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from quickjs import Context  # banned for page runtime; legacy tests import it directly
 from webresearch.config import js_engine
 
 from webresearch.telemetry import (
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 COMMANDS = {
     "help": "List commands and capability limits.",
-    "product": "Which lane is official (python) vs experimental (rust), and the active JS engine.",
+    "product": "Which lane is official (rust) vs companion (python), and the active JS engine.",
     "status": "Current session, tab, document, and capture status.",
     "open": "Load url through the normal owned document lifecycle.",
     "actions": "List controls with explicit pagination coverage.",
@@ -65,7 +65,7 @@ COMMANDS = {
     "frames": "Inspect loaded frame realms and message counts, without message payloads.",
     "tabs": "List tabs or switch using id.",
     "video": "Download a video from a legitimate platform: url, dest_dir, format, use_session.",
-    "read": "Read the loaded document's reading projection: offset, limit, max_chars.",
+    "read": "Read the loaded document's reading projection: offset, limit, max_chars; diff=true + since_hashes returns only blocks whose content hash changed since the caller's cursor.",
     "history": "List history entries, or traverse with move (delta) or goto (absolute index).",
     "cookies": "Inspect session cookie names, domains, paths; values are never echoed.",
     "gate": "Configure capability gates: gate=secret_reveal, allowed=bool (audited).",
@@ -78,6 +78,35 @@ COMMANDS = {
     "trace": "Act on a ref and return the causal bundle: DOM delta, network, console, dialogs.",
     "watch": "Subscribe to engine mutations: enable, then drain records with after/limit.",
     "assist": "Run the in-session DevTools agent walkthrough against the live page: inspects cookies, storage, and discovered APIs, then synthesizes a unified replay command. goal (string).",
+    "select": "Drag-select text in a text input/textarea/contenteditable (E2): ref, start, end offsets; fires selectstart/select/selectionchange.",
+    "state.snapshot": "Capture unified state (DOM, live cookie jar, storage, history, ledger) into the state DB: id.",
+    "state.diff": "Structural diff of two state snapshots (added/removed/changed; values never): before, after.",
+    "state.rollback": "Rehydrate session state from a state snapshot: id (ledger is append-only, preserved).",
+    "sdk.compile": "Compile SDK endpoints from NetworkLedger traffic: origin (optional filter).",
+    "sdk.list": "List cataloged SDK endpoints: origin (optional filter).",
+    "sdk.call": "Call a cataloged SDK endpoint with live session auth: endpoint, args (JSON object).",
+    "sdk.remove": "Remove a cataloged SDK endpoint: name.",
+    "step": "Execute one RL/eval step through the host action lane: action {ref,text,dx,dy}, done_condition — observation, identity-keyed delta, done, reward_events.",
+    "step.reset": "Reset the environment via a real navigation: url — fresh observation for episodic RL.",
+    "cost": "Per-origin cost ledger summary: limit.",
+    "cost.record": "Record compute/network cost for an origin: origin, tokens_in, tokens_out, compute_ms, bytes_in, bytes_out.",
+    "cost.history": "Raw cost ledger entries, newest first: origin (optional), limit.",
+    "cost.reset": "Delete cost entries: origin (optional; all when omitted).",
+    "contract.assert": "Assert page contracts with real DOM parsing (has_button, has_link, has_text, has_form_field, form_submits_to, button_posts_to, url_matches, has_input_type, has_meta_tag): assertions (JSON array).",
+    "contract.template": "Derive starter contract assertions from the loaded page's real buttons/forms/links: limit.",
+    "research.plan": "Create a research plan: topic, queries (JSON array).",
+    "research.checkpoint": "Checkpoint a visited URL into a plan (dedup by URL): plan_id, url, content, acd_summary.",
+    "research.resume": "Resume a research plan: plan_id — next query, progress.",
+    "research.track": "Track a finding in a plan: plan_id, finding (JSON object).",
+    "research.list": "List research plans, most recently updated first: limit.",
+    "research.delete": "Delete a research plan and its checkpoints: plan_id.",
+    "attestation.inspect": "Layer 1-5 anti-bot conformance audit with live probes and computed contradictions (unavailable probes say why).",
+    "attestation.handshake": "Freeze clock, checkpoint session (Parena when the facade exposes it), yield a human-handshake checkpoint: reason.",
+    "attestation.resume": "Ingest operator clearance cookies after a handshake: checkpoint_id, cookie (header string) or cookies (map). Clearance is ingested_unverified until probed; probe=true re-opens the guarded URL.",
+    "psta.register": "Register a W3C RFC 9577 Private State Token redemption record and bind it via a real header rule: origin, issuer, token.",
+    "video.transcript": "Fetch a video's transcript/subtitles via yt-dlp (--write-subs --skip-download), hashed + plain text: url, langs, dest_dir, use_session.",
+    "video.audio_only": "Download the best audio-only format (yt-dlp -f ba), hashed + sized: url, dest_dir, use_session.",
+    "video.sweep": "Queue N URLs through the download lane with per-URL sha256/size/verdict and a persisted audit table: urls (JSON array), max_bytes, total_max_bytes.",
 }
 
 _SDK = """
@@ -112,6 +141,10 @@ class ShellStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4_000_000)
         self.conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 65536)
+        # Writer serialization for the Phase-5 ledgers (sdk/cost/research/
+        # sweep) when they are driven from threads; shell commands already
+        # serialize on the asyncio lock.
+        self.lock = threading.Lock()
         self.persistent = path is not None
         self.conn.executescript("""
             CREATE TABLE IF NOT EXISTS skills (
@@ -134,6 +167,35 @@ class ShellStore:
                 cookies TEXT NOT NULL, storage TEXT NOT NULL, history TEXT NOT NULL,
                 ledger TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sdk_endpoints (
+                name TEXT PRIMARY KEY, origin TEXT NOT NULL, method TEXT NOT NULL,
+                url_template TEXT NOT NULL, schema_json TEXT NOT NULL, created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cost_ledger (
+                id INTEGER PRIMARY KEY, origin TEXT NOT NULL,
+                tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+                compute_ms INTEGER NOT NULL DEFAULT 0,
+                network_bytes_in INTEGER NOT NULL DEFAULT 0, network_bytes_out INTEGER NOT NULL DEFAULT 0,
+                timestamp REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS cost_ledger_origin ON cost_ledger (origin);
+            CREATE TABLE IF NOT EXISTS research_plans (
+                id TEXT PRIMARY KEY, topic TEXT NOT NULL,
+                queries_json TEXT NOT NULL, visited_urls_json TEXT NOT NULL,
+                findings_json TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS research_checkpoints (
+                id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, url TEXT NOT NULL,
+                content_hash TEXT NOT NULL, acd_summary TEXT NOT NULL, timestamp REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS research_checkpoints_plan ON research_checkpoints (plan_id);
+            CREATE TABLE IF NOT EXISTS video_sweep_audit (
+                id INTEGER PRIMARY KEY, sweep_id TEXT NOT NULL, url TEXT NOT NULL,
+                path TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
+                verified INTEGER NOT NULL, policy TEXT NOT NULL, error TEXT NOT NULL,
+                verdict TEXT NOT NULL, created REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS video_sweep_audit_sweep ON video_sweep_audit (sweep_id);
         """)
         # Warrant TTL migration (upgrade audit #2): persistent workspaces
         # created before the column need it added; CREATE TABLE IF NOT
@@ -313,37 +375,131 @@ def _limit(value: Any, maximum: int = 1000) -> int:
     return value
 
 
-def _live_cookie_map(s: "Session") -> dict[str, str]:
-    """Read the live cookie jar (httpx) as name→value. The values are
-    persisted into the state DB but are never echoed into command output."""
+def _live_cookie_map(s: "Session") -> list[dict]:
+    """Read the live cookie jar (httpx) as FULL cookie records
+    (name/value/domain/path/secure/expires).
+
+    The audit's S6 finding: the old name→value map dropped
+    domain/path/secure/expiry, and the restore side re-set the values
+    domainless — http.cookiejar's endswith("") matches EVERY host, so an
+    origin-scoped session cookie became a wildcard replay to any site the
+    session later visited. Records keep their scope end to end."""
     jar = getattr(getattr(s, "client", None) and s.client.cookies, "jar", None)
     if jar is not None:
-        return {c.name: c.value for c in jar}
+        return [
+            {
+                "name": c.name,
+                "value": c.value,
+                "domain": c.domain or "",
+                "path": c.path or "/",
+                "secure": bool(c.secure),
+                "expires": getattr(c, "expires", None),
+            }
+            for c in jar
+        ]
     cookies = getattr(s.client, "cookies", None) if getattr(s, "client", None) else None
     if cookies is None:
-        return {}
+        return []
     if hasattr(cookies, "keys"):
-        return {k: cookies[k] for k in cookies.keys()}
+        return [
+            {"name": k, "value": cookies[k], "domain": "", "path": "/",
+             "secure": False, "expires": None}
+            for k in cookies.keys()
+        ]
+    return []
+
+
+def _cookie_scope_host(url) -> str:
+    from urllib.parse import urlparse
+
+    try:
+        return (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _cookie_name_value_map(saved) -> dict:
+    """Normalize a stored cookie payload (full-record list OR legacy
+    name→value map) into name→value for structural diffs."""
+    if isinstance(saved, list):
+        out = {}
+        for r in saved:
+            if isinstance(r, dict) and r.get("name"):
+                out[str(r["name"])] = str(r.get("value", ""))
+        return out
+    if isinstance(saved, dict):
+        return {str(k): str(v) for k, v in saved.items()}
     return {}
 
 
-def _restore_cookie_map(s: "Session", saved: dict) -> None:
-    """Replace the session's live cookie jar with the named values from a
-    state snapshot (full replacement, values-only)."""
+def _restore_cookie_map(s: "Session", saved, default_url: str = "") -> None:
+    """Replace the session's live cookie jar from a snapshot/checkpoint.
+
+    Every cookie is restored WITH its original domain/path/secure scope.
+    Legacy snapshots (a flat name→value map) carry no scope, so each value
+    is scoped to the snapshot origin's host — host-only semantics — and
+    never restored domainless: a domainless cookie in http.cookiejar
+    matches every host (the S6 wildcard-replay bug)."""
+    import http.cookiejar as _cookiejar
+
     client = getattr(s, "client", None)
     if client is None:
         return
+    fallback_host = _cookie_scope_host(default_url or getattr(s, "url", "") or "")
+    client.cookies.clear()
+
+    records: list[dict] = []
+    if isinstance(saved, list):
+        for r in saved:
+            if isinstance(r, dict) and r.get("name"):
+                records.append(r)
+    elif isinstance(saved, dict):
+        for name, value in saved.items():
+            records.append({"name": name, "value": value})
+
     jar = getattr(client.cookies, "jar", None)
-    if jar is not None:
-        client.cookies.clear()
-        for name, value in saved.items():
-            client.cookies.set(name, value)
-    elif hasattr(client.cookies, "keys"):
-        existing = list(client.cookies.keys())
-        for k in existing:
-            del client.cookies[k]
-        for name, value in saved.items():
-            client.cookies[name] = value
+    for r in records:
+        name = str(r.get("name"))
+        value = str(r.get("value", ""))
+        domain = str(r.get("domain") or "")
+        path = str(r.get("path") or "/") or "/"
+        secure = bool(r.get("secure"))
+        expires = r.get("expires")
+        if not name:
+            continue
+        if not domain:
+            if not fallback_host:
+                # No scope information and no origin to pin it to: the
+                # honest action is to SKIP, never to set a wildcard cookie.
+                continue
+            domain = fallback_host
+        try:
+            dom_initial_dot = domain.startswith(".")
+            cookie = _cookiejar.Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain.lstrip("."),
+                domain_specified=dom_initial_dot,
+                domain_initial_dot=dom_initial_dot,
+                path=path,
+                path_specified=True,
+                secure=secure,
+                expires=expires if isinstance(expires, int) else None,
+                discard=False,
+                comment=None,
+                comment_url=None,
+                rest={},
+                rfc2109=False,
+            )
+            if jar is not None:
+                jar.set_cookie(cookie)
+            else:
+                client.cookies.set(name, value, domain=domain.lstrip("."), path=path)
+        except Exception:
+            continue
 
 
 def _diff_storage(before: dict, after: dict) -> tuple[list, list, list]:
@@ -455,7 +611,7 @@ class DoshShell:
             else self.session.current_tab.ctx
         )
         if ctx is None:
-            raise ValueError("no live QuickJS realm; load with js=always or select a scripted document")
+            raise ValueError("no live engine realm; load with js=always or select a scripted document")
         return ctx
 
     def _inventory(self, offset: int, limit: int) -> dict:
@@ -511,7 +667,7 @@ class DoshShell:
             ctx = self._context(frame)
             return json.loads(ctx.eval(probe)), "live-realm", note
         except ValueError as exc:
-            if "no live QuickJS realm" not in str(exc):
+            if "no live engine realm" not in str(exc):
                 raise
         except Exception as exc:  # engine probe failed: honest static fallback
             note = f"live probe failed ({type(exc).__name__}); static tree reported"
@@ -539,7 +695,7 @@ class DoshShell:
     async def _execute(self, name: str, a: dict) -> Any:
         s = self.session
         if name == "help":
-            return {"commands": COMMANDS, "scripting": "isolated synchronous QuickJS control realm, not page eval",
+            return {"commands": COMMANDS, "scripting": "isolated synchronous doshgentv8 control realm, not page eval",
                     "capture": "starts when the shell attaches; earlier activity cannot be recovered",
                     "storage": "metadata by default; values and console messages can contain secrets",
                     "rollback": "unsupported: evidence snapshots cannot undo requests, VM state, or server effects"}
@@ -757,7 +913,9 @@ class DoshShell:
                     "note": "content-addressed refs can change when labels change; not a VM diff"}
         if name == "checkpoint":
             cid = a.get("id") or f"chk_{int(time.time())}"
-            cookies_data = json.dumps([{"name": k, "value": v} for k, v in getattr(s.client, "cookies", {}).items()])
+            # S6: checkpoints store FULL cookie records (domain/path/secure)
+            # so a restore replays with the original scope, never wildcard.
+            cookies_data = json.dumps(_live_cookie_map(s))
             storage_data = json.dumps(getattr(s, "_web_storage", {}))
             tab = getattr(s, "current_tab", None)
             history_data = json.dumps([{"url": p.url, "title": p.title} for p in (tab.history if tab else [])])
@@ -785,9 +943,11 @@ class DoshShell:
             # wants a name->value dict.
             if chk.get("cookies"):
                 try:
-                    pairs = json.loads(chk["cookies"])
-                    cookie_map = {p["name"]: p["value"] for p in pairs} if isinstance(pairs, list) else dict(pairs)
-                    _restore_cookie_map(s, cookie_map)
+                    saved_cookies = json.loads(chk["cookies"])
+                    # New checkpoints store full records; older ones a
+                    # name→value map. Both accepted; legacy values are
+                    # scoped to the checkpoint origin, never domainless (S6).
+                    _restore_cookie_map(s, saved_cookies, default_url=chk["url"])
                 except Exception:
                     pass
             return {"restored": cid, "url": chk["url"], "title": chk["title"], "note": "session rehydrated from checkpoint"}
@@ -824,8 +984,8 @@ class DoshShell:
             b_storage = json.loads(b["storage"] or "{}")
             a_storage = json.loads(af["storage"] or "{}")
             storage_added, storage_removed, storage_changed = _diff_storage(b_storage, a_storage)
-            b_cookies = json.loads(b["cookies"] or "{}")
-            a_cookies = json.loads(af["cookies"] or "{}")
+            b_cookies = _cookie_name_value_map(json.loads(b["cookies"] or "[]"))
+            a_cookies = _cookie_name_value_map(json.loads(af["cookies"] or "[]"))
             cookie_added = sorted(k for k in a_cookies if k not in b_cookies)
             cookie_removed = sorted(k for k in b_cookies if k not in a_cookies)
             cookie_changed = sorted(k for k in a_cookies if k in b_cookies and a_cookies[k] != b_cookies[k])
@@ -866,7 +1026,7 @@ class DoshShell:
                     pass
             if hasattr(s, "_web_storage"):
                 s._web_storage = json.loads(snap["storage"] or "{}")
-            _restore_cookie_map(s, json.loads(snap["cookies"] or "{}"))
+            _restore_cookie_map(s, json.loads(snap["cookies"] or "[]"), default_url=snap["url"])
             return {"restored": cid, "url": snap["url"], "title": snap["title"],
                     "ledger_rolled_back": False,
                     "note": "document, storage, history, and live cookie jar rehydrated from the state DB; the network ledger is append-only — it is preserved for audit, never rolled back"}
@@ -929,13 +1089,38 @@ class DoshShell:
                         if b.content_hash:
                             entry["content_hash"] = b.content_hash
                         all_blocks.append(entry)
-            if a.get("since_hashes"):
-                since_set = set(a["since_hashes"])
-                all_blocks = [blk for blk in all_blocks if blk.get("content_hash") not in since_set]
-            if not all_blocks:
+            diff_mode = a.get("diff", False)
+            if not isinstance(diff_mode, bool):
+                raise ValueError("diff must be boolean")
+            since = a.get("since_hashes") or []
+            if not isinstance(since, list) or not all(isinstance(h, str) for h in since):
+                raise ValueError("since_hashes must be a JSON array of content-hash strings")
+            # The caller's next cursor: every current block hash, captured
+            # BEFORE filtering (Rust read since_hashes semantics).
+            cursor_hashes = [blk["content_hash"] for blk in all_blocks if blk.get("content_hash")]
+            unhashed = sum(1 for blk in all_blocks if not blk.get("content_hash"))
+            had_acd_blocks = bool(all_blocks)
+            unchanged = 0
+            if diff_mode or since:
+                since_set = set(since)
+                # Diff-first reading: only blocks whose content hash is NOT in
+                # the caller's cursor are returned. Unhashed blocks (page-view
+                # fallback) cannot prove unchangedness — they are returned and
+                # counted honestly.
+                kept = []
+                for blk in all_blocks:
+                    h = blk.get("content_hash")
+                    if h and h in since_set:
+                        unchanged += 1
+                    else:
+                        kept.append(blk)
+                all_blocks = kept
+            if not all_blocks and not (diff_mode or since):
                 # Form-heavy pages can compile zero reading blocks (the ACD
                 # keeps controls in its action projection instead). Fall back
                 # to the page view, split on paragraph breaks, and say so.
+                # In diff mode an empty result means "nothing changed" — the
+                # fallback must NOT resurrect the whole page.
                 source = "page-view"
                 all_blocks = [
                     {"type": "text", "text": part}
@@ -943,7 +1128,7 @@ class DoshShell:
                     if part.strip()
                 ]
             else:
-                source = "acd-blocks"
+                source = "acd-blocks" if had_acd_blocks else "page-view"
             rows = all_blocks[offset:offset + limit]
             for row in rows:
                 if len(row["text"]) > max_chars:
@@ -955,6 +1140,15 @@ class DoshShell:
                    "omitted_after": max(0, len(all_blocks) - offset - limit),
                    "next_offset": offset + limit if offset + limit < len(all_blocks) else None,
                    "note": "reading projection; navigation chrome is filtered, use actions for controls"}
+            if diff_mode:
+                res["diff"] = {
+                    "mode": "since_hashes",
+                    "cursor": cursor_hashes,
+                    "unchanged": unchanged,
+                    "unhashed_returned": unhashed,
+                    "note": "pass diff.cursor back as since_hashes on the next read to get only changed blocks; "
+                            "unhashed blocks are always returned (unchangedness cannot be proven for them)",
+                }
             if page.acd is not None and page.acd.collections:
                 res["collections"] = [c.model_dump() for c in page.acd.collections]
             return res
@@ -1185,36 +1379,91 @@ class DoshShell:
             return out
         if name == "caps":
             counts, source, probe_note = self._caps_counts(a.get("frame", ""))
+            # Truthful manifest (re-audit): capabilities verified against
+            # minidom.js + passing engine tests are reported AVAILABLE with
+            # evidence; only real, verified gaps are listed as unavailable.
             unavailable = []
+            page_available = []
             if counts.get("canvas"):
-                unavailable.append({"capability": "canvas pixels",
-                                    "reason": "decomposed at parse time; no raster output, by design"})
+                page_available.append({
+                    "capability": "canvas 2d software raster",
+                    "evidence": "drawing ops write real pixels; getImageData/toDataURL readback "
+                                "(R1; tests/test_r1_canvas_raster.py)",
+                })
+                page_available.append({
+                    "capability": "webgl software raster + renderer/precision introspection",
+                    "evidence": "readPixels (RGBA/UNSIGNED_BYTE), getShaderPrecisionFormat, "
+                                "WEBGL_debug_renderer_info (minidom WebGL path)",
+                })
             if counts.get("iframe"):
                 unavailable.append({"capability": "iframe bfcache parity",
-                                    "reason": "frames are separate documents; restore re-runs scripts"})
+                                    "reason": "frames are separate documents; cross-document restore re-runs scripts"})
             if counts.get("wasm_script"):
+                page_available.append({
+                    "capability": "wasm execution via the WebAssembly JS API",
+                    "evidence": "fuel-metered interpreter, Module/Instance/export calls "
+                                "(tests/test_wasm_minidom.py, tests/test_w3_wasm_float.py)",
+                })
                 unavailable.append({"capability": "wasm execution",
-                                    "reason": "interpreter not implemented; these modules are inert"})
+                                    "reason": "scoped to <script type='application/wasm'> tags: they are inert "
+                                              "(not fetched/compiled); the WebAssembly JS API IS implemented — "
+                                              "run modules from page JS instead"})
             if counts.get("video") or counts.get("audio"):
                 unavailable.append({"capability": "media playback/raster",
                                     "reason": "no pixel or audio output; download via the video command"})
             if counts.get("editable"):
-                unavailable.append({"capability": "caret/selection in editors",
-                                    "reason": "contenteditable types plain text only; no caret model"})
+                # Doc-drift fix: caret/selection EXISTS (L7 — typing inserts
+                # at the caret and replaces the active selection; Selection/
+                # Range are real; test_typing_lands_at_caret). The honest
+                # residual gap is caret geometry and rich text.
+                page_available.append({
+                    "capability": "caret/selection in editors",
+                    "evidence": "typing inserts at the caret and replaces the active "
+                                "selection; Selection/Range real "
+                                "(tests/test_engine_apis.py::test_typing_lands_at_caret)",
+                })
+                unavailable.append({"capability": "caret geometry + rich text in editors",
+                                    "reason": "contenteditable is plain text only; caret boxes "
+                                              "and selection rects are null (disclosed); no "
+                                              "rich-editor model (the select command provides "
+                                              "a text-select drag lane)"})
             manifest = {"url": _url(s.url), "counts": counts, "source": source,
                         "tabs": len(s.tabs), "frames": len(s.frame_documents),
                         "dialogs_pending": len(s.dialogs()),
                         "page_unavailable": unavailable,
+                        "page_available": page_available,
+                        "engine_available": [
+                            {"capability": "css floats / position:sticky / flex-wrap distribution",
+                             "evidence": "real block-flow engine: float regions, sticky containing blocks, "
+                                         "flex wrap rows (tests/test_minidom_layout_upgrades.py)"},
+                            {"capability": "workers (W1)",
+                             "evidence": "Worker constructor live: script fetch + postMessage/onmessage "
+                                         "message channels (single-threaded emulation)"},
+                            {"capability": "service worker execution (W2)",
+                             "evidence": "register() fetches and EXECUTES the SW script in a "
+                                         "ServiceWorkerGlobalScope realm; fetch handlers route page fetches "
+                                         "via respondWith (tests/test_w2_service_worker.py)"},
+                        ],
                         "engine_gaps": [
-                            {"capability": "css floats/sticky/flex-wrap distribution", "reason": "block-flow approximation, disclosed"},
-                            {"capability": "text shaping/bidi (non-Latin scripts)", "reason": "proportional advance table only"},
-                            {"capability": "websocket binary frames", "reason": "counted and skipped, disclosed gap"},
-                            {"capability": "workers as real threads", "reason": "single-threaded emulation; constructors inert"},
-                            {"capability": "service worker execution", "reason": "simulated, not executed"},
-                            {"capability": "pixel-faithful screenshot", "reason": "SVG layout diagram only (see screenshot command)"},
+                            {"capability": "text shaping/bidi (non-Latin scripts)",
+                             "reason": "proportional advance table + kern pairs only; no Unicode bidi algorithm or glyph shaping"},
+                            {"capability": "websocket binary frames",
+                             "reason": "recorded and counted (base64 evidence), not delivered to JS — disclosed gap"},
+                            {"capability": "workers as real OS threads",
+                             "reason": "W1 constructors are live but run as single-threaded emulation, not threads"},
+                            {"capability": "service worker navigation interception",
+                             "reason": "top-level navigation uses host-side strategy simulation (sw.py); "
+                                       "in-realm SW fetch interception of page fetches is real (W2)"},
+                            {"capability": "pixel-faithful screenshot",
+                             "reason": "SVG layout diagram: drawn canvases embed their true "
+                                       "PNG pixels (R3) but non-canvas paint stays approximate; "
+                                       "not a whole-page pixel raster (see screenshot command)"},
+                            {"capability": "canvas text glyphs",
+                             "reason": "fillText renders a 5x7 block-glyph microfont — legible, not a font engine (R1 disclosed)"},
                         ],
                         "note": ("; ".join(filter(None, [probe_note,
-                             "honest manifest: unavailable items state why; this is not a claim of completeness"])))}
+                             "honest manifest: available items cite engine evidence; unavailable items state why; "
+                             "this is not a claim of completeness"])))}
             if a.get("export"):
                 export_path = Path(str(a["export"]))
                 if not export_path.is_absolute():
@@ -1227,20 +1476,53 @@ class DoshShell:
             return manifest
         if name == "screenshot":
             ctx = self._context(a.get("frame", ""))
+            # Topic 03 M6 — the capture budget: a wedged paint returns a
+            # VERDICT, never a hang. The command-lane budget (R_cmd, the
+            # screenshot_ms sub-meter) is a bounded eval — the kill
+            # surfaces as screenshot_unavailable {reason: "realm_wedged"};
+            # agent tooling never steals the page's nav budget.
+            try:
+                ctx.set_time_limit(10.0)
+            except Exception:
+                pass
             try:
                 svg = ctx.eval("__screenshotSVG()")
             except Exception as exc:
-                raise ValueError(f"engine screenshot failed: {type(exc).__name__}: {str(exc)[:200]}") from exc
+                return {"screenshot_unavailable": {
+                    "reason": "realm_wedged",
+                    "phase": "screenshot",
+                    "budget": {"charged": "R_cmd", "sub_meter": "screenshot_ms",
+                               "wall_ms": 10000},
+                    "note": f"the paint eval was killed: {type(exc).__name__}: {str(exc)[:160]}"}}
+            # Topic 03 M5/E2 — the denial path: the tripwire's
+            # screenshot_unavailable verdict travels VERBATIM — no prose,
+            # no substitute pixels, no file written. The diagram lane is
+            # not a fallback after denial.
+            if isinstance(svg, str) and svg.lstrip().startswith("{") and "screenshot_unavailable" in svg[:200]:
+                try:
+                    return json.loads(svg)
+                except Exception:
+                    return {"screenshot_unavailable": {"reason": "layout_tampered",
+                                                        "phase": "screenshot",
+                                                        "note": "verdict body undecodable (defensive)"}}
             if not isinstance(svg, str) or not svg.startswith("<svg"):
                 raise ValueError("engine returned no SVG layout diagram")
             dest = Path(a.get("dest_dir") or tempfile.gettempdir())
             dest.mkdir(parents=True, exist_ok=True)
             path = dest / f"dosh-screenshot-{int(time.time() * 1000)}.svg"
             path.write_text(svg, encoding="utf-8")
-            return {"path": str(path), "bytes": len(svg.encode("utf-8")),
-                    "frame": a.get("frame", ""), "url": _url(s.url),
-                    "note": "approximate SVG layout diagram from computed boxes/colors/text; "
-                            "no canvas pixels; images referenced by URL, not inlined; not pixel-faithful"}
+            # E2: the success path carries the machine metadata contract
+            # (emitted by the painting walk) — the host adds only the
+            # file/identity fields, never prose.
+            try:
+                metadata = json.loads(ctx.eval("__captureMetadata()"))
+            except Exception:
+                metadata = None
+            result = {"path": str(path), "bytes": len(svg.encode("utf-8")),
+                      "frame": a.get("frame", ""), "url": _url(s.url)}
+            if metadata is not None:
+                result["metadata"] = metadata
+            return result
         if name == "frame.eval":
             expr = a.get("expr", "")
             if not isinstance(expr, str) or not expr or len(expr.encode()) > 65_536:
@@ -1341,6 +1623,165 @@ class DoshShell:
                     "note": "engine MutationObserver records; compact node descriptors, never live nodes"}
         if name == "assist":
             return await self._assist(a)
+        if name == "sdk.compile":
+            from webresearch.sdk import compile_sdk_from_ledger
+
+            return compile_sdk_from_ledger(s, self.store, a.get("origin"))
+        if name == "sdk.list":
+            from webresearch.sdk import list_sdk_endpoints
+
+            return {"endpoints": list_sdk_endpoints(self.store, a.get("origin"))}
+        if name == "sdk.call":
+            from webresearch.sdk import call_sdk_endpoint
+
+            return await call_sdk_endpoint(s, self.store, a.get("endpoint", ""), a.get("args") or {})
+        if name == "sdk.remove":
+            from webresearch.sdk import remove_sdk_endpoint
+
+            return {"name": a["name"], "removed": remove_sdk_endpoint(self.store, a["name"])}
+        if name == "step":
+            from webresearch.step import step as step_fn
+
+            return await step_fn(s, a.get("action"), a.get("done_condition"))
+        if name == "step.reset":
+            from webresearch.step import reset as step_reset
+
+            return await step_reset(s, a["url"])
+        if name == "cost":
+            from webresearch.cost import get_cost_summary
+
+            return {"summary": get_cost_summary(self.store, _limit(a.get("limit", 10)))}
+        if name == "cost.record":
+            from webresearch.cost import record_cost
+
+            recorded = record_cost(
+                self.store, a["origin"],
+                tokens_in=a.get("tokens_in", 0), tokens_out=a.get("tokens_out", 0),
+                compute_ms=a.get("compute_ms", 0),
+                bytes_in=a.get("bytes_in", 0), bytes_out=a.get("bytes_out", 0),
+            )
+            return {"recorded": recorded, "origin": a["origin"]}
+        if name == "cost.history":
+            from webresearch.cost import get_cost_history
+
+            return {"entries": get_cost_history(self.store, a.get("origin"), _limit(a.get("limit", 100)))}
+        if name == "cost.reset":
+            from webresearch.cost import reset_cost_ledger
+
+            return {"deleted": reset_cost_ledger(self.store, a.get("origin"))}
+        if name == "contract.assert":
+            from webresearch.contract import assert_contract
+
+            assertions = a.get("assertions")
+            if not isinstance(assertions, list):
+                raise ValueError("assertions must be a JSON array")
+            return assert_contract(assertions, url=s.url or "", html=s.html or "")
+        if name == "contract.template":
+            from webresearch.contract import contract_template
+
+            return contract_template(url=s.url or "", html=s.html or "", limit=_limit(a.get("limit", 10)))
+        if name == "research.plan":
+            from webresearch.research import create_plan
+
+            return create_plan(self.store, a["topic"], a.get("queries") or [])
+        if name == "research.checkpoint":
+            from webresearch.research import checkpoint_url
+
+            return checkpoint_url(
+                self.store, a["plan_id"], a["url"],
+                content=a.get("content", ""), acd_summary=a.get("acd_summary", ""),
+            )
+        if name == "research.resume":
+            from webresearch.research import resume_plan
+
+            return resume_plan(self.store, a["plan_id"])
+        if name == "research.track":
+            from webresearch.research import track_finding
+
+            return {"tracked": track_finding(self.store, a["plan_id"], a["finding"]), "plan_id": a["plan_id"]}
+        if name == "research.list":
+            from webresearch.research import list_plans
+
+            return {"plans": list_plans(self.store, _limit(a.get("limit", 100)))}
+        if name == "research.delete":
+            from webresearch.research import delete_plan
+
+            return {"deleted": delete_plan(self.store, a["plan_id"]), "plan_id": a["plan_id"]}
+        if name == "attestation.inspect":
+            from webresearch.attestation import inspect_attestation
+
+            return inspect_attestation(s)
+        if name == "attestation.handshake":
+            from webresearch.attestation import initiate_handshake
+
+            return initiate_handshake(s, self.store, a.get("reason", ""))
+        if name == "attestation.resume":
+            from webresearch.attestation import detect_wall, resume_handshake
+
+            active = getattr(s, "_active_handshake", None)
+            probe_url = getattr(active, "url", "") if active is not None else ""
+            resumed = resume_handshake(
+                s,
+                checkpoint_id=a.get("checkpoint_id", ""),
+                cookie_header=a.get("cookie", ""),
+                cookies_map=a.get("cookies"),
+            )
+            if a.get("probe"):
+                if not probe_url:
+                    resumed["probe"] = {"error": "no guarded URL recorded on the handshake checkpoint"}
+                else:
+                    page = await s.goto(probe_url)
+                    wall_present, wall_kind, _, _ = detect_wall(s.html or "", s.url or "")
+                    resumed["probe"] = {
+                        "url": _url(s.url), "status": page.status,
+                        "wall_present": wall_present, "wall_kind": wall_kind,
+                        "clearance": "verified" if not wall_present else "still_walled",
+                    }
+            return resumed
+        if name == "psta.register":
+            from webresearch.attestation import register_private_state_token
+
+            return register_private_state_token(
+                s,
+                origin=a.get("origin", ""),
+                issuer=a.get("issuer", ""),
+                redemption_record=a.get("token") or a.get("redemption_record") or "",
+            )
+        if name == "video.transcript":
+            from webresearch.video import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT, get_transcript, transcript_view
+
+            rec = await get_transcript(
+                a["url"], s.client,
+                dest_dir=a.get("dest_dir"),
+                langs=a.get("langs", "en.*"),
+                use_session=bool(a.get("use_session", True)),
+                max_bytes=int(a.get("max_bytes") or DEFAULT_MAX_BYTES),
+                timeout=float(a.get("timeout") or DEFAULT_TIMEOUT),
+            )
+            return transcript_view(rec)
+        if name == "video.audio_only":
+            from webresearch.video import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT, audio_only, video_view
+
+            rec = await audio_only(
+                a["url"], s.client,
+                dest_dir=a.get("dest_dir"),
+                use_session=bool(a.get("use_session", True)),
+                max_bytes=int(a.get("max_bytes") or DEFAULT_MAX_BYTES),
+                timeout=float(a.get("timeout") or DEFAULT_TIMEOUT),
+            )
+            return video_view(rec)
+        if name == "video.sweep":
+            from webresearch.video import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT, sweep
+
+            return await sweep(
+                a["urls"], s.client,
+                dest_dir=a.get("dest_dir"),
+                use_session=bool(a.get("use_session", True)),
+                max_bytes=int(a.get("max_bytes") or DEFAULT_MAX_BYTES),
+                total_max_bytes=a.get("total_max_bytes"),
+                timeout=float(a.get("timeout") or DEFAULT_TIMEOUT),
+                store=self.store,
+            )
         raise ValueError(f"unknown command: {name}; use help")
 
     async def _assist(self, a: dict) -> dict:

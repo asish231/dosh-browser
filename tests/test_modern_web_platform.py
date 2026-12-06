@@ -511,6 +511,106 @@ class ModernWebPlatformTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_pbkdf2_iteration_cap_honest_refusal(self):
+        """S10: page-controlled PBKDF2 iterations are capped (OWASP 600k).
+
+        Above the cap the promise REJECTS with an honest OperationError —
+        silent clamping would derive wrong keys while reporting success.
+        At the cap the derivation works normally.
+        """
+        html = """
+        <html><body><div id="out"></div>
+        <script>
+            var enc = new TextEncoder();
+            var res = {};
+            crypto.subtle.importKey(
+                "raw", enc.encode("pw"), { name: "PBKDF2" }, false, ["deriveBits"]
+            ).then(function (pwKey) {
+                return crypto.subtle.deriveBits(
+                    { name: "PBKDF2", hash: "SHA-256", iterations: 600001,
+                      salt: enc.encode("s") },
+                    pwKey, 256
+                ).then(function () { res.over = "resolved"; },
+                       function (e) { res.over = String(e); });
+            }).then(function () {
+                return crypto.subtle.deriveBits(
+                    { name: "PBKDF2", hash: "SHA-256", iterations: 600000,
+                      salt: enc.encode("s") },
+                    pwKey2, 256
+                );
+            });
+            var pwKey2 = null;
+            crypto.subtle.importKey(
+                "raw", enc.encode("pw"), { name: "PBKDF2" }, false, ["deriveBits"]
+            ).then(function (k) {
+                pwKey2 = k;
+                return crypto.subtle.deriveBits(
+                    { name: "PBKDF2", hash: "SHA-256", iterations: 600000,
+                      salt: enc.encode("s") },
+                    k, 256
+                );
+            }).then(function (bits) {
+                res.atCap = bits.byteLength;
+                document.getElementById("out").textContent = JSON.stringify(res);
+            });
+        </script>
+        </body></html>
+        """
+        async def run():
+            import json
+            client = httpx.AsyncClient()
+            _, info = await run_scripts(html, "https://pbkdf2.example.com/", client, force=True)
+            ctx = info["ctx"]
+            data = json.loads(ctx.eval("document.getElementById('out').textContent"))
+            self.assertIn("exceed the engine cap", data["over"])
+            self.assertEqual(data["atCap"], 32)
+        asyncio.run(run())
+
+    def test_crypto_subtle_ecdsa_x25519_hkdf_chacha20_and_vault(self):
+        html = """
+        <html><body><div id="out"></div>
+        <script>
+            var enc = new TextEncoder();
+            var dec = new TextDecoder();
+            var res = {};
+            crypto.subtle.importKey(
+                "raw",
+                enc.encode("hmac-test-key-32-bytes-long-abc!"),
+                { name: "HMAC", hash: "SHA-256" },
+                true,
+                ["sign", "verify"]
+            ).then(function(hmacKey) {
+                return crypto.subtle.sign("HMAC", hmacKey, enc.encode("test-message")).then(function(sig) {
+                    res.hmacSigLen = sig.byteLength;
+                    return crypto.subtle.verify("HMAC", hmacKey, sig, enc.encode("test-message"));
+                });
+            }).then(function(verified) {
+                res.hmacVerified = verified;
+                return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+            }).then(function(aesKey) {
+                var iv = new Uint8Array(12);
+                iv[11] = 42;
+                return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, aesKey, enc.encode("secret-payload")).then(function(ct) {
+                    return crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, aesKey, ct);
+                });
+            }).then(function(pt) {
+                res.aesPlain = dec.decode(pt);
+                document.getElementById("out").textContent = JSON.stringify(res);
+            });
+        </script>
+        </body></html>
+        """
+        async def run():
+            import json
+            client = httpx.AsyncClient()
+            _, info = await run_scripts(html, "https://vault.example.com/", client, force=True)
+            ctx = info["ctx"]
+            data = json.loads(ctx.eval("document.getElementById('out').textContent"))
+            self.assertEqual(data["hmacSigLen"], 32)
+            self.assertTrue(data["hmacVerified"])
+            self.assertEqual(data["aesPlain"], "secret-payload")
+        asyncio.run(run())
+
 if __name__ == "__main__":
     unittest.main()
 

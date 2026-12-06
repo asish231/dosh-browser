@@ -19,6 +19,10 @@ pub struct FetchResult {
     pub kind: String,
     pub body: String,
     pub truncated: bool,
+    /// The raw response bytes (Topic 11: the image lane sniffs true decoded
+    /// dims from actual bytes; the body String is a lossy text view).
+    #[serde(default, skip_serializing)]
+    pub raw: Vec<u8>,
 }
 
 impl FetchResult {
@@ -44,9 +48,7 @@ pub fn navigate_headers(_url: &str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(
         "user-agent",
-        HeaderValue::from_static(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        ),
+        HeaderValue::from_static(crate::persona::PERSONA_UA),
     );
     h.insert("upgrade-insecure-requests", HeaderValue::from_static("1"));
     h.insert("sec-fetch-dest", HeaderValue::from_static("document"));
@@ -55,7 +57,9 @@ pub fn navigate_headers(_url: &str) -> HeaderMap {
     h.insert("sec-fetch-user", HeaderValue::from_static("?1"));
     h.insert(
         "sec-ch-ua",
-        HeaderValue::from_static("\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\""),
+        // The measured 146 gremlin (persona.rs PERSONA_SEC_CH_UA): brand
+        // order and version per the chrome146 profile's own echo.
+        HeaderValue::from_static(crate::persona::PERSONA_SEC_CH_UA),
     );
     h.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
     h.insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
@@ -147,6 +151,7 @@ pub async fn fetch(
         kind: kind.to_string(),
         body,
         truncated,
+        raw: body_bytes.to_vec(),
     })
 }
 

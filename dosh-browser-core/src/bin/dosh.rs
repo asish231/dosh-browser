@@ -423,9 +423,18 @@ async fn main() {
                     if l.trim().is_empty() {
                         continue;
                     }
-                    if let Ok(req) = serde_json::from_str(&l) {
-                        if let Some(resp) = dosh_browser_core::mcp::handle_mcp_message(req, &session, &store).await {
-                            println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                    match serde_json::from_str(&l) {
+                        Ok(req) => {
+                            if let Some(resp) = dosh_browser_core::mcp::handle_mcp_message(req, &session, &store).await {
+                                println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                            }
+                        }
+                        // S13: JSON-RPC 2.0 requires a -32700 Parse error
+                        // reply for invalid JSON (id is unknowable → null).
+                        // The old loop dropped the line silently, so a
+                        // malformed client request looked like a hang.
+                        Err(_) => {
+                            println!("{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32700,\"message\":\"Parse error\"}}}}");
                         }
                     }
                 }

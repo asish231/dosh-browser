@@ -22,9 +22,12 @@ async def invoke(http: httpx.AsyncClient, browser: Browser, name: str, args: dic
         return await browser.get(args["session_id"]).shell.execute(args["command"], args.get("arguments"))
     if name == "browser_search":
         engine = args.get("engine") or "auto"
-        if engine not in {"auto", "google", "ddg"}:
+        if engine not in {"auto", "google", "bing", "ddg", "yahoo", "lite"}:
             engine = "auto"
-        return await web_search(args["q"], client=http, max_hits=int(args.get("max_hits", 8)), engine=engine)
+        query = args.get("q") or args.get("query") or ""
+        if not query:
+            raise ValueError("browser_search requires q (or query)")
+        return await web_search(query, client=http, max_hits=int(args.get("max_hits", 8)), engine=engine)
     if name == "browser_images":
         return await web_search_images(
             args.get("q") or args.get("query") or "",
@@ -97,6 +100,7 @@ async def invoke(http: httpx.AsyncClient, browser: Browser, name: str, args: dic
             dy=args.get("dy"),
             files=args.get("files"),
             max_chars=int(args.get("max_chars", 8000)),
+            stealth=args.get("stealth"),
         )
     if name == "browser_upload":
         payload = args.get("files") or args.get("file_path") or []
@@ -258,10 +262,12 @@ async def invoke(http: httpx.AsyncClient, browser: Browser, name: str, args: dic
             max_attempts=int(args.get("max_attempts", 1)),
         )
     if name == "browser_click":
-        return await browser.get(args["session_id"]).click(args["ref"], max_chars=int(args.get("max_chars", 8000)))
+        return await browser.get(args["session_id"]).click(
+            args["ref"], max_chars=int(args.get("max_chars", 8000)), stealth=args.get("stealth")
+        )
     if name == "browser_type":
         return await browser.get(args["session_id"]).type(
-            args["ref"], args["text"], max_chars=int(args.get("max_chars", 8000))
+            args["ref"], args["text"], max_chars=int(args.get("max_chars", 8000)), stealth=args.get("stealth")
         )
     if name == "browser_back":
         return browser.get(args["session_id"]).back()
@@ -270,5 +276,48 @@ async def invoke(http: httpx.AsyncClient, browser: Browser, name: str, args: dic
             y=int(args.get("y", 800)),
             x=int(args.get("x", 0)),
             max_chars=int(args.get("max_chars", 8000)),
+            stealth=args.get("stealth"),
+        )
+    if name == "browser_video_transcript":
+        from webresearch.video import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT, get_transcript, transcript_view
+
+        session = browser.get(args["session_id"])
+        rec = await get_transcript(
+            args["url"],
+            session.client,
+            dest_dir=args.get("dest_dir"),
+            langs=args.get("langs", "en.*"),
+            use_session=bool(args.get("use_session", True)),
+            max_bytes=int(args.get("max_bytes") or DEFAULT_MAX_BYTES),
+            timeout=float(args.get("timeout") or DEFAULT_TIMEOUT),
+        )
+        return transcript_view(rec)
+    if name == "browser_video_audio_only":
+        from webresearch.video import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT, audio_only, video_view
+
+        session = browser.get(args["session_id"])
+        rec = await audio_only(
+            args["url"],
+            session.client,
+            dest_dir=args.get("dest_dir"),
+            use_session=bool(args.get("use_session", True)),
+            max_bytes=int(args.get("max_bytes") or DEFAULT_MAX_BYTES),
+            timeout=float(args.get("timeout") or DEFAULT_TIMEOUT),
+        )
+        return video_view(rec)
+    if name == "browser_video_sweep":
+        from webresearch.video import DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT, sweep
+
+        session = browser.get(args["session_id"])
+        store = getattr(getattr(session, "_shell", None), "store", None)
+        return await sweep(
+            args["urls"],
+            session.client,
+            dest_dir=args.get("dest_dir"),
+            use_session=bool(args.get("use_session", True)),
+            max_bytes=int(args.get("max_bytes") or DEFAULT_MAX_BYTES),
+            total_max_bytes=args.get("total_max_bytes"),
+            timeout=float(args.get("timeout") or DEFAULT_TIMEOUT),
+            store=store,
         )
     raise ValueError(f"unknown tool: {name}")

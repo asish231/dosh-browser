@@ -119,11 +119,11 @@ def extract_dd_params(html: str, referer: str = "") -> dict[str, str]:
         return {}
     params: dict[str, str] = {}
     for key in ("cid", "hsh", "t", "s", "e", "host", "cp"):
-        m = re.search(rf"['\"]?{key}['\"]?\s*:\s*['\"]([^'\"]*)['\"]", html)
+        m = re.search(rf"(?:['\"]|\b){key}['\"]?\s*:\s*['\"]([^'\"]*)['\"]", html)
         if m:
             params[key] = m.group(1)
     if not params.get("s"):
-        m_s = re.search(r"['\"]?s['\"]?\s*:\s*(\d+)", html)
+        m_s = re.search(r"(?:['\"]|\b)s['\"]?\s*:\s*(\d+)", html)
         if m_s:
             params["s"] = m_s.group(1)
     if params.get("cid") and params.get("hsh"):
@@ -185,21 +185,43 @@ def detect(html: str, referer: str = "") -> DataDomeDetection:
 
 def _challenge_frame(session: Any):
     """Return the live challenge frame from our native Session (or None)."""
+    # Real Session surface: frame_documents on the session / active tab.
+    for fdoc in getattr(session, "frame_documents", []) or []:
+        if CHALLENGE_HOST in (getattr(fdoc, "url", "") or ""):
+            return fdoc
+    tab = getattr(session, "current_tab", None)
+    for fdoc in getattr(tab, "frame_documents", []) or []:
+        if CHALLENGE_HOST in (getattr(fdoc, "url", "") or ""):
+            return fdoc
+    # Legacy shapes kept for older callers/test doubles. Session.frames is a
+    # METHOD on the real Session (FrameInfo projection) — only iterate list
+    # shapes here.
     tab_fn = getattr(session, "_tab", None)
     if callable(tab_fn):
         tab = tab_fn()
         for fdoc in getattr(tab, "frames", []) or []:
             if CHALLENGE_HOST in (getattr(fdoc, "url", "") or ""):
                 return fdoc
-    for fdoc in getattr(session, "frames", []) or []:
-        if CHALLENGE_HOST in (getattr(fdoc, "url", "") or ""):
-            return fdoc
+    legacy = getattr(session, "frames", None)
+    if isinstance(legacy, (list, tuple)):
+        for fdoc in legacy:
+            if CHALLENGE_HOST in (getattr(fdoc, "url", "") or ""):
+                return fdoc
     return None
+
+
+def _frame_ctx(frame: Any):
+    """The frame's live engine context. FrameDocument keeps it in js_info;
+    older doubles exposed a direct .ctx attribute."""
+    js_info = getattr(frame, "js_info", None)
+    if isinstance(js_info, dict) and js_info.get("ctx") is not None:
+        return js_info["ctx"]
+    return getattr(frame, "ctx", None)
 
 
 def _eval_in_frame(frame: Any, js_expr: str) -> Any:
     """Evaluate `js_expr` in a native FrameDocument's live context."""
-    ctx = getattr(frame, "ctx", None)
+    ctx = _frame_ctx(frame)
     if ctx is not None and hasattr(ctx, "eval"):
         raw = ctx.eval(js_expr)
         if isinstance(raw, str):
@@ -209,6 +231,33 @@ def _eval_in_frame(frame: Any, js_expr: str) -> Any:
                 return raw
         return raw
     return None
+
+
+def _pump_frame(ctx: Any) -> None:
+    """Host-side job/timer pump for a frame realm — the same seams the
+    engine's click_frame host lane uses (microtasks, then short timer ticks
+    so a widget's follow-up report runs). Never injects page-realm events."""
+    for _ in range(200):
+        try:
+            if not ctx.execute_pending_job():
+                break
+        except Exception:
+            break
+    try:
+        ctx.eval("__drainTimers()")
+    except Exception:
+        pass
+    for _ in range(8):
+        try:
+            ctx.eval("__advanceTimerClock(100)")
+        except Exception:
+            break
+        for _ in range(200):
+            try:
+                if not ctx.execute_pending_job():
+                    break
+            except Exception:
+                break
 
 
 async def read_geometry(session: Any) -> dict[str, Any] | None:
@@ -282,9 +331,18 @@ async def asyncio_sleep(seconds: float) -> None:
 
 
 async def solve_slider(session: Any, *, overshoot: float = 1.0) -> SolveAttempt:
-    """Drag the DataDome slider inside the native frame realm on a humanized
-    Bézier trajectory and verify through the widget's pass signal."""
-    from webresearch.kinematics import generate_human_trajectory
+    """Drag the DataDome slider through the HOST ACTION LANE and verify
+    through the widget's pass signal.
+
+    Trust contract: no page-realm JS constructs events here. The drag is
+    executed by the engine-internal trusted dispatcher ``__dragSelector``
+    (the same seam ``Session.act`` uses for drag actions and the click_frame
+    host lane uses for frame realms), invoked from host Python with a
+    humanized Bézier trajectory from our kinematics module. Only that
+    dispatcher produces isTrusted:true events.
+    """
+    from webresearch.actions import collect
+    from webresearch.kinematics import generate_human_drag_steps
 
     frame = _challenge_frame(session)
     if frame is None:
@@ -319,38 +377,85 @@ async def solve_slider(session: Any, *, overshoot: float = 1.0) -> SolveAttempt:
     if geometry.get("audioSrc"):
         notes.append("audio fallback available")
 
-    trajectory = generate_human_trajectory((hx, hy), (tx + overshoot, ty), deviation=0.16)
-    ctx = getattr(frame, "ctx", None)
-    if ctx is not None and hasattr(ctx, "eval"):
-        pts_json = json.dumps([[round(x, 2), round(y, 2)] for x, y in trajectory])
-        drag_js = f"""
-        (() => {{
-          const handle = document.querySelector('.sliderContainer .slider');
-          if (!handle) return false;
-          const pts = {pts_json};
-          handle.dispatchEvent(new Event('mousedown', {{ bubbles: true, clientX: pts[0][0], clientY: pts[0][1] }}));
-          for (const [cx, cy] of pts) {{
-            document.dispatchEvent(new Event('mousemove', {{ bubbles: true, clientX: cx, clientY: cy }}));
-          }}
-          const last = pts[pts.length - 1];
-          handle.dispatchEvent(new Event('mouseup', {{ bubbles: true, clientX: last[0], clientY: last[1] }}));
-          if (typeof __drainTimers === 'function') __drainTimers();
-          return true;
-        }})()
-        """
+    ctx = _frame_ctx(frame)
+    if ctx is None or not hasattr(ctx, "eval"):
+        return SolveAttempt(
+            dragged=False,
+            distance=distance,
+            notes="challenge frame has no live JS realm; host action lane unavailable",
+        )
+
+    # Address the handle the way the product's action surface does: collect
+    # the frame's controls and use the drag action's selector + occurrence.
+    selector = _SLIDER_HANDLE_SELECTOR
+    nth = 1
+    try:
+        surface = collect(getattr(frame, "html", "") or "", getattr(frame, "url", "") or "")
+        drag_actions = [a for a in surface.actions if a.kind == "drag"]
+        match = next(
+            (a for a in drag_actions if (a.selector or "") == _SLIDER_HANDLE_SELECTOR),
+            drag_actions[0] if drag_actions else None,
+        )
+        if match is not None:
+            selector = match.selector or selector
+            nth = int(match.occurrence or 1)
+    except Exception as exc:
+        notes.append(f"action surface collection failed ({type(exc).__name__}); canonical selector used")
+
+    dx = float(distance + overshoot)
+    dy = float(ty - hy)
+    trajectory = generate_human_drag_steps(dx, dy)
+    steps = max(8, len(trajectory))
+    # T12-D1: the drag goes through the frozen host-lane dispatcher (the
+    # old direct __dragSelector eval was page-reachable by name).
+    from webresearch.engine.runtime import _host_call
+
+    try:
+        ok = _host_call(ctx, "dragSelector", [selector, dx, dy, steps, trajectory, True, nth])
+    except Exception as exc:
+        notes.append(f"host-lane drag error: {type(exc).__name__}: {str(exc)[:160]}")
+        return SolveAttempt(
+            dragged=False,
+            distance=distance,
+            handle_box={"x": hx, "y": hy},
+            notes="; ".join(notes),
+        )
+    if not ok:
+        reason = ""
         try:
-            ctx.eval(drag_js)
-        except Exception as exc:
-            notes.append(f"frame drag error: {exc}")
+            reason = str(ctx.eval("String(globalThis.__lastActionError || '')") or "")
+        except Exception:
+            pass
+        notes.append(
+            f"host lane __dragSelector refused (selector {selector!r}, occurrence {nth})"
+            + (f": {reason}" if reason and reason != "null" else "")
+        )
+        return SolveAttempt(
+            dragged=False,
+            distance=distance,
+            handle_box={"x": hx, "y": hy},
+            notes="; ".join(notes),
+        )
+
+    # Host-side pump: let the widget's listeners, microtasks and follow-up
+    # timers run before reading the pass signal (same seams as click_frame).
+    _pump_frame(ctx)
+    notes.append("host-lane __dragSelector dispatch (engine-internal trusted dispatcher; no page-realm event injection)")
 
     pass_signal = _eval_in_frame(frame, _PASS_JS)
-    passed = str(pass_signal) == "true"
+    # _eval_in_frame JSON-parses string results: the attribute value "true"
+    # arrives as Python True. Normalize both shapes to the wire string.
+    if isinstance(pass_signal, bool):
+        pass_signal_str = "true" if pass_signal else "false"
+    else:
+        pass_signal_str = str(pass_signal) if pass_signal is not None else None
+    passed = pass_signal_str == "true"
 
     return SolveAttempt(
         dragged=True,
         distance=distance,
         handle_box={"x": hx, "y": hy},
-        pass_signal=str(pass_signal) if pass_signal is not None else None,
+        pass_signal=pass_signal_str,
         passed=passed,
         frame_detached=False,
         notes="; ".join(notes),

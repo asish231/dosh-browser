@@ -13,6 +13,10 @@ dependencies = [
     "pydantic>=2.0,<3.0",
     "Pillow>=10.0",
     "brotli>=1.2.1",
+    # Topic 01 §6.2: the TLS-impersonation transport is required, not an
+    # optional extra — without it a default install silently serves a plain
+    # httpx fingerprint while claiming the Chrome persona.
+    "curl_cffi>=0.16.3,<0.17",
 ]
 
 [project.optional-dependencies]

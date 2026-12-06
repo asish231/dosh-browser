@@ -2,13 +2,24 @@
 //!
 //! Exposes the browser capabilities as a REST API for the agent.
 
+// S2/S17 fix: the minted auth token must be readable from ANY worker
+// thread (the old thread_local was per-thread, so a token minted on the
+// builder thread never matched a request handled elsewhere).
+static MINTED_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The auth token minted by the most recent `app()` construction
+/// (crate-visible for tests; unarmed runs leave it unset).
+pub(crate) fn last_minted_token() -> Option<String> {
+    MINTED_TOKEN.get().cloned()
+}
+
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
     http::StatusCode,
-    response::{Json, Response},
+    response::{Json, IntoResponse, Response},
     routing::{get, post},
     Router,
 };
@@ -30,6 +41,13 @@ pub struct AppState {
     pub store: Arc<ShellStore>,
     /// Registry of live, isolated sessions for the bridged/attached model.
     pub registry: SessionRegistry,
+    /// Topic 08: auth token for /v1/* (Bearer or X-Dosh-Token). None =
+    /// unarmed (hermetic test runs via WR_SERVE_NO_AUTH=1).
+    pub auth_token: Option<String>,
+    /// S17: per-instance request-rate governor for /v1/* (GCRA, the same
+    /// engine the outbound transport uses). Per-instance so test servers
+    /// and production servers never share a budget.
+    pub api_limiter: crate::rate_limiter::RateLimiter,
 }
 
 impl AppState {
@@ -44,6 +62,9 @@ impl AppState {
             session: Arc::new(Mutex::new(session)),
             store: Arc::new(store),
             registry: SessionRegistry::new(client),
+            auth_token: None,
+            // S17: 50 req/s sustained, 100-request burst per server instance.
+            api_limiter: crate::rate_limiter::RateLimiter::new(20, 100),
         }
     }
 }
@@ -79,6 +100,35 @@ pub struct SearchRequest {
 
 /// The Axum router.
 pub fn app(state: AppState) -> Router {
+    // Topic 08 (Phase 1): mint the auth token at server start.
+    // Set WR_SERVE_NO_AUTH=1 for hermetic test runs only.
+    let no_auth = std::env::var("WR_SERVE_NO_AUTH").as_deref() == Ok("1");
+    let auth_token: Option<String> = if no_auth {
+        None
+    } else {
+        let token = format!(
+            "{:016x}-{:016x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            std::process::id() as u128
+        );
+        eprintln!("[dosh] REST auth token minted: {} (WR_SERVE_NO_AUTH=1 disables for tests)", token);
+        Some(token)
+    };
+    let state = AppState { auth_token, ..state };
+    let armed = state.auth_token.is_some();
+    if let Some(ref t) = state.auth_token {
+        let _ = MINTED_TOKEN.set(t.clone());
+    }
+    // S2 FIX: the layer is applied AFTER the routes (axum's Router::layer
+    // only wraps routes added BEFORE it — the old placement wrapped
+    // NOTHING, so every /v1/* route was unauthenticated despite the
+    // minted token). Rate-limit (S17) + auth in one middleware.
+    let limiter = state.api_limiter.clone();
+    let expected: Option<String> = state.auth_token.clone();
+
     Router::new()
         .route("/health", get(health))
         .route("/v1/tools", get(list_tools))
@@ -89,6 +139,55 @@ pub fn app(state: AppState) -> Router {
         // Bridge: session registry + SSH-like persistent attach channel.
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/attach", get(attach_ws))
+        // Applied AFTER the routes: this is the S2/S17 gate — rate limit
+        // (GCRA 50/s, burst 100) then the Bearer check when armed. /health
+        // is deliberately exempt (the liveness probe).
+        .layer(axum::middleware::from_fn(move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+            let limiter = limiter.clone();
+            let expected = expected.clone();
+            let armed = armed;
+            async move {
+            let path = req.uri().path().to_string();
+            if path.starts_with("/v1/") {
+                // S17: rate-limit every /v1/* request (armed or not) — an
+                // unauthenticated hammer gets throttled before it burns
+                // the shared session.
+                if let Err(wait) = limiter.check("dosh_rest_api").await {
+                    let retry_after = wait.as_secs().max(1).to_string();
+                    return axum::http::Response::builder()
+                        .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
+                        .header("retry-after", retry_after)
+                        .body(axum::body::Body::from(
+                            "429 Too Many Requests: rate limit exceeded (see Retry-After)",
+                        ))
+                        .unwrap();
+                }
+                // S2: when armed, /v1/* requires the token. /health stays
+                // open (the liveness probe).
+                if armed {
+                    let token = req.headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .map(|s| s.to_string())
+                        .or_else(|| req.headers().get("x-dosh-token").and_then(|v| v.to_str().ok()).map(|s| s.to_string()));
+                    let ok = match (&token, &expected) {
+                        (Some(t), Some(e)) => t == e,
+                        _ => false,
+                    };
+                    if !ok {
+                        return axum::http::Response::builder()
+                            .status(axum::http::StatusCode::UNAUTHORIZED)
+                            .body(axum::body::Body::from(
+                                "401 Unauthorized: missing or invalid Bearer token",
+                            ))
+                            .unwrap();
+                    }
+                }
+            }
+            next.run(req).await
+            }
+        }))
         .with_state(state)
 }
 
@@ -224,7 +323,35 @@ struct BridgeCommand {
 /// executed against THAT session's live state, with the response streamed back
 /// over the same socket. Session context persists for the life of the socket and
 /// is isolated from other connections' sessions.
-async fn attach_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+///
+/// S3 (cross-site WebSocket hijacking): browsers stamp an `Origin` header on
+/// every WS handshake; non-browser clients (the SDK, CLI, curl) do not. A
+/// webpage the operator visits must not be able to open
+/// `ws://127.0.0.1:4747/v1/attach` and drive every BridgeCommand — WS is not
+/// covered by CORS. Any Origin whose host is not loopback is refused with
+/// 403 before the upgrade.
+async fn attach_ws(
+    ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let without_scheme = origin.split_once("://").map(|(_, rest)| rest).unwrap_or(origin);
+        let host_port = without_scheme.split('/').next().unwrap_or("");
+        let host = host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+            .trim_matches(['[', ']']);
+        let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+        if !loopback {
+            return (
+                StatusCode::FORBIDDEN,
+                "cross-origin attach refused (S3): the bridge accepts loopback origins only",
+            )
+                .into_response();
+        }
+    }
     ws.on_upgrade(move |socket| handle_attach(socket, state))
 }
 
@@ -356,9 +483,26 @@ mod tests {
     use axum::http::Request;
     use axum::body::to_bytes;
     use tower::ServiceExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    /// S2 fix companion: the auth middleware is now actually WRAPPED
+    /// around /v1/* (the old layer placement wrapped nothing), so
+    /// hermetic tests must opt out the documented way.
+    /// S2 fix companion: the auth middleware is now actually WRAPPED
+    /// around /v1/* (the old layer placement wrapped nothing), so hermetic
+    /// tests opt out the documented way. The guard serializes app()
+    /// construction against the armed-auth test's remove_var window.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn disarm_auth() -> std::sync::MutexGuard<'static, ()> {
+        let guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("WR_SERVE_NO_AUTH", "1");
+        guard
+    }
 
     #[tokio::test]
     async fn test_list_tools() {
+        let _auth_guard = disarm_auth();
         let store = ShellStore::new(None).unwrap();
         let state = AppState::new(store);
         let app = app(state);
@@ -382,6 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_invoke_help() {
+        let _auth_guard = disarm_auth();
         let store = ShellStore::new(None).unwrap();
         let state = AppState::new(store);
         let app = app(state);
@@ -444,10 +589,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_v1_requires_bearer_when_armed() {
+        // S2 regression: the old layer placement wrapped NOTHING, so every
+        // /v1/* route was unauthenticated despite the minted token. Now
+        // armed servers must refuse unauthenticated /v1 requests and
+        // accept a valid Bearer. /health stays open.
+        let _env_guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("WR_SERVE_NO_AUTH");
+        let store = ShellStore::new(None).unwrap();
+        let state = AppState::new(store);
+        let app = app(state);
+        let token = last_minted_token().expect("armed server mints a token");
+        drop(_env_guard);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = reqwest::Client::new();
+        // No token → 401.
+        let r = client.get(format!("http://{addr}/v1/tools")).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // Wrong token → 401.
+        let r = client
+            .get(format!("http://{addr}/v1/tools"))
+            .header("authorization", "Bearer wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // Valid Bearer → 200.
+        let r = client
+            .get(format!("http://{addr}/v1/tools"))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        // x-dosh-token alternative header → 200.
+        let r = client
+            .get(format!("http://{addr}/v1/tools"))
+            .header("x-dosh-token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        // /health stays open without a token.
+        let r = client.get(format!("http://{addr}/health")).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_rest_api_rate_limit_returns_429_on_hammering() {
+        let _auth_guard = disarm_auth();
+        // S17: /v1/* is rate-governed (GCRA, 50/s sustained, burst 100).
+        // A hammering client must eventually see an honest 429 with a
+        // Retry-After header — the old server had no request limit.
+        let store = ShellStore::new(None).unwrap();
+        let state = AppState::new(store);
+        let app = app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = reqwest::Client::new();
+        let mut saw_429 = false;
+        let mut ok_count = 0;
+        // /health is deliberately NOT limited; hammer /v1/tools.
+        for _ in 0..300 {
+            let r = client
+                .get(format!("http://{addr}/v1/tools"))
+                .send()
+                .await
+                .unwrap();
+            if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                assert!(
+                    r.headers().contains_key("retry-after"),
+                    "429 must carry Retry-After"
+                );
+                saw_429 = true;
+                break;
+            }
+            ok_count += 1;
+        }
+        assert!(saw_429, "a 300-request hammer must hit the rate limit (only {ok_count} ok)");
+        // /health (not /v1/*) stays unlimited.
+        let h = client.get(format!("http://{addr}/health")).send().await.unwrap();
+        assert_eq!(h.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_bridge_refuses_cross_origin_ws_handshake() {
+        let _auth_guard = disarm_auth();
+        // S3: a webpage's WS handshake carries its (attacker's) Origin.
+        // Only loopback origins may attach; anything else must be refused
+        // BEFORE the upgrade — the bridge is not drivable by any website
+        // the operator visits.
+        let url = spawn_server().await;
+
+        for evil in ["https://evil.example", "https://evil.example:8080/path", "null"] {
+            let mut request = (&url)
+                .into_client_request()
+                .expect("client request");
+            request
+                .headers_mut()
+                .insert("origin", http::HeaderValue::from_static(evil));
+            let res = tokio_tungstenite::connect_async(request).await;
+            assert!(res.is_err(), "cross-origin attach ({evil}) must be refused");
+        }
+
+        // Loopback origins (local devtools pages) still attach.
+        let mut request = (&url).into_client_request().expect("client request");
+        request
+            .headers_mut()
+            .insert("origin", http::HeaderValue::from_static("http://localhost:5173"));
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        ws.send(WsMessage::Text("{}".into())).await.unwrap();
+        let attached = recv_json(&mut ws).await;
+        assert_eq!(attached["type"], "attached");
+    }
+
+    #[tokio::test]
     async fn test_bridge_attach_and_persist_context() {
+        let _auth_guard = disarm_auth();
         let url = spawn_server().await;
         let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-
         // Handshake: create a new session.
         ws.send(WsMessage::Text("{}".into())).await.unwrap();
         let attached = recv_json(&mut ws).await;
@@ -490,6 +762,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bridge_two_connections_are_isolated() {
+        let _auth_guard = disarm_auth();
         let url = spawn_server().await;
 
         // Connection A creates a session and sets a global.
@@ -535,6 +808,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_invoke_browser_tool_dispatch() {
+        let _auth_guard = disarm_auth();
         let store = ShellStore::new(None).unwrap();
         let state = AppState::new(store);
         let app = app(state);
@@ -565,6 +839,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_invoke_status() {
+        let _auth_guard = disarm_auth();
         let store = ShellStore::new(None).unwrap();
         let state = AppState::new(store);
         let app = app(state);
@@ -595,6 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_health() {
+        let _auth_guard = disarm_auth();
         let store = ShellStore::new(None).unwrap();
         let state = AppState::new(store);
         let app = app(state);
@@ -618,6 +894,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ask_endpoint() {
+        let _auth_guard = disarm_auth();
         let store = ShellStore::new(None).unwrap();
         let state = AppState::new(store);
         let app = app(state);

@@ -76,17 +76,21 @@ def collect_iframes(html: str) -> list[dict[str, str]]:
         if node.get("t") != "iframe":
             continue
         attrs = node.get("a") or {}
-        frames.append(
-            {
-                "src": attrs.get("src") or "",
-                "srcdoc": attrs.get("srcdoc") or "",
-                "title": attrs.get("title") or "",
-                "name": attrs.get("name") or "",
-                "width": attrs.get("width") or "",
-                "height": attrs.get("height") or "",
-                "sandbox": attrs.get("sandbox") or "",
-            }
-        )
+        frame = {
+            "src": attrs.get("src") or "",
+            "srcdoc": attrs.get("srcdoc") or "",
+            "title": attrs.get("title") or "",
+            "name": attrs.get("name") or "",
+            "width": attrs.get("width") or "",
+            "height": attrs.get("height") or "",
+        }
+        # S20: the sandbox attribute is present ONLY when the iframe
+        # carries it — a missing key means unsandboxed, an EMPTY value
+        # means maximally sandboxed (HTML spec); flattening both to ""
+        # made the distinction impossible downstream.
+        if "sandbox" in attrs:
+            frame["sandbox"] = attrs.get("sandbox") or ""
+        frames.append(frame)
     return frames
 
 

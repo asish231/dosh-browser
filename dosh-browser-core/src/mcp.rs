@@ -252,15 +252,24 @@ pub async fn handle_mcp_message(
             let name = params["name"].as_str().unwrap_or("");
             let arguments = &params["arguments"];
 
-            let result_text = match name {
+            // S13 remediation: the match now yields Result<String, String>.
+            // Ok = tool output (normal content); Err = tool failure
+            // (returned as a result with isError:true per the MCP spec);
+            // Err with the UNKNOWN sentinel = a tool name that is neither
+            // advertised nor routable → JSON-RPC -32601, never the shell.
+            // The old fallthrough let ANY unknown name reach the full
+            // 86-command shell (cookie injection, gate flips, skillion
+            // installs) through a surface that advertises 16 tools.
+            const UNKNOWN_TOOL: &str = "__mcp_unknown_tool__:";
+            let outcome: Result<String, String> = match name {
                 "browser_navigate" => {
                     let url = arguments["url"].as_str().unwrap_or("");
                     let max_chars = arguments["max_chars"].as_u64().unwrap_or(8000) as usize;
                     let mut sess = session.lock().await;
-                    match sess.goto(url, max_chars).await {
-                        Ok(p) => p.view,
-                        Err(e) => format!("Error navigating: {}", e),
-                    }
+                    sess.goto(url, max_chars)
+                        .await
+                        .map(|p| p.view)
+                        .map_err(|e| format!("Error navigating: {}", e))
                 }
                 "browser_search" => {
                     let mut args_map: std::collections::HashMap<String, Value> = match arguments {
@@ -272,30 +281,30 @@ pub async fn handle_mcp_message(
                             args_map.insert("q".to_string(), query.clone());
                         }
                     }
-                    match crate::dispatch::invoke(session.clone(), "browser_search", &args_map).await {
-                        Ok(res) => res.get("view").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| res.to_string()),
-                        Err(e) => format!("Search error: {}", e),
-                    }
+                    crate::dispatch::invoke(session.clone(), "browser_search", &args_map)
+                        .await
+                        .map(|res| res.get("view").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| res.to_string()))
+                        .map_err(|e| format!("Search error: {}", e))
                 }
                 "browser_read" => {
                     let args_map: std::collections::HashMap<String, Value> = match arguments {
                         Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                         _ => std::collections::HashMap::new(),
                     };
-                    match crate::dispatch::invoke(session.clone(), "browser_read", &args_map).await {
-                        Ok(res) => res.get("view").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| res.to_string()),
-                        Err(e) => format!("Read error: {}", e),
-                    }
+                    crate::dispatch::invoke(session.clone(), "browser_read", &args_map)
+                        .await
+                        .map(|res| res.get("view").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| res.to_string()))
+                        .map_err(|e| format!("Read error: {}", e))
                 }
                 "browser_goto" => {
                     let args_map: std::collections::HashMap<String, Value> = match arguments {
                         Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                         _ => std::collections::HashMap::new(),
                     };
-                    match crate::dispatch::invoke(session.clone(), "browser_goto", &args_map).await {
-                        Ok(res) => res.get("view").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| res.to_string()),
-                        Err(e) => format!("Goto error: {}", e),
-                    }
+                    crate::dispatch::invoke(session.clone(), "browser_goto", &args_map)
+                        .await
+                        .map(|res| res.get("view").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| res.to_string()))
+                        .map_err(|e| format!("Goto error: {}", e))
                 }
                 "browser_click" => {
                     let r = arguments["ref"].as_str().unwrap_or("");
@@ -307,10 +316,10 @@ pub async fn handle_mcp_message(
                     if let Some(ik) = arguments.get("idempotency_key") {
                         args["idempotency_key"] = ik.clone();
                     }
-                    match execute_command("act", &args, &mut sess, store).await {
-                        Ok(res) => res.to_string(),
-                        Err(e) => format!("Error clicking {}: {}", r, e),
-                    }
+                    execute_command("act", &args, &mut sess, store)
+                        .await
+                        .map(|res| res.to_string())
+                        .map_err(|e| format!("Error clicking {}: {}", r, e))
                 }
                 "browser_type" => {
                     let r = arguments["ref"].as_str().unwrap_or("");
@@ -323,16 +332,16 @@ pub async fn handle_mcp_message(
                     if let Some(ik) = arguments.get("idempotency_key") {
                         args["idempotency_key"] = ik.clone();
                     }
-                    match execute_command("act", &args, &mut sess, store).await {
-                        Ok(res) => res.to_string(),
-                        Err(e) => format!("Error typing into {}: {}", r, e),
-                    }
+                    execute_command("act", &args, &mut sess, store)
+                        .await
+                        .map(|res| res.to_string())
+                        .map_err(|e| format!("Error typing into {}: {}", r, e))
                 }
                 "browser_actions" => {
                     let sess = session.lock().await;
                     let max_actions = arguments["max_actions"].as_u64().unwrap_or(200) as usize;
                     let targets = crate::actions::extract_actions(&sess.current_tab().html, &sess.current_tab().url, max_actions);
-                    serde_json::to_string_pretty(&targets).unwrap_or_default()
+                    Ok(serde_json::to_string_pretty(&targets).unwrap_or_default())
                 }
                 "browser_acd" => {
                     let sess = session.lock().await;
@@ -340,7 +349,7 @@ pub async fn handle_mcp_message(
                     let max_blocks = arguments["max_blocks"].as_u64().unwrap_or(200) as usize;
                     let title = tab.page().map(|p| p.title).unwrap_or_default();
                     let acd = crate::acd::build_acd(&tab.url, &title, &tab.html, &[], &[], &[], &serde_json::json!({}), max_blocks);
-                    serde_json::to_string_pretty(&acd).unwrap_or_default()
+                    Ok(serde_json::to_string_pretty(&acd).unwrap_or_default())
                 }
                 "browser_query" => {
                     let sess = session.lock().await;
@@ -350,7 +359,7 @@ pub async fn handle_mcp_message(
                     let title = tab.page().map(|p| p.title).unwrap_or_default();
                     let acd = crate::acd::build_acd(&tab.url, &title, &tab.html, &[], &[], &[], &serde_json::json!({}), 400);
                     let results = crate::acd::query_acd(&acd, term, limit);
-                    serde_json::to_string_pretty(&results).unwrap_or_default()
+                    Ok(serde_json::to_string_pretty(&results).unwrap_or_default())
                 }
                 "browser_slice" => {
                     let sess = session.lock().await;
@@ -360,90 +369,119 @@ pub async fn handle_mcp_message(
                     let limit = arguments["limit"].as_u64().unwrap_or(120) as usize;
                     let title = tab.page().map(|p| p.title).unwrap_or_default();
                     let acd = crate::acd::build_acd(&tab.url, &title, &tab.html, &[], &[], &[], &serde_json::json!({}), 400);
-                    match crate::acd::slice_acd(&acd, start, end, limit) {
-                        Ok(results) => serde_json::to_string_pretty(&results).unwrap_or_default(),
-                        Err(e) => format!("Slice error: {}", e),
-                    }
+                    crate::acd::slice_acd(&acd, start, end, limit)
+                        .map(|results| serde_json::to_string_pretty(&results).unwrap_or_default())
+                        .map_err(|e| format!("Slice error: {}", e))
                 }
                 "browser_shell" => {
                     let cmd = arguments["command"].as_str().unwrap_or("help");
                     let sub_args = &arguments["arguments"];
                     let mut sess = session.lock().await;
-                    match execute_command(cmd, sub_args, &mut sess, store).await {
-                        Ok(res) => res.to_string(),
-                        Err(e) => format!("Shell error: {}", e),
-                    }
+                    execute_command(cmd, sub_args, &mut sess, store)
+                        .await
+                        .map(|res| res.to_string())
+                        .map_err(|e| format!("Shell error: {}", e))
                 }
                 "browser_wasm" => {
                     let mut sess = session.lock().await;
-                    match execute_command("wasm", arguments, &mut sess, store).await {
-                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                        Err(e) => format!("WASM error: {}", e),
-                    }
+                    execute_command("wasm", arguments, &mut sess, store)
+                        .await
+                        .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
+                        .map_err(|e| format!("WASM error: {}", e))
                 }
                 "browser_clock" => {
                     let mut sess = session.lock().await;
-                    match execute_command("clock", arguments, &mut sess, store).await {
-                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                        Err(e) => format!("Clock error: {}", e),
-                    }
+                    execute_command("clock", arguments, &mut sess, store)
+                        .await
+                        .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
+                        .map_err(|e| format!("Clock error: {}", e))
                 }
                 "browser_gate" => {
                     let mut sess = session.lock().await;
-                    match execute_command("gate", arguments, &mut sess, store).await {
-                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                        Err(e) => format!("Gate error: {}", e),
-                    }
+                    execute_command("gate", arguments, &mut sess, store)
+                        .await
+                        .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
+                        .map_err(|e| format!("Gate error: {}", e))
                 }
                 "browser_heap" => {
                     let mut sess = session.lock().await;
-                    match execute_command("heap", arguments, &mut sess, store).await {
-                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                        Err(e) => format!("Heap error: {}", e),
-                    }
+                    execute_command("heap", arguments, &mut sess, store)
+                        .await
+                        .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
+                        .map_err(|e| format!("Heap error: {}", e))
                 }
                 "browser_assist" => {
                     let mut sess = session.lock().await;
                     let goal = arguments.get("goal").cloned().unwrap_or(json!("inspect this page and collect tokens"));
                     let args = json!({ "goal": goal });
-                    match execute_command("assist", &args, &mut sess, store).await {
-                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                        Err(e) => format!("Assist error: {}", e),
-                    }
+                    execute_command("assist", &args, &mut sess, store)
+                        .await
+                        .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
+                        .map_err(|e| format!("Assist error: {}", e))
                 }
                 _ => {
                     if name.starts_with("browser_") {
+                        // Canonical closed router: unknown browser_* names
+                        // error there ("unknown tool").
                         let args_map: std::collections::HashMap<String, Value> = match arguments {
                             Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                             _ => std::collections::HashMap::new(),
                         };
-                        match crate::dispatch::invoke(session.clone(), name, &args_map).await {
-                            Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                            Err(e) => format!("Dispatch error: {}", e),
-                        }
+                        crate::dispatch::invoke(session.clone(), name, &args_map)
+                            .await
+                            .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
+                            .map_err(|e| format!("Dispatch error: {}", e))
                     } else {
-                        let mut sess = session.lock().await;
-                        match execute_command(name, arguments, &mut sess, store).await {
-                            Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                            Err(e) => format!("Command error: {}", e),
-                        }
+                        // S13: no fallthrough to the full shell. A tool
+                        // name that is not advertised and not a browser_*
+                        // route is a protocol error, not a shell command.
+                        Err(format!("{}{}", UNKNOWN_TOOL, name))
                     }
                 }
             };
 
-            Some(JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id,
-                result: Some(json!({
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": result_text
-                        }
-                    ]
-                })),
-                error: None,
-            })
+            match outcome {
+                Ok(result_text) => Some(JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id,
+                    result: Some(json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": result_text
+                            }
+                        ]
+                    })),
+                    error: None,
+                }),
+                Err(e) if e.starts_with(UNKNOWN_TOOL) => {
+                    // Unknown tool: JSON-RPC method-not-found, never a result.
+                    let tool = e.trim_start_matches(UNKNOWN_TOOL);
+                    Some(JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id,
+                        result: None,
+                        error: Some(json!({
+                            "code": -32601,
+                            "message": format!("Method not found: {}", tool)
+                        })),
+                    })
+                }
+                Err(e) => Some(JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id,
+                    result: Some(json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": e
+                            }
+                        ],
+                        "isError": true
+                    })),
+                    error: None,
+                }),
+            }
         }
         _ => Some(JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
@@ -525,6 +563,63 @@ mod tests {
         assert!(res.error.is_none());
         let text = res.result.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("commands"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_unknown_tool_returns_method_not_found() {
+        // S13: a tool name that is not advertised and not a browser_* route
+        // must be a JSON-RPC -32601 error, never a fallthrough into the full
+        // shell ("gate"/"login"/"skillion.install" are shell commands, not
+        // MCP tools).
+        let store = Arc::new(ShellStore::new(None).unwrap());
+        let session = Arc::new(Mutex::new(Session::new(Client::new())));
+
+        for name in ["gate", "login", "skillion.install", "totally_made_up"] {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(91)),
+                method: "tools/call".to_string(),
+                params: Some(json!({ "name": name, "arguments": {} })),
+            };
+            let resp = handle_mcp_message(req, &session, &store).await;
+            assert!(resp.is_some(), "unknown tool {name} must get a reply");
+            let res = resp.unwrap();
+            assert!(res.result.is_none(), "unknown tool {name} must not return a result");
+            let err = res.error.expect("unknown tool must be a JSON-RPC error");
+            assert_eq!(err["code"], -32601, "unknown tool {name} → -32601");
+            assert!(
+                err["message"].as_str().unwrap_or("").contains(name),
+                "error names the tool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tool_failure_sets_is_error() {
+        // S13: a KNOWN tool that fails must return result.isError = true
+        // (MCP spec) — not a normal content result with error:null.
+        let store = Arc::new(ShellStore::new(None).unwrap());
+        let session = Arc::new(Mutex::new(Session::new(Client::new())));
+
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(92)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "browser_navigate",
+                "arguments": { "url": "not a valid url at all" }
+            })),
+        };
+        let resp = handle_mcp_message(req, &session, &store).await;
+        assert!(resp.is_some());
+        let res = resp.unwrap();
+        assert!(res.error.is_none(), "tool failures are results, not protocol errors");
+        let result = res.result.expect("failure carries a result");
+        assert_eq!(result["isError"], true, "failure must set isError:true");
+        assert!(
+            result["content"][0]["text"].as_str().unwrap_or("").contains("Error"),
+            "failure text describes the error"
+        );
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@ from quickjs import Context
 
 from fastapi.testclient import TestClient
 
-from webresearch.engine.runtime import MINIDOM_JS
+from webresearch.engine.runtime import MINIDOM_JS, _host_call, _take_host_lane
 from webresearch.mcp import McpServer
 from webresearch.server import create_app
 from webresearch.session import Session
@@ -74,6 +74,7 @@ def test_minidom_file_reader():
 def test_minidom_upload_files_and_event():
     ctx = Context()
     ctx.eval(MINIDOM_JS)
+    _take_host_lane(ctx)
     ctx.eval("""
         __load({t: 'html', c: [{t: 'body', c: []}]}, 'https://example.com');
         var doc = document;
@@ -91,11 +92,10 @@ def test_minidom_upload_files_and_event():
                 val: e.target.value
             });
         });
-
-        __uploadFiles("#avatar", [
-            { name: "profile.png", content: "fake_png_bytes", type: "image/png" }
-        ]);
     """)
+    # T12-D1: the upload lane is host-lane only (it sets el.files and
+    # mints trusted input/change events).
+    _host_call(ctx, "uploadFiles", ["#avatar", [{"name": "profile.png", "content": "fake_png_bytes", "type": "image/png"}]])
     assert ctx.eval("inp.files.length") == 1
     assert ctx.eval("inp.files[0].name") == "profile.png"
     assert ctx.eval("inp.files[0].size") == 14
@@ -166,8 +166,17 @@ async def test_session_upload_and_client_js_execution():
     assert "Uploaded: test_agent_file.txt (agent payload here)" in page.view
 
 
+
+
+def _confine_uploads_root(tmp_path, monkeypatch):
+    """S7: upload file_path reads are allowlist-confined. Tests that use
+    real local paths point the allowlist root at their tmp_path."""
+    monkeypatch.setenv("WR_UPLOAD_ROOT", str(tmp_path))
+
+
 @pytest.mark.asyncio
-async def test_session_upload_local_file_path(tmp_path):
+async def test_session_upload_local_file_path(tmp_path, monkeypatch):
+    _confine_uploads_root(tmp_path, monkeypatch)
     local_file = tmp_path / "hello_world.txt"
     local_file.write_text("Hello from local file system!", encoding="utf-8")
 
@@ -383,6 +392,7 @@ def test_text_blob_size_is_utf8_bytes():
 def test_upload_files_content_b64_marks_binary():
     ctx = Context()
     ctx.eval(MINIDOM_JS)
+    _take_host_lane(ctx)
     import base64 as b64mod
 
     raw = _binary_payload()
@@ -394,9 +404,8 @@ def test_upload_files_content_b64_marks_binary():
         document.body.appendChild(inp);
     """)
     payload = b64mod.b64encode(raw).decode("ascii")
-    ctx.eval(
-        f"__uploadFiles('#v', [{{ name: 'clip.mp4', contentB64: {payload!r}, type: 'video/mp4' }}])"
-    )
+    # T12-D1: host lane only.
+    _host_call(ctx, "uploadFiles", ["#v", [{"name": "clip.mp4", "contentB64": payload, "type": "video/mp4"}]])
     assert ctx.eval("inp.files.length") == 1
     assert ctx.eval("inp.files[0].size") == len(raw)
     assert ctx.eval("inp.files[0]._binary") is True
@@ -404,7 +413,8 @@ def test_upload_files_content_b64_marks_binary():
 
 
 @pytest.mark.asyncio
-async def test_binary_local_file_uploads_byte_exact(tmp_path):
+async def test_binary_local_file_uploads_byte_exact(tmp_path, monkeypatch):
+    _confine_uploads_root(tmp_path, monkeypatch)
     """The live repro: 1024 bytes 0x00-0xFF must arrive in the POST intact."""
     raw = _binary_payload()
     local = tmp_path / "clip.mp4"
@@ -508,7 +518,8 @@ async def test_binary_inmemory_b64_via_mcp():
 
 
 @pytest.mark.asyncio
-async def test_page_script_fetch_formdata_binary_byte_exact(tmp_path):
+async def test_page_script_fetch_formdata_binary_byte_exact(tmp_path, monkeypatch):
+    _confine_uploads_root(tmp_path, monkeypatch)
     """A page's own fetch() with FormData must carry binary bytes exactly."""
     raw = _binary_payload()
     local = tmp_path / "clip.mp4"
@@ -551,7 +562,8 @@ async def test_page_script_fetch_formdata_binary_byte_exact(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_upload_rejects_oversize_payload(tmp_path):
+async def test_upload_rejects_oversize_payload(tmp_path, monkeypatch):
+    _confine_uploads_root(tmp_path, monkeypatch)
     from webresearch.engine.runtime import MAX_UPLOAD_B64_CHARS
 
     big = tmp_path / "huge.bin"
@@ -569,5 +581,6 @@ async def test_upload_rejects_oversize_payload(tmp_path):
 
     await session.goto("https://example.com/big")
     targets, _ = session.inspect()
-    with pytest.raises(ValueError, match="exceeds engine limit"):
+    with pytest.raises(ValueError, match="over the engine cap"):
+        # S7: the cap is checked BEFORE reading (stat, not read).
         await session.upload(targets[0].ref, str(big))

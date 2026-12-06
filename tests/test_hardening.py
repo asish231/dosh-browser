@@ -597,10 +597,12 @@ class SubresourceSecurityTests(unittest.TestCase):
         ra = json.loads(re.search(r'data-ra="([^"]*)"', out).group(1).replace("&quot;", '"'))
         rb = json.loads(re.search(r'data-rb="([^"]*)"', out).group(1).replace("&quot;", '"'))
         rh = json.loads(re.search(r'data-rh="([^"]*)"', out).group(1).replace("&quot;", '"'))
-        # Styled box: 400 wide + 10px left margin (+8 body shift).
+        # Styled box: 400 wide + 10px left margin. The +8 post-layout body
+        # shift is REMOVED (Topic 03 M2) — x is the CSS truth: the margin
+        # itself, no blanket offset.
         self.assertEqual(ra["width"], 400)
         self.assertEqual(ra["height"], 50)
-        self.assertEqual(ra["x"], 18)
+        self.assertEqual(ra["x"], 10)
         # Second block stacks below the first: margin collapsing keeps order.
         self.assertGreater(rb["y"], ra["y"])
         self.assertGreater(rb["y"], ra["bottom"] - 1)

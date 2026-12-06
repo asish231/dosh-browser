@@ -8,6 +8,7 @@
 
 import json
 from quickjs import Context
+from webresearch.engine.runtime import _host_eval
 from webresearch.engine.runtime import MINIDOM_JS, _host_parse_html
 from webresearch.engine.tree import html_to_tree
 
@@ -15,6 +16,10 @@ from webresearch.engine.tree import html_to_tree
 def _ctx(html: str = "<html><head></head><body></body></html>"):
     ctx = Context()
     ctx.eval(MINIDOM_JS)
+    # T12-D1: arm the host lane at boot (the occlusion test drives the
+    # click lane through _host_eval).
+    from webresearch.engine.runtime import _take_host_lane
+    _take_host_lane(ctx)
     ctx.add_callable("host_parse_html", _host_parse_html)
     tree = html_to_tree(html)
     ctx.eval(f"__load({json.dumps(tree)}, 'https://example.com');")
@@ -189,25 +194,22 @@ def test_occlusion_gated_action_dispatch():
     </body></html>"""
     ctx = _ctx(html)
 
-    res = json.loads(ctx.eval("""
-        var btn = document.getElementById("btn");
-        var occ = __isElementOccluded(btn);
-        
-        var clickGated = __clickPath([0, 0, 0], false, true);
-        var errGated = window.__lastActionError;
-
-        var clickUngated = __clickPath([0, 0, 0], false, false);
-        var errUngated = window.__lastActionError;
-
-        JSON.stringify({
-            occluded: !!occ,
-            occlusion_info: occ,
-            clickGated: clickGated,
-            errGated: errGated,
-            clickUngated: clickUngated,
-            errUngated: errUngated
-        });
-    """))
+    # T12-D1: the click lane is host-only now — drive it from the host and
+    # read the page state between dispatches.
+    ctx.eval("globalThis.__g0 = JSON.stringify(__isElementOccluded(document.getElementById('btn')))")
+    click_gated = _host_eval(ctx, "__clickPath([0, 0, 0], false, true)")
+    err_gated = ctx.eval("String(window.__lastActionError || '')")
+    click_ungated = _host_eval(ctx, "__clickPath([0, 0, 0], false, false)")
+    err_ungated = ctx.eval("String(window.__lastActionError || '')")
+    occlusion_info = json.loads(ctx.eval("globalThis.__g0"))
+    res = {
+        "occluded": bool(occlusion_info),
+        "occlusion_info": occlusion_info,
+        "clickGated": click_gated,
+        "errGated": err_gated or None,
+        "clickUngated": click_ungated,
+        "errUngated": err_ungated or None,
+    }
 
     assert res["occluded"]
     assert "button#btn" in res["occlusion_info"]["control"]
@@ -370,8 +372,13 @@ def test_css_keyframes_parsed_from_stylesheet():
     ctx.eval("document.getElementById('p').getBoundingClientRect();")
     kf = json.loads(ctx.eval("""
         (function() {
-            var k = document.__keyframes || {};
-            return JSON.stringify({ names: Object.keys(k), pulseSteps: (k.pulse || []).map(function(e) { return e.offset; }) });
+            /* B3: the keyframes table is closure-private; the page-visible
+               derived view is the registered animation carrying the parsed
+               keyframe list. */
+            var anims = document.__activeAnimations || [];
+            var a = anims[0] || {};
+            var k = a.keyframes || [];
+            return JSON.stringify({ names: a.spec ? [a.spec.name] : [], pulseSteps: k.map(function(e) { return e.offset; }) });
         })()
     """))
     assert "pulse" in kf["names"], f"pulse should be parsed, got {kf['names']}"

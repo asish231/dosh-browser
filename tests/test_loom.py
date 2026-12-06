@@ -207,6 +207,35 @@ async def test_registry_attach_creates_new(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_registry_pressure_eviction_never_kills_attached(tmp_path):
+    """S15b: an ATTACHED session survives pressure-driven eviction even
+    past max_live — the old LRU loop ignored attached_clients and ripped
+    live sockets out from under callers."""
+    reg = SessionRegistry(max_live=2, ttl_seconds=300, db_path=str(tmp_path / "test.sqlite"))
+    # Two attached sessions (at capacity).
+    a = await reg.attach(None)
+    b = await reg.attach(None)
+    # A third attached session pushes OVER capacity: nobody is evictable.
+    c = await reg.attach(None)
+    live = await reg.list_sessions()
+    ids = {s["session_id"] for s in live}
+    assert {a["session_id"], b["session_id"], c["session_id"]} <= ids, (
+        "all three attached sessions must stay resident — eviction pauses, "
+        "a live-session kill is not an honest eviction"
+    )
+    # Mark one pressured: pressure eviction ALSO skips attached entries.
+    reg.mark_pressure(a["session_id"], 1)
+    reg._evict_lru_locked()
+    live_after = {s["session_id"] for s in await reg.list_sessions()}
+    assert a["session_id"] in live_after, "attached pressured session survives"
+    # Detach everyone: now pressure eviction CAN reclaim.
+    await reg.detach(a["session_id"])
+    reg._evict_lru_locked()
+    live_final = {s["session_id"] for s in await reg.list_sessions()}
+    assert a["session_id"] not in live_final, "detached pressured session is evictable"
+
+
+@pytest.mark.asyncio
 async def test_registry_evict_expired(tmp_path):
     """Sessions with no attached clients and expired TTL are evicted."""
     reg = SessionRegistry(max_live=8, ttl_seconds=0.1, db_path=str(tmp_path / "test.sqlite"))

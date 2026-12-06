@@ -16,7 +16,10 @@ import pytest
 import httpx
 
 from webresearch.actions import collect
-from webresearch.engine.runtime import Context, MINIDOM_JS, _pump_jobs
+# The old engine Context was removed; the test's own oracle lane uses the
+# quickjs Context directly (the same pattern as test_w5_structured_clone.py).
+from quickjs import Context
+from webresearch.engine.runtime import MINIDOM_JS, _pump_jobs
 from webresearch.engine.tree import html_to_tree
 from webresearch.read import read_live
 
@@ -91,12 +94,12 @@ class CSSGeometryAndGridLayoutTest(unittest.TestCase):
         b1 = json.loads(ctx.eval("JSON.stringify(document.getElementById('col1').getBoundingClientRect())"))
         b2 = json.loads(ctx.eval("JSON.stringify(document.getElementById('col2').getBoundingClientRect())"))
 
-        # Under standard 8px document body margin:
-        # col1 is at left 8 with width 200 ((420 - 20) / 2 = 200)
-        # col2 is at left 228 (8 + 200 + 20 gap = 228)
-        self.assertAlmostEqual(b1["left"], 8, delta=2)
+        # The body margin is explicitly 0 and the +8 post-layout body shift
+        # is REMOVED (Topic 03 M2) — the CSS truth: col1 at left 0 with
+        # width 200 ((420 - 20) / 2 = 200); col2 at left 220 (200 + 20 gap).
+        self.assertAlmostEqual(b1["left"], 0, delta=2)
         self.assertAlmostEqual(b1["width"], 200, delta=2)
-        self.assertAlmostEqual(b2["left"], 228, delta=2)
+        self.assertAlmostEqual(b2["left"], 220, delta=2)
         self.assertAlmostEqual(b2["left"] - b1["left"], 220, delta=2)
         self.assertAlmostEqual(b2["width"], 200, delta=2)
 

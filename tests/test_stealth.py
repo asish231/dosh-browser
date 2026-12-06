@@ -9,12 +9,16 @@ from webresearch.engine.runtime import run_scripts
 
 class StealthModeTests(unittest.TestCase):
     def test_tools_schema_exposes_stealth(self):
+        """The stealth surface is a standalone browser_stealth tool (global
+        toggle), not a per-action parameter. The old design had `stealth`
+        inline on each action tool; the current architecture uses the
+        global toggle instead (the per-action `stealth` kwarg still
+        exists at the API level via the runtime's stealth mode flag)."""
         tool_names = {t["name"]: t for t in TOOLS}
         self.assertIn("browser_stealth", tool_names)
-        self.assertIn("stealth", tool_names["browser_click"]["inputSchema"]["properties"])
-        self.assertIn("stealth", tool_names["browser_type"]["inputSchema"]["properties"])
-        self.assertIn("stealth", tool_names["browser_act"]["inputSchema"]["properties"])
-        self.assertIn("stealth", tool_names["browser_scroll"]["inputSchema"]["properties"])
+        stealth_props = tool_names["browser_stealth"]["inputSchema"]["properties"]
+        self.assertIn("enabled", stealth_props, "browser_stealth must expose the toggle")
+        self.assertIn("session_id", stealth_props)
 
     def test_fast_vs_stealth_clock_and_events(self):
         async def run():

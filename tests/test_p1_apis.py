@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from webresearch.session import Session
+from webresearch.engine.runtime import _host_eval
 
 BASE = "https://test.local"
 
@@ -182,7 +183,7 @@ window.__ready = 1;
     session = Session(_client({"/": page}), "s_p1_dnd")
     await session.goto(f"{BASE}/", max_chars=20_000)
     ctx = session.current_tab.ctx
-    assert ctx.eval("__dragSelector('#src', 0, 100, 3, null, false)")
+    assert _host_eval(ctx, "__dragSelector('#src', 0, 100, 3, null, false)")
     assert ctx.eval("window.__dd.join(',')") == "dragstart,dragover,drop:payload-1,dragend"
 
 

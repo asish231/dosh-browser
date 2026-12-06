@@ -247,6 +247,51 @@ class Tab:
         return pushed_page
 
 
+def _upload_root() -> Path:
+    """The only filesystem subtree upload file_path entries may read.
+
+    S7 (audit): the old lane read ANY caller-supplied path (~/.ssh/id_rsa,
+    ~/.aws/credentials) and posted it to a page-controlled form, with the
+    size cap checked only AFTER the full read (an OOM vector). Paths are
+    now confined to this allowlist root (default ~/.dosh/uploads/, opt-in
+    override via WR_UPLOAD_ROOT); callers with raw bytes use contentB64.
+    """
+    root = os.environ.get("WR_UPLOAD_ROOT", "")
+    if root:
+        p = Path(root).expanduser()
+    else:
+        p = Path.home() / ".dosh" / "uploads"
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return p
+
+
+def _b64_of_allowed_file(p: Path) -> str:
+    """Read an upload file ONLY when it is inside the allowlist root and
+    inside the size cap — the cap is checked BEFORE reading (stat, not
+    read), so a huge file cannot exhaust memory before the refusal."""
+    root = _upload_root()
+    rp = p.expanduser().resolve()
+    root_resolved = root.expanduser().resolve()
+    if root_resolved not in rp.parents and rp != root_resolved:
+        raise ValueError(
+            "upload file_path is outside the allowlist root "
+            f"({root_resolved}); move the file there or pass contentB64"
+        )
+    if not rp.is_file():
+        raise ValueError(f"upload file not found: {rp}")
+    size = rp.stat().st_size
+    cap_raw = MAX_UPLOAD_B64_CHARS * 3 // 4
+    if size > cap_raw:
+        raise ValueError(
+            f"upload file is {size} bytes, over the engine cap {cap_raw} "
+            "(checked before reading)"
+        )
+    return base64.b64encode(rp.read_bytes()).decode("ascii")
+
+
 class Session:
     """Agent session: cookies, multi-tab history, live HTML, inspect/click/type."""
 
@@ -1265,8 +1310,10 @@ class Session:
         if not self.html:
             raise ValueError("no current page")
 
+        # S7: every filesystem read goes through the allowlist + the
+        # before-read size cap (module-level helper).
         def _b64_of_file(p: Path) -> str:
-            return base64.b64encode(p.read_bytes()).decode("ascii")
+            return _b64_of_allowed_file(p)
 
         file_list: list[dict] = []
         raw_items = files if isinstance(files, list) else [files]

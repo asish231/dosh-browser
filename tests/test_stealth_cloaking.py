@@ -89,8 +89,12 @@ def test_wasm_and_chrome_cloaked(js_ctx):
             wasmValidate_str: WebAssembly.validate.toString(),
             wasmCompile_str: WebAssembly.compile.toString(),
             wasmInstantiate_str: WebAssembly.instantiate.toString(),
-            chromeLoadTimes_str: window.chrome.loadTimes.toString(),
-            chromeCsi_str: window.chrome.csi.toString()
+            /* loadTimes/csi were removed from real Chrome long before the
+               124 persona — their honest state is ABSENCE. */
+            chromeLoadTimes: typeof window.chrome.loadTimes,
+            chromeCsi: typeof window.chrome.csi,
+            chromeApp: typeof window.chrome.app,
+            chromeRuntime: typeof window.chrome.runtime
         });
     """)
     data = json.loads(res)
@@ -98,8 +102,10 @@ def test_wasm_and_chrome_cloaked(js_ctx):
     assert data["wasmValidate_str"] == "function validate() { [native code] }"
     assert data["wasmCompile_str"] == "function compile() { [native code] }"
     assert data["wasmInstantiate_str"] == "function instantiate() { [native code] }"
-    assert data["chromeLoadTimes_str"] == "function loadTimes() { [native code] }"
-    assert data["chromeCsi_str"] == "function csi() { [native code] }"
+    assert data["chromeLoadTimes"] == "undefined", "loadTimes must be absent (removed from real Chrome before the 124 persona)"
+    assert data["chromeCsi"] == "undefined", "csi must be absent (removed from real Chrome before the 124 persona)"
+    assert data["chromeApp"] == "object"
+    assert data["chromeRuntime"] == "object"
 
 
 def test_storage_and_canvas_cloaked(js_ctx):

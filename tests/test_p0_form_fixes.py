@@ -15,6 +15,7 @@ from webresearch.forms import forms
 from webresearch.parse import parse
 from webresearch.session import Session
 from webresearch.types import FetchResult
+from webresearch.engine.runtime import _host_eval
 
 BASE = "https://test.local"
 
@@ -92,23 +93,23 @@ async def test_select_value_setter_is_exclusive():
 @pytest.mark.asyncio
 async def test_typing_into_select_matches_by_value_then_text():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#sel','b',false,false)")
+    assert _host_eval(ctx, "__activateSelector('#sel','b',false,false)")
     assert ctx.eval("document.getElementById('sel').value") == "b"
-    assert ctx.eval("__activateSelector('#sel','Alpha',false,false)")
+    assert _host_eval(ctx, "__activateSelector('#sel','Alpha',false,false)")
     assert ctx.eval("document.getElementById('sel').value") == "a"
 
 
 @pytest.mark.asyncio
 async def test_typing_no_match_leaves_select_unchanged():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#sel','nope',false,false)") is False
+    assert _host_eval(ctx, "__activateSelector('#sel','nope',false,false)") is False
     assert ctx.eval("document.getElementById('sel').value") == "a"
 
 
 @pytest.mark.asyncio
 async def test_option_click_selects_in_parent_select():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#sel option[value=b]', null, false, false)")
+    assert _host_eval(ctx, "__activateSelector('#sel option[value=b]', null, false, false)")
     assert ctx.eval("document.getElementById('sel').value") == "b"
 
 
@@ -129,7 +130,7 @@ async def test_multi_select_selected_options_all_reported():
 @pytest.mark.asyncio
 async def test_radio_click_checks_clicked_and_unchecks_siblings():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#r2', null, false, false)")
+    assert _host_eval(ctx, "__activateSelector('#r2', null, false, false)")
     got = ctx.eval(
         "['r1','r2','r3'].map(function(id){return document.getElementById(id).checked;}).join(',')"
     )
@@ -139,28 +140,33 @@ async def test_radio_click_checks_clicked_and_unchecks_siblings():
 @pytest.mark.asyncio
 async def test_radio_click_fires_input_and_change():
     _, _, ctx = await _live()
-    got = ctx.eval(
+    ctx.eval(
         "(function(){window.__ev=[];"
         "var r3=document.getElementById('r3');"
         "r3.addEventListener('input',function(){window.__ev.push('input')});"
         "r3.addEventListener('change',function(){window.__ev.push('change')});"
-        "__activateSelector('#r3', null, false, false);"
-        "return window.__ev.join(',');})()"
+        "return true;})()"
     )
+    _host_eval(ctx, "__activateSelector('#r3', null, false, false)")
+    got = ctx.eval("window.__ev.join(',')")
     assert got == "input,change"
 
 
 @pytest.mark.asyncio
 async def test_checkbox_click_toggles_and_fires_input_and_change():
     _, _, ctx = await _live()
-    got = ctx.eval(
+    ctx.eval(
         "(function(){window.__ev=[];"
         "var cb=document.getElementById('cb');"
         "cb.addEventListener('input',function(){window.__ev.push('input')});"
         "cb.addEventListener('change',function(){window.__ev.push('change')});"
-        "var before=cb.checked;"
-        "__activateSelector('#cb', null, false, false);"
-        "return [before, cb.checked, window.__ev.join(',')].join('|');})()"
+        "globalThis.__cb_before = cb.checked;"
+        "return true;})()"
+    )
+    _host_eval(ctx, "__activateSelector('#cb', null, false, false)")
+    got = ctx.eval(
+        "[String(globalThis.__cb_before), String(document.getElementById('cb').checked),"
+        " window.__ev.join(',')].join('|')"
     )
     assert got == "true|false|input,change"
 
@@ -172,10 +178,10 @@ async def test_checkbox_click_toggles_and_fires_input_and_change():
 @pytest.mark.asyncio
 async def test_submit_reflects_live_dom_state_on_the_wire():
     session, bodies, ctx = await _live()
-    ctx.eval("__activateSelector('#r2', null, false, false)")      # radio -> paid
-    ctx.eval("__activateSelector('#sel','Beta',false,false)")     # select -> b
-    ctx.eval("__activateSelector('#cb', null, false, false)")     # uncheck ok
-    ctx.eval("__activateSelector('#note','typed',false,false)")    # type note
+    _host_eval(ctx, "__activateSelector('#r2', null, false, false)")      # radio -> paid
+    _host_eval(ctx, "__activateSelector('#sel','Beta',false,false)")     # select -> b
+    _host_eval(ctx, "__activateSelector('#cb', null, false, false)")     # uncheck ok
+    _host_eval(ctx, "__activateSelector('#note','typed',false,false)")    # type note
     await session.submit(1, max_chars=20_000)
     wire = bodies[-1]
     assert "tier=paid" in wire and "tier=free" not in wire, wire
@@ -188,7 +194,7 @@ async def test_submit_reflects_live_dom_state_on_the_wire():
 @pytest.mark.asyncio
 async def test_submit_caller_fields_override_engine_state():
     session, bodies, ctx = await _live()
-    ctx.eval("__activateSelector('#note','typed',false,false)")
+    _host_eval(ctx, "__activateSelector('#note','typed',false,false)")
     await session.submit(1, {"note": "override"}, max_chars=20_000)
     assert "note=override" in bodies[-1] and "note=typed" not in bodies[-1]
 

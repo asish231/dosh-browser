@@ -13,6 +13,7 @@
 import httpx
 import pytest
 
+from webresearch.engine.runtime import _host_call
 from webresearch.session import Session
 
 BASE = "https://test.local"
@@ -185,8 +186,9 @@ dlg.addEventListener('close', function () {
     await session.goto(f"{BASE}/", max_chars=20_000)
     ctx = session.current_tab.ctx
 
-    # Press escape targeting the button inside the open dialog
-    assert ctx.eval("__pressKey('#focused-btn', 'escape')") is True
+    # Press escape targeting the button inside the open dialog (host lane —
+    # the key-press minter is no longer a page-reachable global, T12-D1)
+    assert _host_call(ctx, "pressKey", ["#focused-btn", "escape", False]) is True
     assert ctx.eval("window.__ev.join(',')") == "cancel:cancelable=true,close"
     assert ctx.eval("document.getElementById('dlg').open") is False
 
@@ -214,7 +216,7 @@ dlg.addEventListener('close', function () {
     await session.goto(f"{BASE}/", max_chars=20_000)
     ctx = session.current_tab.ctx
 
-    assert ctx.eval("__pressKey('#trapped', 'escape')") is True
+    assert _host_call(ctx, "pressKey", ["#trapped", "escape", False]) is True
     assert ctx.eval("window.__ev.join(',')") == "prevented"
     assert ctx.eval("document.getElementById('dlg').open") is True
 

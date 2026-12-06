@@ -74,6 +74,22 @@ class FrameDocument:
     # delivered to the parent. Frames are reused across action passes now,
     # so without it every pass would re-deliver the frame's init messages.
     delivered_count: int = 0
+    # S20: the raw iframe sandbox attribute (None = no attribute =
+    # unsandboxed; a string (possibly empty) = sandboxed, tokens = grants).
+    sandbox: str | None = None
+
+    @property
+    def sandboxed(self) -> bool:
+        """True when the iframe carries a sandbox attribute (even empty)."""
+        return self.sandbox is not None
+
+    @property
+    def scripts_allowed(self) -> bool:
+        """HTML spec: sandboxed frames do not run scripts unless the
+        allow-scripts token is present."""
+        if self.sandbox is None:
+            return True
+        return "allow-scripts" in (self.sandbox or "").split()
 
     @property
     def js_ran(self) -> bool:
@@ -104,6 +120,7 @@ class FrameDocument:
             error=self.error,
             html_excerpt=_compact_excerpt(self.html),
             post_messages=self.post_messages,
+            sandbox=str(self.js_info.get("sandbox") or ""),
         )
 
 
@@ -116,6 +133,9 @@ class _FrameSeed:
     srcdoc: str = ""
     title: str = ""
     name: str = ""
+    # S20: the raw iframe sandbox attribute ("" = no sandbox attribute =
+    # unsandboxed; present-but-empty means fully sandboxed).
+    sandbox: str = ""
 
 
 def _compact_excerpt(html: str) -> str:
@@ -186,6 +206,7 @@ def _discover_seeds(
             srcdoc=unescape(item.get("srcdoc") or ""),
             title=item.get("title") or "",
             name=item.get("name") or "",
+            sandbox=item.get("sandbox") if item.get("sandbox") is not None else None,
         )
         for item in collect_iframes(html)
     ]
@@ -798,6 +819,7 @@ async def load_frames(
             title=seed.title,
             name=seed.name,
             depth=seed.depth,
+            sandbox=seed.sandbox,
             origin_url=frame_url,
             seed_src=seed.src,
             seed_srcdoc=seed.srcdoc,
@@ -846,26 +868,38 @@ async def load_frames(
                 document.error = f"unsupported frame URL scheme: {urlparse(frame_url).scheme}"
 
             if document.html and "html" in document.content_type.lower() and js != "never":
-                frame_inbox = _frame_inbox(ref, document.url, url, parent_messages)
-                frame_seed = storage_seed_for(document.url) if storage_seed_for is not None else None
-                document.html, frame_js = await run_scripts(
-                    document.html,
-                    document.url,
-                    client,
-                    force=(js == "always"),
-                    headers=frame_headers,
-                    messages=frame_inbox,
-                    storage_seed=frame_seed,
-                )
-                document.js_info.update(frame_js)
-                # Ports transferred parent->frame at load: rewire the parent's
-                # kept ends to the proxies this fresh realm materialized.
-                if parent_ctx is not None and any(m.get("ports") for m in frame_inbox):
-                    _wire_received_ports(
-                        frame_inbox,
-                        receiving_ctx=document.js_info.get("ctx"),
-                        resolve_ctx_by_nonce=_resolver(parent_ctx, documents),
+                # S20: the HTML sandbox contract — a sandboxed frame does
+                # NOT execute scripts unless the allow-scripts token is
+                # present. The document still loads (the agent can read
+                # its structure); the honest note rides js_info.
+                if document.sandboxed and not document.scripts_allowed:
+                    document.js_info["sandbox"] = "scripts blocked (sandbox without allow-scripts)"
+                    document.js_info["ran"] = False
+                else:
+                    if document.sandboxed:
+                        document.js_info["sandbox"] = (
+                            "sandboxed; allow-scripts" if document.scripts_allowed else "sandboxed"
+                        )
+                    frame_inbox = _frame_inbox(ref, document.url, url, parent_messages)
+                    frame_seed = storage_seed_for(document.url) if storage_seed_for is not None else None
+                    document.html, frame_js = await run_scripts(
+                        document.html,
+                        document.url,
+                        client,
+                        force=(js == "always"),
+                        headers=frame_headers,
+                        messages=frame_inbox,
+                        storage_seed=frame_seed,
                     )
+                    document.js_info.update(frame_js)
+                    # Ports transferred parent->frame at load: rewire the parent's
+                    # kept ends to the proxies this fresh realm materialized.
+                    if parent_ctx is not None and any(m.get("ports") for m in frame_inbox):
+                        _wire_received_ports(
+                            frame_inbox,
+                            receiving_ctx=document.js_info.get("ctx"),
+                            resolve_ctx_by_nonce=_resolver(parent_ctx, documents),
+                        )
             # The frame's document has loaded: fire `load` on its iframe
             # element in the owning realm (real browser lifecycle).
             if seed.src or seed.srcdoc:

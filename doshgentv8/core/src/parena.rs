@@ -803,6 +803,124 @@ impl Parena {
         true
     }
 
+    /// Update node attributes, logging the dirty diff for rollback.
+    pub fn set_attrs(&mut self, node_id: u32, attrs: &[(&str, &str)]) -> bool {
+        let idx = node_id as usize;
+        if idx >= self.attr_offsets.len() {
+            return false;
+        }
+
+        self.un_spill_attr();
+
+        let old_off = self.attr_offsets[idx] as usize;
+        let old_len = self.attr_lens[idx] as usize;
+        let mut packed_attrs = Vec::new();
+        for (k, v) in attrs {
+            let k_bytes = k.as_bytes();
+            let v_bytes = v.as_bytes();
+            packed_attrs.extend_from_slice(&(k_bytes.len() as u16).to_le_bytes());
+            packed_attrs.extend_from_slice(&(v_bytes.len() as u16).to_le_bytes());
+            packed_attrs.extend_from_slice(k_bytes);
+            packed_attrs.extend_from_slice(v_bytes);
+        }
+
+        let old_slice = if old_off + old_len <= self.attr_data.len() {
+            self.attr_data[old_off..old_off + old_len].to_vec()
+        } else {
+            Vec::new()
+        };
+        self.dirty_log.push(DirtyRange {
+            frame: 1, // attr_data
+            offset: old_off,
+            old_bytes: old_slice,
+        });
+
+        if packed_attrs.len() <= old_len && old_off + packed_attrs.len() <= self.attr_data.len() {
+            self.attr_data[old_off..old_off + packed_attrs.len()].copy_from_slice(&packed_attrs);
+            self.attr_lens[idx] = packed_attrs.len() as u32;
+        } else {
+            let new_off = self.attr_data.len() as u32;
+            self.attr_data.extend_from_slice(&packed_attrs);
+            self.attr_offsets[idx] = new_off;
+            self.attr_lens[idx] = packed_attrs.len() as u32;
+        }
+        true
+    }
+
+    /// Synchronize the live arena in-place from a pre-order flattened node list
+    /// `(tag, parent_id, attrs, text)`, preserving `epoch_id` and recording
+    /// dirty-diff entries so pre-mutation checkpoints remain rewindable.
+    /// Returns the number of mutated or appended nodes.
+    pub fn sync_from_nodes(
+        &mut self,
+        nodes: &[(TagId, u32, Vec<(String, String)>, String)],
+    ) -> usize {
+        self.un_spill();
+        let existing_len = self.tags.len();
+        let common = existing_len.min(nodes.len());
+        let mut changed_nodes = 0usize;
+
+        for (i, (new_tag, new_parent, new_attrs, new_text)) in nodes.iter().enumerate().take(common) {
+            let nid = i as u32;
+            let mut node_changed = false;
+
+            let old_tag_u16 = self.tags[i];
+            let new_tag_u16 = *new_tag as u16;
+            if old_tag_u16 != new_tag_u16 {
+                self.dirty_log.push(DirtyRange {
+                    frame: 2, // tags
+                    offset: i,
+                    old_bytes: old_tag_u16.to_le_bytes().to_vec(),
+                });
+                self.tags[i] = new_tag_u16;
+                node_changed = true;
+            }
+
+            let old_parent = self.parents[i];
+            if old_parent != *new_parent {
+                self.dirty_log.push(DirtyRange {
+                    frame: 3, // parents
+                    offset: i,
+                    old_bytes: old_parent.to_le_bytes().to_vec(),
+                });
+                self.parents[i] = *new_parent;
+                node_changed = true;
+            }
+
+            if self.get_text(nid) != *new_text {
+                self.set_text(nid, new_text);
+                node_changed = true;
+            }
+
+            let cur_attrs = self.get_attrs(nid);
+            let attrs_differ = cur_attrs.len() != new_attrs.len()
+                || new_attrs
+                    .iter()
+                    .any(|(k, v)| cur_attrs.get(k).map(|cv| cv != v).unwrap_or(true));
+            if attrs_differ {
+                let refs: Vec<(&str, &str)> =
+                    new_attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                self.set_attrs(nid, &refs);
+                node_changed = true;
+            }
+
+            if node_changed {
+                changed_nodes += 1;
+            }
+        }
+
+        if nodes.len() > existing_len {
+            for (new_tag, new_parent, new_attrs, new_text) in nodes.iter().skip(existing_len) {
+                let refs: Vec<(&str, &str)> =
+                    new_attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                self.add_node(*new_tag, *new_parent, &refs, new_text);
+                changed_nodes += 1;
+            }
+        }
+
+        changed_nodes
+    }
+
     /// Register an actionable target in the arena.
     pub fn add_action(
         &mut self,
@@ -874,13 +992,44 @@ impl Parena {
         // 1. Walk dirty ranges in reverse from current cursor back to checkpoint cursor
         while self.dirty_log.len() > cp.dirty_cursor {
             if let Some(range) = self.dirty_log.pop() {
-                if range.frame == 0 {
-                    // text_arena
-                    let end = (range.offset + range.old_bytes.len()).min(self.text_arena.len());
-                    let copy_len = end.saturating_sub(range.offset);
-                    self.text_arena[range.offset..range.offset + copy_len]
-                        .copy_from_slice(&range.old_bytes[..copy_len]);
-                    restored_bytes += copy_len;
+                match range.frame {
+                    0 => {
+                        // text_arena
+                        let end = (range.offset + range.old_bytes.len()).min(self.text_arena.len());
+                        let copy_len = end.saturating_sub(range.offset);
+                        self.text_arena[range.offset..range.offset + copy_len]
+                            .copy_from_slice(&range.old_bytes[..copy_len]);
+                        restored_bytes += copy_len;
+                    }
+                    1 => {
+                        // attr_data
+                        let end = (range.offset + range.old_bytes.len()).min(self.attr_data.len());
+                        let copy_len = end.saturating_sub(range.offset);
+                        self.attr_data[range.offset..range.offset + copy_len]
+                            .copy_from_slice(&range.old_bytes[..copy_len]);
+                        restored_bytes += copy_len;
+                    }
+                    2 => {
+                        // tags (offset = node index)
+                        if range.offset < self.tags.len() && range.old_bytes.len() == 2 {
+                            self.tags[range.offset] =
+                                u16::from_le_bytes([range.old_bytes[0], range.old_bytes[1]]);
+                            restored_bytes += 2;
+                        }
+                    }
+                    3 => {
+                        // parents (offset = node index)
+                        if range.offset < self.parents.len() && range.old_bytes.len() == 4 {
+                            self.parents[range.offset] = u32::from_le_bytes([
+                                range.old_bytes[0],
+                                range.old_bytes[1],
+                                range.old_bytes[2],
+                                range.old_bytes[3],
+                            ]);
+                            restored_bytes += 4;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1054,5 +1203,58 @@ mod tests {
         // Forking a spilled arena must materialize both text and attr columns intact
         let forked = arena.fork();
         assert_eq!(forked.get_attrs(n1).get("class").map(|s| s.as_str()), Some("cold-attr-tail"));
+    }
+
+    #[test]
+    fn test_parena_live_mutation_mirror_and_rewind() {
+        let mut arena = Parena::new();
+        let doc = arena.add_node(TagId::Document, 0, &[], "");
+        let div = arena.add_node(TagId::Div, doc, &[("id", "box"), ("data-state", "idle")], "");
+        let txt = arena.add_node(TagId::TextNode, div, &[], "Before Click");
+        let orig_epoch = arena.epoch_id;
+
+        let cp = arena.checkpoint();
+
+        // Simulate post-mutation live DOM tree synced into Parena
+        let mutated_nodes = vec![
+            (TagId::Document, 0, vec![], "".to_string()),
+            (
+                TagId::Div,
+                doc,
+                vec![
+                    ("id".to_string(), "box".to_string()),
+                    ("data-state".to_string(), "clicked".to_string()),
+                ],
+                "".to_string(),
+            ),
+            (TagId::TextNode, div, vec![], "After Click".to_string()),
+            (
+                TagId::Button,
+                div,
+                vec![("id".to_string(), "dyn-btn".to_string())],
+                "Injected".to_string(),
+            ),
+        ];
+
+        let changed = arena.sync_from_nodes(&mutated_nodes);
+        assert_eq!(changed, 3); // div attrs, text node text, appended button
+        assert_eq!(arena.epoch_id, orig_epoch, "sync_from_nodes preserves epoch_id");
+        assert_eq!(arena.len(), 4);
+        assert_eq!(arena.get_text(txt), "After Click");
+        assert_eq!(
+            arena.get_attrs(div).get("data-state").map(|s| s.as_str()),
+            Some("clicked")
+        );
+        assert_eq!(arena.get_tag(3), TagId::Button);
+
+        // Rewinding the pre-mutation checkpoint restores attributes, text, and node count
+        let reverted = arena.rewind(&cp).expect("rewind across live sync");
+        assert!(reverted > 0);
+        assert_eq!(arena.len(), 3);
+        assert_eq!(arena.get_text(txt), "Before Click");
+        assert_eq!(
+            arena.get_attrs(div).get("data-state").map(|s| s.as_str()),
+            Some("idle")
+        );
     }
 }

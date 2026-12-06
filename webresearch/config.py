@@ -4,15 +4,17 @@ One source of truth for WHICH implementation is official and which is
 experimental, so every surface (CLI, MCP, server, docs) answers the
 question the same way instead of by inference.
 
-Current status (2026-11-08):
+Current status:
 - RUST (dosh-browser-core/) is the PRIMARY product: pure-Rust standalone
   browser binary (dosh) and core crate with the doshgentv8 V8 engine,
   ACD 2.0, champion INT8 neural interactivity model, unified network
-  pipeline, 60 shell commands, REST server, and MCP server. Zero Python
-  runtime dependency.
+  pipeline, REST server, and MCP server. Zero Python runtime dependency.
+  The shell command count is DERIVED at runtime from the Rust COMMANDS
+  registry (never hardcoded here).
 - PYTHON (webresearch/) is the OPTIONAL companion SDK: full agent browser
   support (PyO3 native bindings via doshgentv8_rust, reCAPTCHA v2 solver,
-  login/OTP, frame messaging, video lane, MCP/HTTP/CLI surfaces).
+  login/OTP, frame messaging, video lane, MCP/HTTP/CLI surfaces). Its shell
+  command count is derived at runtime from webresearch.shell.COMMANDS.
 - JS ENGINE: QuickJS is BANNED (2026-11-07). The doshgentv8 V8 lane is the
   only engine on this build; `WR_JS_ENGINE=quickjs` refuses loudly.
 """
@@ -20,6 +22,7 @@ Current status (2026-11-08):
 from __future__ import annotations
 
 import os
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Implementation lanes
@@ -32,8 +35,9 @@ LANES = {
         "summary": (
             "The primary product. Pure-Rust standalone browser binary (dosh) and core "
             "crate with doshgentv8 V8 engine, ACD 2.0, champion INT8 neural model, "
-            "unified network pipeline, 41 shell commands, REST server, and MCP server. "
-            "Zero Python runtime dependency."
+            "unified network pipeline, REST server, and MCP server. "
+            "Zero Python runtime dependency. The shell command count is derived at "
+            "runtime from the Rust COMMANDS registry (see shell_commands)."
         ),
     },
     "python": {
@@ -41,14 +45,47 @@ LANES = {
         "status": "optional-sdk",
         "summary": (
             "The companion Python package and SDK. Full agent browser support: "
-            "PyO3 native bindings via doshgentv8_rust, QuickJS fallback, "
-            "reCAPTCHA v2 protocol solver, login/OTP, frame messaging, "
-            "video lane, MCP/HTTP/CLI surfaces, ACD 2.0, and 41 shell commands."
+            "PyO3 native bindings via doshgentv8_rust (doshgentv8 V8 engine — "
+            "QuickJS is banned on this build), reCAPTCHA v2 protocol solver, "
+            "login/OTP, frame messaging, video lane, MCP/HTTP/CLI surfaces, "
+            "ACD 2.0, and the shell command surface (count derived at runtime "
+            "from COMMANDS; see shell_commands)."
         ),
     },
 }
 
 OFFICIAL_LANE = "rust"
+
+
+def _python_command_count() -> int | None:
+    """Derive the Python shell command count from the real registry.
+
+    Local import: config is imported BY shell, so a module-level import
+    would be circular.
+    """
+    try:
+        from webresearch.shell import COMMANDS
+
+        return len(COMMANDS)
+    except Exception:
+        return None
+
+
+def _rust_command_count() -> int | None:
+    """Derive the Rust shell command count from the COMMANDS registry source
+    (read-only). None when the source tree is not present (installed wheel)."""
+    import re
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent / "dosh-browser-core" / "src" / "shell.rs"
+    try:
+        text = src.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = re.search(r"pub const COMMANDS: &\[\(&str, &str\)\] = &\[(.*?)\];", text, re.DOTALL)
+    if m is None:
+        return None
+    return len(re.findall(r"^\s*\(\"", m.group(1), re.MULTILINE))
 
 
 def lane_status(name: str) -> dict:
@@ -57,8 +94,14 @@ def lane_status(name: str) -> dict:
     if lane is None:
         return {"lane": name, "status": "unknown",
                 "error": f"unknown lane: {name}; known: {', '.join(sorted(LANES))}"}
-    out = {"lane": name, "path": lane["path"], "status": lane["status"],
-           "summary": lane["summary"]}
+    out: dict[str, Any] = {"lane": name, "path": lane["path"], "status": lane["status"],
+                           "summary": lane["summary"]}
+    if name == "python":
+        out["shell_commands"] = _python_command_count()
+    elif name == "rust":
+        out["shell_commands"] = _rust_command_count()
+    if out.get("shell_commands") is None:
+        out["shell_commands_note"] = "count unavailable — registry source not readable from this install"
     if "migration_gate" in lane:
         out["migration_gate"] = lane["migration_gate"]
     return out

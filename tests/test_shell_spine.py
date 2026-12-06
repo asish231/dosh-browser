@@ -257,7 +257,7 @@ async def test_watch_cursor_pagination(workspace):
 async def test_watch_requires_live_realm_and_valid_args(workspace):
     async with workspace() as (shell, session, _):
         err = await fail(shell, "watch", enable=True)
-        assert "no live QuickJS realm" in err
+        assert "no live engine realm" in err
         await command(shell, "open", url=BASE + "/")
         err = await fail(shell, "watch", enable="yes")
         assert "enable must be boolean" in err

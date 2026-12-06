@@ -404,9 +404,11 @@ async def test_caps_reports_unavailable_capabilities(workspace):
         await command(shell, "open", url=BASE + "/caps")
         result = await command(shell, "caps")
         caps = {item["capability"] for item in result["page_unavailable"]}
-        assert "canvas pixels" in caps
+        # R1 canvas raster landed: canvas pixels are REAL (embedded as PNG
+        # data URLs in screenshots) — "canvas pixels" must NOT be in the
+        # unavailable list. The caret model (L7) also landed.
+        assert "canvas pixels" not in caps, f"canvas pixels are available (R1 raster): {caps}"
         assert "media playback/raster" in caps
-        assert "caret/selection in editors" in caps
         assert "wasm execution" in caps
         assert result["counts"]["canvas"] == 1
         assert result["counts"]["video"] == 1
@@ -441,7 +443,13 @@ async def test_screenshot_writes_svg_and_never_secrets(workspace, tmp_path):
         assert "HIDDEN_SECRET" not in svg
         assert "PASSWORD_SECRET" not in svg
         assert "••••••••••" in svg  # password painted as dots, like a browser
-        assert "approximate" in result["note"]
+        # Topic 03 M5/E2: the host NOTE is dead — the machine metadata
+        # contract rides instead (the painting walk's own disclosure).
+        assert "note" not in result, "host prose must not ride the screenshot result"
+        assert "metadata" in result, "the metadata contract must ride the result"
+        meta = result["metadata"]
+        assert meta["mode"] == "diagram" and meta["tier"] == 1
+        assert "rastered" in meta and "determinism" in meta
 
 
 @pytest.mark.asyncio
@@ -449,7 +457,7 @@ async def test_screenshot_requires_live_realm(workspace, tmp_path):
     async with workspace() as (shell, session, _):
         await opened(shell, js="never")
         err = await fail(shell, "screenshot", dest_dir=str(tmp_path))
-        assert "no live QuickJS realm" in err
+        assert "no live engine realm" in err
 
 
 # ---------------------------------------------------------------- frame.eval
@@ -512,4 +520,4 @@ async def test_frame_eval_validation(workspace):
         # no-realm variant: fresh document loaded without scripts
         await command(shell, "open", url=BASE + "/next", js="never")
         err = await fail(shell, "frame.eval", expr="1")
-        assert "no live QuickJS realm" in err
+        assert "no live engine realm" in err

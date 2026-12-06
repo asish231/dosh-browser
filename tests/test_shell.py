@@ -330,7 +330,7 @@ async def test_eval_requires_document_but_not_live_page_realm(workspace):
         for name in ("layers", "storage"):
             response = await shell.execute(name)
             assert response["ok"] is False
-            assert "no live QuickJS realm" in response["error"]
+            assert "no live engine realm" in response["error"]
 
 
 @pytest.mark.asyncio

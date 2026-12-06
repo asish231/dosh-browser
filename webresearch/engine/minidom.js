@@ -1,5 +1,69 @@
 /* webresearch mini-DOM — ES subset for QuickJS. Not Chromium. */
 (function (global) {
+  /* T12-D1: the event-trust secret — IIFE module scope, defined FIRST so
+     every engine lane (cascade, focus, storage, frames, images) can mint
+     trusted events, while page JS (which only sees the global exports)
+     can never read the binding: `__trusted` from a page realm cannot
+     match, so isTrusted is unforgeable. */
+  var __HOST_TOKEN = "__wet" + String(Math.random()).replace(/[^0-9a-z]/g, "").slice(0, 22);
+  /* Topic 03 §1 B1/B2 — the structural capture closure's trust boundary.
+     B1: every engine-made node is branded into a closure-private WeakSet at
+     construction; the insertion seams admit only branded nodes, so a Proxy
+     wrapping a real node (a DIFFERENT object identity — WeakSet membership
+     is by identity, no trap applies) cannot enter the tree at all, and a
+     plain fake object is rejected with the spec's WebIDL TypeError.
+     B2: the child list lives in a closure-private WeakMap (the spec's
+     [SameObject] readonly childNodes); the page-visible accessor returns
+     the registry's array, so a plain `el.childNodes = [...]` write is a
+     silent no-op (sloppy) / TypeError (strict) — exactly Chrome — and the
+     tree the page built through the engine's mutation seams is the only
+     tree any capture can see. */
+  var __ENGINE_NODES = new WeakSet();
+  var __CHILDREN = new WeakMap();
+  function __kidsOf(n) { return __SNAP_wmapGet.call(__CHILDREN, n) || []; }
+  /* Topic 03 §1 B3 — closure-private layout state. The old `__SNAP_wmapGet.call(__BOX, el)` /
+     `__SNAP_wmapGet.call(__LINES, el)` / `__SNAP_wmapGet.call(__LAYOUT_FONT, el)` / `__SNAP_wmapGet.call(__LAYOUT_CACHE, doc)` etc. were
+     page-writable properties: accessor redefinition, prototype swaps,
+     setPrototypeOf, data poisoning, and Proxy identity-forwarding could
+     all tamper with what the capture paints. WeakMaps keyed by node/doc
+     have NO property to trap — the page cannot reach the state at all. */
+  var __BOX = new WeakMap();
+  var __LINES = new WeakMap();
+  var __LAYOUT_FONT = new WeakMap();
+  var __CONTENT_EXTENT = new WeakMap();
+  var __LAYOUT_CACHE = new WeakMap();
+  var __LAYOUT_VERSION = new WeakMap();
+  var __SCROLL_EXTENT = new WeakMap();
+  var __KEYFRAMES = new WeakMap();
+  /* Topic 03 §1 B4 — snapshotted builtins. Captured at IIFE time, before
+     any page code runs: the capture machinery, the mutation seams, and the
+     tripwire detector call ONLY through these bindings. A page that swaps
+     WeakMap.prototype.get, Array.prototype.push, or
+     Object.getOwnPropertyDescriptor can neither subvert the tree nor blind
+     the detector — the swap itself is a tripwire hit (detector integrity).
+     The CI grep rule: no bare prototype-resolved member call for these
+     names outside this snapshot block and its __SNAP_* call sites. */
+  var __SNAP_wsetHas = WeakSet.prototype.has;
+  var __SNAP_wmapGet = WeakMap.prototype.get;
+  var __SNAP_wmapSet = WeakMap.prototype.set;
+  var __SNAP_wmapHas = WeakMap.prototype.has;
+  var __SNAP_wmapDelete = WeakMap.prototype.delete;
+  var __SNAP_arrPush = Array.prototype.push;
+  var __SNAP_arrSplice = Array.prototype.splice;
+  var __SNAP_arrIndexOf = Array.prototype.indexOf;
+  var __SNAP_arrSlice = Array.prototype.slice;
+  var __SNAP_arrForEach = Array.prototype.forEach;
+  var __SNAP_arrSort = Array.prototype.sort;
+  var __SNAP_gOPD = Object.getOwnPropertyDescriptor;
+  var __SNAP_getProto = Object.getPrototypeOf;
+  var __SNAP_hasOwn = Object.prototype.hasOwnProperty;
+  var __SNAP_jsonParse = JSON.parse;
+  var __SNAP_jsonStringify = JSON.stringify;
+  /* The boot-time detector baseline: live-vs-snap comparisons at capture
+     time — a swap of the detector's own tools is itself a hit (B5). */
+  var __SNAP_gOPD_REF = Object.getOwnPropertyDescriptor;
+  var __SNAP_getProto_REF = Object.getPrototypeOf;
+  var __SNAP_hasOwn_REF = Object.prototype.hasOwnProperty;
   var _NativePromise = global.Promise;
   var _nativePromiseResolve = _NativePromise ? _NativePromise.resolve.bind(_NativePromise) : null;
   /* ECMAScript Integer-Indexed Exotic Objects [[Set]]: out-of-bounds writes are no-ops returning true */
@@ -207,12 +271,22 @@
     this.nodeName = name;
     this.tagName = type === 1 ? String(name).toUpperCase() : "";
     this.attributes = attrs || {};
-    this.childNodes = kids || [];
     this.parentNode = null;
     this._listeners = {};
+    var __kids = kids || [];
+    __SNAP_wmapSet.call(__CHILDREN, this, __kids);
     var self = this;
-    this.childNodes.forEach(function (c) { c.parentNode = self; });
+    __kids.forEach(function (c) { c.parentNode = self; });
+    try { __ENGINE_NODES.add(self); } catch (eBrand) {}
   }
+  /* B2: the spec's [SameObject] readonly childNodes — a getter-only
+     prototype accessor over the closure-private registry. A plain write is
+     a silent no-op (sloppy) or TypeError (strict), matching Chrome; the
+     registry — and therefore the tree — is unreachable by property write. */
+  Object.defineProperty(Node.prototype, "childNodes", {
+    get: function () { return __kidsOf(this); },
+    configurable: true
+  });
   Node.ELEMENT_NODE = 1;
   Node.TEXT_NODE = 3;
   Node.DOCUMENT_NODE = 9;
@@ -387,7 +461,7 @@
         });
       }
     } catch (eRec) {}
-    var ev = new global.Event("load", { isTrusted: true, __trusted: true });
+    var ev = new global.Event("load", { isTrusted: true, __trusted: __HOST_TOKEN });
     ev.target = el;
     /* Element.dispatchEvent runs both the addEventListener('load') handlers
        and the el.onload property — exactly once each, like a real browser.
@@ -398,11 +472,19 @@
 
   Node.prototype.appendChild = function (child) {
     if (!child) return child;
+    /* B1: only engine-branded nodes enter the tree (WebIDL: appending a
+       non-Node throws TypeError in real browsers). A Proxy wrapping a real
+       node is a different identity — the WeakSet check rejects it before
+       any trap can run. */
+    if (!__SNAP_wsetHas.call(__ENGINE_NODES, child)) {
+      throw new TypeError(
+        "Failed to execute 'appendChild': parameter 1 is not of type 'Node'");
+    }
     /* Spec: appending a DocumentFragment inserts its CHILDREN (the fragment
        itself never enters the tree). Each child flows through this method,
        so mutation records and injected-script detection fire per child. */
     if (child.nodeType === 11) {
-      var fragKids = child.childNodes.slice();
+      var fragKids = __SNAP_arrSlice.call(__kidsOf(child));
       for (var fk = 0; fk < fragKids.length; fk++) {
         this.appendChild(fragKids[fk]);
       }
@@ -410,7 +492,7 @@
     }
     if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
-    this.childNodes.push(child);
+    __SNAP_arrPush.call(__kidsOf(this), child);
     queueMutation("childList", this, { addedNodes: [child] });
     _notifyConnected(child);
     /* Node names in this engine are LOWERCASE ('script'), so the old
@@ -420,9 +502,9 @@
     return child;
   };
   Node.prototype.removeChild = function (child) {
-    var i = this.childNodes.indexOf(child);
+    var i = __SNAP_arrIndexOf.call(__kidsOf(this), child);
     if (i >= 0) {
-      this.childNodes.splice(i, 1);
+      __SNAP_arrSplice.call(__kidsOf(this), i, 1);
       child.parentNode = null;
       queueMutation("childList", this, { removedNodes: [child] });
       _notifyDisconnected(child);
@@ -443,12 +525,17 @@
     if (typeof child === "string") {
       throw new TypeError("Failed to execute 'insertBefore': parameter 1 is not of type 'Node'");
     }
+    /* B1: the brand check (same contract as appendChild). */
+    if (child && !__SNAP_wsetHas.call(__ENGINE_NODES, child)) {
+      throw new TypeError(
+        "Failed to execute 'insertBefore': parameter 1 is not of type 'Node'");
+    }
     if (!ref) return this.appendChild(child);
     if (child.parentNode) child.parentNode.removeChild(child);
-    var i = this.childNodes.indexOf(ref);
+    var i = __kidsOf(this).indexOf(ref);
     if (i < 0) return this.appendChild(child);
     child.parentNode = this;
-    this.childNodes.splice(i, 0, child);
+    __kidsOf(this).splice(i, 0, child);
     queueMutation("childList", this, { addedNodes: [child] });
     _notifyConnected(child);
     __noteInjectedScripts(child);
@@ -552,8 +639,8 @@
         this._text = String(v);
         return;
       }
-      var removed = this.childNodes.slice();
-      this.childNodes = [];
+      var removed = __kidsOf(this).slice();
+      __SNAP_wmapSet.call(__CHILDREN, this, []);
       removed.forEach(function (c) { c.parentNode = null; });
       queueMutation("childList", this, { removedNodes: removed });
       if (v) this.appendChild(new Text(String(v)));
@@ -636,15 +723,15 @@
     var n = node, guard = 0;
     while (n && guard++ < 10000) {
       if (n.nodeType === 9) {
-        n.__layoutVersion = (n.__layoutVersion || 0) + 1;
-        n.__layoutCache = null;
+        __SNAP_wmapSet.call(__LAYOUT_VERSION, n, (__SNAP_wmapGet.call(__LAYOUT_VERSION, n) || 0) + 1);
+        __SNAP_wmapSet.call(__LAYOUT_CACHE, n, null);
         return;
       }
       n = n.parentNode;
     }
     if (global.document) {
-      global.document.__layoutVersion = (global.document.__layoutVersion || 0) + 1;
-      global.document.__layoutCache = null;
+      __SNAP_wmapSet.call(__LAYOUT_VERSION, global.document, (__SNAP_wmapGet.call(__LAYOUT_VERSION, global.document) || 0) + 1);
+      __SNAP_wmapSet.call(__LAYOUT_CACHE, global.document, null);
     }
   }
 
@@ -1028,6 +1115,12 @@
   Element.prototype.setAttribute = function (n, v) {
     var oldVal = this.attributes[n] == null ? null : String(this.attributes[n]);
     this.attributes[n] = String(v);
+    /* Topic 11: img source landing through setAttribute (data-src swaps,
+       framework attribute writes) enqueues the real transport. */
+    if (n === "src" && String(this.nodeName || "").toUpperCase() === "IMG"
+        && typeof global.__imgEnqueue === "function") {
+      global.__imgEnqueue(this);
+    }
     /* id/className expose attributes directly via prototype accessors below;
        syncing here would recurse (setter -> setAttribute -> setter). */
     queueMutation("attributes", this, { attributeName: n, oldValue: oldVal });
@@ -1102,30 +1195,86 @@
     var all = this.querySelectorAll(sel);
     return all[0] || null;
   };
-  Element.prototype.addEventListener = function (type, fn) {
+  /* Phase 0 event-model upgrade: listener records carry capture/once/
+     passive; the same fn + same capture registers exactly once (spec
+     dedupe); `true` is the legacy capture shorthand. */
+  Element.prototype.addEventListener = function (type, fn, opts) {
     type = String(type);
+    if (typeof fn !== "function") return;
+    var capture = opts === true || !!(opts && opts.capture);
+    var once = !!(opts && opts.once);
+    var passive = !!(opts && opts.passive);
     if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(fn);
+    var list = this._listeners[type];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fn === fn && list[i].capture === capture) return;
+    }
+    list.push({ fn: fn, capture: capture, once: once, passive: passive });
   };
-  Element.prototype.removeEventListener = function (type, fn) {
+  Element.prototype.removeEventListener = function (type, fn, opts) {
+    var capture = opts === true || !!(opts && opts.capture);
     var list = this._listeners[type] || [];
-    this._listeners[type] = list.filter(function (x) { return x !== fn; });
+    this._listeners[type] = list.filter(function (x) {
+      return !(x.fn === fn && x.capture === capture);
+    });
   };
   Element.prototype.dispatchEvent = function (ev) {
+    /* Phase 0 event-model upgrade: the real propagation model —
+       capture root→target, the target phase (both listener kinds, in
+       registration order), bubble target→root — with stopPropagation
+       halting the walk, stopImmediatePropagation halting everything,
+       passive listeners' preventDefault reverted, and once listeners
+       removed before the call so re-entrant dispatch cannot re-fire them. */
     var type = ev.type || String(ev);
     if (ev.target == null) ev.target = this;
-    var node = this;
-    while (node) {
+    ev.__stopped = false;
+    ev.__stoppedImmediate = false;
+    var path = [];
+    var n = this;
+    while (n) { path.push(n); n = n.parentNode; }
+    var self = this;
+    function runNode(node, phase) {
       ev.currentTarget = node;
       var list = (node._listeners && node._listeners[type]) ? node._listeners[type].slice() : [];
       for (var i = 0; i < list.length; i++) {
-        try { list[i].call(node, ev); } catch (e) { __noteEventListenerError(type, e); }
+        var rec = list[i];
+        /* Phase filter: capture listeners fire in capture/at-target; bubble
+           listeners in bubble/at-target (the target phase runs BOTH kinds). */
+        if (phase === "capture" && !rec.capture && node !== self) continue;
+        if (phase === "bubble" && rec.capture && node !== self) continue;
+        if (rec.once) {
+          var live = node._listeners[type] || [];
+          for (var j = 0; j < live.length; j++) {
+            if (live[j] === rec) { live.splice(j, 1); break; }
+          }
+        }
+        var prevPrevented = ev.defaultPrevented;
+        try { rec.fn.call(node, ev); } catch (e) { __noteEventListenerError(type, e); }
+        /* passive: the listener's preventDefault is a no-op (reverted). */
+        if (rec.passive && ev.defaultPrevented !== prevPrevented) {
+          ev.defaultPrevented = prevPrevented;
+        }
+        if (ev.__stoppedImmediate) return false;
       }
       if (typeof node["on" + type] === "function") {
         try { node["on" + type](ev); } catch (e) { __noteEventListenerError(type, e); }
+        if (ev.__stoppedImmediate) return false;
       }
-      if (!ev.bubbles) break;
-      node = node.parentNode;
+      return true;
+    }
+    /* Capture phase: root down to (not including) the target. */
+    for (var ci = path.length - 1; ci >= 1; ci--) {
+      if (!runNode(path[ci], "capture")) return !ev.defaultPrevented;
+      if (ev.__stopped) return !ev.defaultPrevented;
+    }
+    /* Target phase: both kinds, registration order. */
+    if (!runNode(self, "target")) return !ev.defaultPrevented;
+    /* Bubble phase: target's parent up to root, bubble listeners only. */
+    if (ev.bubbles && !ev.__stopped) {
+      for (var bi = 1; bi < path.length; bi++) {
+        if (!runNode(path[bi], "bubble")) return !ev.defaultPrevented;
+        if (ev.__stopped) break;
+      }
     }
     return !ev.defaultPrevented;
   };
@@ -1140,7 +1289,7 @@
     this._pointerCaptures = this._pointerCaptures || {};
     this._pointerCaptures[pid] = true;
     var t = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : 100.0;
-    var init = { pointerId: pid, bubbles: false, cancelable: false, isTrusted: true, __trusted: true, timeStamp: t, target: this };
+    var init = { pointerId: pid, bubbles: false, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t, target: this };
     var ev = (typeof global.PointerEvent === "function")
       ? new global.PointerEvent("gotpointercapture", init)
       : new global.Event("gotpointercapture", init);
@@ -1152,7 +1301,7 @@
       delete _activePointerCaptures[pid];
       if (this._pointerCaptures) delete this._pointerCaptures[pid];
       var t = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : 100.0;
-      var init = { pointerId: pid, bubbles: false, cancelable: false, isTrusted: true, __trusted: true, timeStamp: t, target: this };
+      var init = { pointerId: pid, bubbles: false, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t, target: this };
       var ev = (typeof global.PointerEvent === "function")
         ? new global.PointerEvent("lostpointercapture", init)
         : new global.Event("lostpointercapture", init);
@@ -1162,48 +1311,51 @@
   Element.prototype.hasPointerCapture = function (pointerId) {
     return _activePointerCaptures[Number(pointerId)] === this;
   };
-  Element.prototype._dispatchClickSequence = function (isNative) {
+  /* T12-D1: the trusted-click minter is CLOSURE-PRIVATE. It was a public
+     prototype method (_dispatchClickSequence) and any page script could
+     mint an isTrusted:true cascade by calling it with a truthy argument —
+     the audit's D1 negative leg. The only public click path left on the
+     prototype is Element.click(), which fires ONE untrusted click event
+     (spec). The trusted lane is __nativeClickEl → the host dispatcher. */
+  function __clickSequence(el, isNative) {
     var trusted = !!isNative;
-    var tag = this.nodeName.toLowerCase();
+    var tag = el.nodeName.toLowerCase();
     /* Disabled form controls are non-interactive: a real browser dispatches
        no click (programmatic el.click() included), fires no listeners, and
        never navigates. Before this guard, a disabled submit button produced
        a real HTTP submit and disabled buttons ran their click listeners. */
-    if (__controlDisabled(this) && (tag === "input" || tag === "button" || tag === "select"
+    if (__controlDisabled(el) && (tag === "input" || tag === "button" || tag === "select"
         || tag === "textarea" || tag === "option" || tag === "fieldset")) {
       return false;
     }
-    if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button" || tag === "a" || this.hasAttribute("tabindex")) {
-      this.focus();
-    }
-    if (this.nodeName === "input" && (this.attributes.type || "") === "checkbox") {
-      var on = !(this.checked);
-      this.checked = on;
+    if (el.nodeName === "input" && (el.attributes.type || "") === "checkbox") {
+      var on = !(el.checked);
+      el.checked = on;
       var chgIn = (typeof global.Event === "function")
-        ? new global.Event("input", { bubbles: true, isTrusted: trusted, __trusted: trusted })
-        : { type: "input", target: this, bubbles: true, isTrusted: trusted };
-      this.dispatchEvent(chgIn);
+        ? new global.Event("input", { bubbles: true, isTrusted: trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) })
+        : { type: "input", target: el, bubbles: true, isTrusted: trusted };
+      el.dispatchEvent(chgIn);
       var chgEv = (typeof global.Event === "function")
-        ? new global.Event("change", { bubbles: true, isTrusted: trusted, __trusted: trusted })
-        : { type: "change", target: this, bubbles: true, isTrusted: trusted };
-      this.dispatchEvent(chgEv);
+        ? new global.Event("change", { bubbles: true, isTrusted: trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) })
+        : { type: "change", target: el, bubbles: true, isTrusted: trusted };
+      el.dispatchEvent(chgEv);
     }
-    if (this.nodeName === "input" && (this.attributes.type || "") === "radio") {
+    if (el.nodeName === "input" && (el.attributes.type || "") === "radio") {
       /* Radio group exclusivity: the clicked radio becomes checked, every
          other radio with the same name in the same form (or document)
          unchecks, and input+change fire — matching a real browser. Before
          this, a radio click was a complete state no-op: the clicked radio
          never checked and forms submitted whatever was checked before. */
-      this.checked = true;
-      var rname = this.getAttribute("name") || "";
+      el.checked = true;
+      var rname = el.getAttribute("name") || "";
       if (rname) {
-        var rscope = __formOf(this) || this.ownerDocument || global.document;
+        var rscope = __formOf(el) || el.ownerDocument || global.document;
         var radios = (typeof rscope.querySelectorAll === "function")
           ? rscope.querySelectorAll("input")
           : [];
         for (var ri = 0; ri < radios.length; ri++) {
           var ro = radios[ri];
-          if (ro !== this
+          if (ro !== el
               && ro.nodeName === "input"
               && (ro.getAttribute("type") || "").toLowerCase() === "radio"
               && (ro.getAttribute("name") || "") === rname) {
@@ -1212,94 +1364,139 @@
         }
       }
       var rIn = (typeof global.Event === "function")
-        ? new global.Event("input", { bubbles: true, isTrusted: trusted, __trusted: trusted })
-        : { type: "input", target: this, bubbles: true, isTrusted: trusted };
-      this.dispatchEvent(rIn);
+        ? new global.Event("input", { bubbles: true, isTrusted: trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) })
+        : { type: "input", target: el, bubbles: true, isTrusted: trusted };
+      el.dispatchEvent(rIn);
       var rChg = (typeof global.Event === "function")
-        ? new global.Event("change", { bubbles: true, isTrusted: trusted, __trusted: trusted })
-        : { type: "change", target: this, bubbles: true, isTrusted: trusted };
-      this.dispatchEvent(rChg);
+        ? new global.Event("change", { bubbles: true, isTrusted: trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) })
+        : { type: "change", target: el, bubbles: true, isTrusted: trusted };
+      el.dispatchEvent(rChg);
     }
-    if (this.nodeName === "option") {
+    if (el.nodeName === "option") {
       /* Clicking an option selects it in its parent select (real browsers
          treat option clicks as a selection gesture on the select). */
-      var optSel = __selectOf(this);
+      var optSel = __selectOf(el);
       if (optSel) {
         optSel.__selectDeselected = false;
-        this.selected = true;
-        optSel.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: trusted, __trusted: trusted }));
-        optSel.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: trusted, __trusted: trusted }));
+        el.selected = true;
+        optSel.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) }));
+        optSel.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) }));
       }
     }
-    var rect = (typeof this.getBoundingClientRect === "function") ? this.getBoundingClientRect() : { left: 10, top: 10, width: 20, height: 20 };
+    var rect = (typeof el.getBoundingClientRect === "function") ? el.getBoundingClientRect() : { left: 10, top: 10, width: 20, height: 20 };
     var cx = Math.round(rect.left + rect.width * (0.4 + 0.2 * Math.random()));
     var cy = Math.round(rect.top + rect.height * (0.4 + 0.2 * Math.random()));
     var t = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : 100.0;
 
-    var overInit = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx + 50, screenY: cy + 100, bubbles: true, cancelable: true, isTrusted: trusted, __trusted: trusted, timeStamp: t };
-    if (typeof global.PointerEvent === "function") this.dispatchEvent(new global.PointerEvent("pointerover", overInit));
-    if (typeof global.MouseEvent === "function") this.dispatchEvent(new global.MouseEvent("mouseover", overInit));
-    if (typeof global.PointerEvent === "function") this.dispatchEvent(new global.PointerEvent("pointerenter", overInit));
-    if (typeof global.MouseEvent === "function") this.dispatchEvent(new global.MouseEvent("mouseenter", overInit));
-
-    if (global.__stealthMode) {
-      t += 35;
-      if (typeof global.__advanceClock === "function") global.__advanceClock(35);
+    /* Programmatic el.click(): spec — ONLY a click event, untrusted, no
+       pointer/mouse cascade. The full cascade is the native lane's. */
+    if (!trusted) {
+      var pInit = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx + 50, screenY: cy + 100, button: 0, buttons: 0, detail: 1, bubbles: true, cancelable: true, timeStamp: t };
+      var pEv = (typeof global.MouseEvent === "function")
+        ? new global.MouseEvent("click", pInit)
+        : new global.Event("click", pInit);
+      var pNot = el.dispatchEvent(pEv);
+      if (pNot && !pEv.defaultPrevented) {
+        __runClickDefaultEl(el, pEv, false);
+      }
+      return pNot;
     }
 
-    var downInit = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx + 50, screenY: cy + 100, button: 0, buttons: 1, pressure: 0.5, bubbles: true, cancelable: true, isTrusted: trusted, __trusted: trusted, timeStamp: t };
-    if (typeof global.PointerEvent === "function") this.dispatchEvent(new global.PointerEvent("pointerdown", downInit));
-    var mdEv = (typeof global.MouseEvent === "function")
-      ? new global.MouseEvent("mousedown", downInit)
-      : new global.Event("mousedown", downInit);
-    this.dispatchEvent(mdEv);
-
-    if (global.__stealthMode) {
-      var dwell = 45 + Math.round(Math.random() * 20);
-      t += dwell;
-      if (typeof global.__advanceClock === "function") global.__advanceClock(dwell);
+    /* The native 15-type W3C cascade, in spec order. enter/leave events do
+       NOT bubble (bubbles:false); over/out/down/up/click DO. */
+    function mkInit(extra, bub) {
+      var o = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx + 50, screenY: cy + 100, bubbles: bub !== false, cancelable: true, __trusted: __HOST_TOKEN, timeStamp: t };
+      for (var k in extra) o[k] = extra[k];
+      return o;
+    }
+    function fire(kind, type, init) {
+      var Ctor = (kind === "pointer" && typeof global.PointerEvent === "function")
+        ? global.PointerEvent
+        : ((kind === "mouse" && typeof global.MouseEvent === "function") ? global.MouseEvent : global.Event);
+      el.dispatchEvent(new Ctor(type, init));
     }
 
-    var upInit = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx + 50, screenY: cy + 100, button: 0, buttons: 0, pressure: 0, bubbles: true, cancelable: true, isTrusted: trusted, __trusted: trusted, timeStamp: t };
-    if (typeof global.PointerEvent === "function") this.dispatchEvent(new global.PointerEvent("pointerup", upInit));
-    var muEv = (typeof global.MouseEvent === "function")
-      ? new global.MouseEvent("mouseup", upInit)
-      : new global.Event("mouseup", upInit);
-    this.dispatchEvent(muEv);
+    fire("pointer", "pointerover", mkInit({ pointerId: 1 }));
+    fire("mouse", "mouseover", mkInit({}));
+    fire("pointer", "pointerenter", mkInit({ pointerId: 1 }, false));
+    fire("mouse", "mouseenter", mkInit({}, false));
+    fire("pointer", "pointermove", mkInit({ pointerId: 1 }));
+    fire("mouse", "mousemove", mkInit({}));
 
-    var clkInit = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx + 50, screenY: cy + 100, button: 0, buttons: 0, detail: 1, bubbles: true, cancelable: true, isTrusted: trusted, __trusted: trusted, timeStamp: t + 1 };
+    /* Physiological dwell (Phase 5 anti-bot contract): trusted clicks
+       carry a pre-click hesitation in their event timestamps, always.
+       __stealthMode also advances the engine clock so page timers
+       observe the same delay. */
+    var hesitate = 35 + Math.round(Math.random() * 10);
+    t += hesitate;
+    if (global.__stealthMode && typeof global.__advanceClock === "function") {
+      global.__advanceClock(hesitate);
+    }
+
+    fire("pointer", "pointerdown", mkInit({ pointerId: 1, button: 0, buttons: 1, pressure: 0.5 }));
+    fire("mouse", "mousedown", mkInit({ button: 0, buttons: 1 }));
+
+    /* Focus lands between mousedown and pointerup (the W3C position; a
+       real browser focuses on mousedown). */
+    if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button" || tag === "a" || el.hasAttribute("tabindex")) {
+      el.focus(true);
+    }
+
+    var dwell = 45 + Math.round(Math.random() * 20);
+    t += dwell;
+    if (global.__stealthMode && typeof global.__advanceClock === "function") {
+      global.__advanceClock(dwell);
+    }
+
+    fire("pointer", "pointerup", mkInit({ pointerId: 1, button: 0, buttons: 0, pressure: 0 }));
+    fire("mouse", "mouseup", mkInit({ button: 0, buttons: 0 }));
+
     var clkEv = (typeof global.MouseEvent === "function")
-      ? new global.MouseEvent("click", clkInit)
-      : new global.Event("click", clkInit);
-    var notPrevented = this.dispatchEvent(clkEv);
+      ? new global.MouseEvent("click", mkInit({ button: 0, buttons: 0, detail: 1 }))
+      : new global.Event("click", mkInit({ button: 0, buttons: 0, detail: 1 }));
+    var notPrevented = el.dispatchEvent(clkEv);
+
+    /* The leave tail (spec: out/over pair, leave/enter pair — non-bubbling). */
+    fire("pointer", "pointerout", mkInit({ pointerId: 1 }));
+    fire("mouse", "mouseout", mkInit({}));
+    fire("pointer", "pointerleave", mkInit({ pointerId: 1 }, false));
+    fire("mouse", "mouseleave", mkInit({}, false));
     if (notPrevented && !clkEv.defaultPrevented) {
-      var typ = (this.attributes.type || "").toLowerCase();
-      var isSubmit = (this.nodeName === "button" && (!typ || typ === "submit")) ||
-                     (this.nodeName === "input" && typ === "submit");
-      if (isSubmit) {
-        var form = this.parentNode;
-        while (form && form.nodeName !== "form") form = form.parentNode;
-        if (form) {
-          var subEv = (typeof global.Event === "function")
-            ? new global.Event("submit", { bubbles: true, cancelable: true, isTrusted: trusted, __trusted: trusted })
-            : { type: "submit", target: form, bubbles: true, cancelable: true, isTrusted: trusted };
-          form.dispatchEvent(subEv);
-          if (!subEv.defaultPrevented && typeof form.submit === "function") {
-            /* The clicked button is the submitter: its name/value pair
-               joins the entry list (spec). */
-            try { form.submit(this); } catch (e) {}
-          }
+      __runClickDefaultEl(el, clkEv, trusted);
+    }
+    return true;
+  }
+  /* The click default action: implicit form submission for submit buttons.
+   Shared by the native cascade and the programmatic click() path. T12-D1:
+   closure-private — the public prototype method minted trusted submit
+   events on page demand. */
+  function __runClickDefaultEl(el, clkEv, trusted) {
+    var typ = (el.attributes.type || "").toLowerCase();
+    var isSubmit = (el.nodeName === "button" && (!typ || typ === "submit")) ||
+                   (el.nodeName === "input" && typ === "submit");
+    if (isSubmit) {
+      var form = el.parentNode;
+      while (form && form.nodeName !== "form") form = form.parentNode;
+      if (form) {
+        var subEv = (typeof global.Event === "function")
+          ? new global.Event("submit", { bubbles: true, cancelable: true, __trusted: (trusted ? __HOST_TOKEN : undefined) })
+          : { type: "submit", target: form, bubbles: true, cancelable: true, isTrusted: false };
+        form.dispatchEvent(subEv);
+        if (!subEv.defaultPrevented && typeof form.submit === "function") {
+          /* The clicked button is the submitter: its name/value pair
+             joins the entry list (spec). */
+          try { form.submit(el); } catch (e) {}
         }
       }
     }
-    return true;
-  };
+  }
   Element.prototype.click = function () {
-    return this._dispatchClickSequence(false);
+    return __clickSequence(this, false);
   };
-  Element.prototype.__nativeClick = function () {
-    return this._dispatchClickSequence(true);
-  };
+  /* T12-D1: the trusted-click minter is CLOSURE-PRIVATE now. */
+  function __nativeClickEl(el, trusted) {
+    return __clickSequence(el, trusted !== false);
+  }
   /* Form entry-list helpers: repeated names (same-name checkboxes, text
      inputs sharing a name) must reach the wire as repeated pairs; a JS
      object cannot repeat keys, so the second value for a name promotes it
@@ -1507,9 +1704,9 @@
   Element.prototype.requestSubmit = function (submitter) {
     if (this.nodeName !== "form") return;
     var ev = (typeof global.SubmitEvent === "function")
-      ? new global.SubmitEvent("submit", { bubbles: true, cancelable: true, isTrusted: true, submitter: submitter || null })
+      ? new global.SubmitEvent("submit", { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, submitter: submitter || null })
       : (typeof global.Event === "function")
-      ? new global.Event("submit", { bubbles: true, cancelable: true, isTrusted: true })
+      ? new global.Event("submit", { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN })
       : { type: "submit", target: this, bubbles: true, cancelable: true, isTrusted: true };
     if (submitter) ev.submitter = submitter;
     this.dispatchEvent(ev);
@@ -1517,18 +1714,22 @@
       this.submit(submitter);
     }
   };
-  Element.prototype.focus = function () {
+  Element.prototype.focus = function (trusted) {
     var doc = this.ownerDocument || global.document;
     if (!doc) return;
     var prev = doc._activeElement || doc.body || doc.documentElement;
     if (prev === this) return;
+    /* T12-D1: when focus() runs as part of a TRUSTED host cascade, the
+       focus-family events are USER-initiated (isTrusted:true). Programmatic
+       el.focus() stays untrusted (spec). */
+    var trustInit = trusted ? { __trusted: __HOST_TOKEN, isTrusted: true } : {};
     if (prev && typeof prev.dispatchEvent === "function") {
       var blurEv = (typeof global.FocusEvent === "function")
-        ? new global.FocusEvent("blur", { bubbles: false, cancelable: false, relatedTarget: this })
+        ? new global.FocusEvent("blur", Object.assign({ bubbles: false, cancelable: false, relatedTarget: this }, trustInit))
         : (typeof global.Event === "function" ? new global.Event("blur", { bubbles: false, cancelable: false }) : { type: "blur", target: prev });
       prev.dispatchEvent(blurEv);
       var outEv = (typeof global.FocusEvent === "function")
-        ? new global.FocusEvent("focusout", { bubbles: true, cancelable: false, relatedTarget: this })
+        ? new global.FocusEvent("focusout", Object.assign({ bubbles: true, cancelable: false, relatedTarget: this }, trustInit))
         : (typeof global.Event === "function" ? new global.Event("focusout", { bubbles: true, cancelable: false }) : { type: "focusout", target: prev, bubbles: true });
       prev.dispatchEvent(outEv);
     }
@@ -1537,11 +1738,11 @@
        so window.getSelection() reports the caret the editor model expects. */
     __syncDocumentSelection(this);
     var inEv = (typeof global.FocusEvent === "function")
-      ? new global.FocusEvent("focusin", { bubbles: true, cancelable: false, relatedTarget: prev })
+      ? new global.FocusEvent("focusin", Object.assign({ bubbles: true, cancelable: false, relatedTarget: prev }, trustInit))
       : (typeof global.Event === "function" ? new global.Event("focusin", { bubbles: true, cancelable: false }) : { type: "focusin", target: this, bubbles: true });
     this.dispatchEvent(inEv);
     var focusEv = (typeof global.FocusEvent === "function")
-      ? new global.FocusEvent("focus", { bubbles: false, cancelable: false, relatedTarget: prev })
+      ? new global.FocusEvent("focus", Object.assign({ bubbles: false, cancelable: false, relatedTarget: prev }, trustInit))
       : (typeof global.Event === "function" ? new global.Event("focus", { bubbles: false, cancelable: false }) : { type: "focus", target: this });
     this.dispatchEvent(focusEv);
   };
@@ -1740,9 +1941,9 @@
     set: function (html) {
       html = __ttEnforce("Element.innerHTML", html, "TrustedHTML");
       var parsed = hydrate(parseHtmlFragment(String(html || "")));
-      var removed = this.childNodes.slice();
+      var removed = __kidsOf(this).slice();
       removed.forEach(function (c) { c.parentNode = null; });
-      this.childNodes = [];
+      __SNAP_wmapSet.call(__CHILDREN, this, []);
       if (removed.length) queueMutation("childList", this, { removedNodes: removed });
       var self = this;
       parsed.forEach(function (c) { self.appendChild(c); });
@@ -1754,7 +1955,7 @@
       html = __ttEnforce("Element.outerHTML", html, "TrustedHTML");
       var parsed = hydrate(parseHtmlFragment(String(html || "")));
       var parent = this.parentNode;
-      if (!parent) { this.childNodes = []; return; }
+      if (!parent) { __SNAP_wmapSet.call(__CHILDREN, this, []); return; }
       var nodes = parsed.filter(Boolean);
       if (nodes.length) parent.insertBefore(nodes[0], this);
       for (var i = 1; i < nodes.length; i++) parent.insertBefore(nodes[i], this);
@@ -1892,7 +2093,7 @@
   }
   /* Agent typing into a select: pick the option whose value — then whose
      text — matches. Returns false when nothing matches, never appends text. */
-  function __selectByValueOrText(el, text) {
+  function __selectByValueOrText(el, text, trusted) {
     var opts = __selectOptionEls(el);
     var want = String(text == null ? "" : text);
     var match = -1;
@@ -1908,8 +2109,8 @@
     if (match < 0) return false;
     el.__selectDeselected = false;
     __selectSetChoice(el, match);
-    el.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: true, __trusted: true }));
-    el.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: true, __trusted: true }));
+    el.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) }));
+    el.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined) }));
     return true;
   }
   Object.defineProperty(Element.prototype, "value", {
@@ -2177,6 +2378,14 @@
     set: function (v) {
       this.attributes.src = String(v);
       queueMutation("attributes", this, { attributeName: "src" });
+      /* Topic 11: `img.src = x` is the third attribute-landing path —
+         the reflected setter delegates the enqueue to the same hook (the
+         sync lives in one place; this accessor never recurses because the
+         enqueue reads, never writes, attributes). */
+      if (String(this.nodeName || "").toUpperCase() === "IMG"
+          && typeof global.__imgEnqueue === "function") {
+        global.__imgEnqueue(this);
+      }
     }
   });
   /* Genuine block-flow layout engine (approximate, disclosed).
@@ -2237,20 +2446,89 @@
     });
     return out;
   }
+  /* Topic 02 (Phase 2): the media-query evaluator — one source of truth
+     for @media blocks and matchMedia. */
+  function __mediaMatches(query) {
+    if (!query) return true;
+    var vw = Number(global.innerWidth) || 1280;
+    var vh = Number(global.innerHeight) || 720;
+    var dpr = Number(global.devicePixelRatio) || 1;
+    query = String(query).toLowerCase().trim();
+    if (query.indexOf("not ") === 0) return !__mediaMatches(query.slice(4));
+    if (query.indexOf("only ") === 0) query = query.slice(5);
+    var parts = query.split(/\s+and\s+/);
+    for (var pi = 0; pi < parts.length; pi++) {
+      var part = parts[pi].trim();
+      if (!part) continue;
+      var m = part.match(/^\(?\s*(min-width|max-width|min-height|max-height|resolution|prefers-color-scheme|prefers-reduced-motion)\s*:\s*([^)]+)\)?$/);
+      if (m) {
+        var feature = m[1], value = m[2].trim();
+        if (feature === "min-width") { if (vw < __parsePx(value)) return false; }
+        else if (feature === "max-width") { if (vw > __parsePx(value)) return false; }
+        else if (feature === "min-height") { if (vh < __parsePx(value)) return false; }
+        else if (feature === "max-height") { if (vh > __parsePx(value)) return false; }
+        else if (feature === "resolution") { if (dpr < parseFloat(value) || 0) return false; }
+        else if (feature === "prefers-color-scheme") { if (value === "dark") return false; }
+        else if (feature === "prefers-reduced-motion") { if (value === "reduce") return false; }
+      } else if (part === "screen" || part === "all") { /* engine IS a screen */ }
+      else if (part === "print") { return false; }
+    }
+    return true;
+  }
+  function __stripPseudoElements(sel) {
+    return sel.replace(/::[a-z-]+(\([^)]*\))?/g, "")
+      .replace(/:(before|after|first-line|first-letter|selection|placeholder|marker|backdrop)(\([^)]*\))?/g, "");
+  }
   function __collectStyleRules(doc) {
     var rules = [];
+    function addRule(sel, decls) {
+      sel = sel.trim();
+      if (!sel || !decls) return;
+      sel = __stripPseudoElements(sel);
+      if (!sel) return;
+      var parts = sel.split(",");
+      for (var i = 0; i < parts.length; i++) {
+        var one = parts[i].trim();
+        if (one) rules.push({ sel: one, decls: decls });
+      }
+    }
     function walk(n) {
       if (!n || !n.childNodes) return;
       if (n.nodeType === 1 && n.nodeName === "style") {
         var css = "";
         n.childNodes.forEach(function (c) { if (c.nodeType === 3) css += __nodeText(c); });
-        css = css.replace(/\/\*[\s\S]*?\*\//g, "");
+        css = css.replace(/\/*[\s\S]*?\*\//g, "");
+        var mediaRe = /@media\s*([^{]+)\s*\{/g;
+        var match;
+        while ((match = mediaRe.exec(css)) !== null) {
+          var condition = match[1].trim();
+          var start = match.index + match[0].length;
+          var depth = 1;
+          var end = start;
+          while (end < css.length && depth > 0) {
+            if (css[end] === "{") depth++;
+            else if (css[end] === "}") depth--;
+            end++;
+          }
+          var inner = css.slice(start, end - 1);
+          if (__mediaMatches(condition)) {
+            inner.split("}").forEach(function (block) {
+              var i = block.indexOf("{");
+              if (i < 0) return;
+              var sel = block.slice(0, i).trim();
+              var decls = __parseStyleDecls(block.slice(i + 1));
+              addRule(sel, decls);
+            });
+          }
+          css = css.slice(0, match.index) + " " + css.slice(end);
+          mediaRe.lastIndex = 0;
+        }
         css.split("}").forEach(function (block) {
           var i = block.indexOf("{");
           if (i < 0) return;
           var sel = block.slice(0, i).trim();
           var decls = __parseStyleDecls(block.slice(i + 1));
-          if (sel && !/:/.test(sel)) rules.push({ sel: sel, decls: decls });
+          addRule(sel, decls);
         });
       }
       n.childNodes.forEach(walk);
@@ -2260,7 +2538,7 @@
   }
   /* L9: Parse @keyframes from <style> blocks. Each keyframe block
      becomes a list of { offset: N/100, props: {...} } entries.
-     Stored per document at doc.__keyframes = { name: [{offset, props}, ...] } */
+     Stored per document in the closure-private __KEYFRAMES WeakMap. */
   function __collectKeyframes(doc) {
     var kf = {};
     function walk(n) {
@@ -2305,33 +2583,127 @@
     walk(doc);
     return kf;
   }
+  /* Topic 02 (Phase 2): full selector matcher — combinators + pseudo-classes. */
+  function __parseAnB(arg) {
+    arg = arg.trim().toLowerCase().replace(/\s+/g, "");
+    if (arg === "odd") return { a: 2, b: 1 };
+    if (arg === "even") return { a: 2, b: 0 };
+    if (arg === "n") return { a: 1, b: 0 };
+    var m = arg.match(/^([+-]?\d*)n([+-]\d+)?$/);
+    if (m) {
+      var a = m[1] === "" || m[1] === "+" ? 1 : (m[1] === "-" ? -1 : parseInt(m[1]));
+      var b = m[2] ? parseInt(m[2]) : 0;
+      return { a: a, b: b };
+    }
+    var num = parseInt(arg);
+    if (!isNaN(num)) return { a: 0, b: num };
+    return null;
+  }
+  function __nthChildMatches(anb, idx) {
+    if (anb.a === 0) return idx === anb.b;
+    var n = (idx - anb.b) / anb.a;
+    return n >= 0 && n === Math.floor(n);
+  }
   function __matchesSel(el, sel) {
     sel = sel.trim().toLowerCase();
     if (!sel || sel === "*") return true;
-    var tag = null, id = null, cls = null;
-    /* Attribute selectors ([hidden], [type=checkbox]) participate in the
-       cascade: author rules like `#keep[hidden] { display: block }` must be
-       able to override the UA [hidden] rule. The old regex rejected any
-       selector with a [...] group, so such rules never applied and the UA
-       rule always won. */
-    var m = sel.match(/^([a-z][a-z0-9]*)?(#[a-z0-9\-_]+)?((?:\.[a-z0-9\-_]+)*)(\[([a-z\-_]+)(?:=["']?([^"'\]]*)["']?)?\])?$/);
-    if (!m) return false;
-    tag = m[1] || null; id = m[2] ? m[2].slice(1) : null;
-    var classes = m[3] ? m[3].split(".").filter(Boolean) : [];
+    /* Combinators: child (>) and adjacent (+) checked BEFORE descendant
+       (space) so "div > p" doesn't fall through to descendant. */
+    var gtIdx = __findCombinator(sel, ">");
+    if (gtIdx > 0) {
+      if (!__matchesSel(el, sel.slice(gtIdx + 1).trim())) return false;
+      var p = el.parentNode;
+      while (p && p.nodeType === 1) {
+        if (__matchesSel(p, sel.slice(0, gtIdx).trim())) return true;
+        p = p.parentNode;
+      }
+      return false;
+    }
+    var plusIdx = __findCombinator(sel, "+");
+    if (plusIdx > 0) {
+      if (!__matchesSel(el, sel.slice(plusIdx + 1).trim())) return false;
+      var sib = el.previousSibling;
+      while (sib && sib.nodeType !== 1) sib = s.previousSibling;
+      return !!sib && __matchesSel(sib, sel.slice(0, plusIdx).trim());
+    }
+    var tildeIdx = __findCombinator(sel, "~");
+    if (tildeIdx > 0) {
+      if (!__matchesSel(el, sel.slice(tildeIdx + 1).trim())) return false;
+      var s2 = el.previousSibling;
+      while (s2) {
+        if (s2.nodeType === 1 && __matchesSel(s2, sel.slice(0, tildeIdx).trim())) return true;
+        s2 = s2.previousSibling;
+      }
+      return false;
+    }
+    /* Descendant (space) — the LAST space outside brackets/parens. */
+    var descIdx = __findCombinator(sel, " ");
+    if (descIdx > 0) {
+      if (!__matchesSel(el, sel.slice(descIdx + 1).trim())) return false;
+      var anc = el.parentNode;
+      while (anc && anc.nodeType === 1) {
+        if (__matchesSel(anc, sel.slice(0, descIdx).trim())) return true;
+        anc = anc.parentNode;
+      }
+      return false;
+    }
+    /* Single compound — strip pseudo-classes, check positional ones. */
+    var baseSel = sel.replace(/:[a-z-]+(\([^)]*\))?/g, "").trim();
+    if (!baseSel) baseSel = sel;
+    var nthM = sel.match(/:nth-child\(([^)]+)\)/);
+    if (nthM) {
+      var anb = __parseAnB(nthM[1]);
+      if (anb) {
+        var idx = 1, s3 = el.previousSibling;
+        while (s3) { if (s3.nodeType === 1) idx++; s3 = s3.previousSibling; }
+        if (!__nthChildMatches(anb, idx)) return false;
+      }
+    }
+    if (/:first-child/.test(sel)) {
+      var fs = el.previousSibling;
+      while (fs && fs.nodeType !== 1) fs = fs.previousSibling;
+      if (fs) return false;
+    }
+    if (/:last-child/.test(sel)) {
+      var ls = el.nextSibling;
+      while (ls && ls.nodeType !== 1) ls = ls.nextSibling;
+      if (ls) return false;
+    }
+    var notM = sel.match(/:not\(([^)]+)\)/);
+    if (notM && __matchesSel(el, notM[1].trim())) return false;
+    var tag = null, id = null;
+    var m2 = baseSel.match(/^([a-z][a-z0-9]*)?(#[a-z0-9\-_]+)?((?:\.[a-z0-9\-_]+)*)(\[([a-z\-_]+)(?:=["']?([^"'\]]*)["']?)?\])?$/);
+    if (!m2) {
+      if (baseSel && baseSel.match(/^[a-z][a-z0-9]*$/)) return el.nodeName === baseSel;
+      return false;
+    }
+    tag = m2[1] || null; id = m2[2] ? m2[2].slice(1) : null;
+    var classes = m2[3] ? m2[3].split(".").filter(Boolean) : [];
     if (tag && el.nodeName !== tag) return false;
     if (id && el.id !== id) return false;
     var have = (" " + (el.className || "") + " ").toLowerCase();
-    for (var i = 0; i < classes.length; i++) {
-      if (have.indexOf(" " + classes[i] + " ") < 0) return false;
+    for (var ci = 0; ci < classes.length; ci++) {
+      if (have.indexOf(" " + classes[ci] + " ") < 0) return false;
     }
-    if (m[5]) {
-      if (typeof el.hasAttribute !== "function" || !el.hasAttribute(m[5])) return false;
-      if (m[6] != null) {
-        var attrVal = String(el.getAttribute(m[5]) || "").toLowerCase();
-        if (attrVal !== m[6].toLowerCase()) return false;
+    if (m2[5]) {
+      if (typeof el.hasAttribute !== "function" || !el.hasAttribute(m2[5])) return false;
+      if (m2[6] != null) {
+        var attrVal = String(el.getAttribute(m2[5]) || "").toLowerCase();
+        if (attrVal !== m2[6].toLowerCase()) return false;
       }
     }
     return true;
+  }
+  /* Find the LAST occurrence of a combinator char outside brackets/parens. */
+  function __findCombinator(sel, ch) {
+    var depth = 0;
+    for (var i = sel.length - 1; i >= 0; i--) {
+      var c = sel[i];
+      if (c === ")" || c === "]") depth++;
+      else if (c === "(" || c === "[") depth--;
+      else if (c === ch && depth === 0) return i;
+    }
+    return -1;
   }
   function __selSpecificity(sel) {
     var id = (sel.match(/#/g) || []).length;
@@ -2640,6 +3012,34 @@ var pos = (st.position || "").toLowerCase();
     }
     return w;
   }
+  /* Topic 03 H4' — the per-glyph position helper: the prefix-sum of
+     __textWidth's EXACT loop (the same advances, the same kern i>0, the
+     same letterSpacing i<len-1), so painted glyph x-positions agree with
+     the layout's measured widths by construction. Property: positions.end
+     === __textWidth(str, fontSize, letterSpacing) — tested. */
+  function __glyphPositions(str, fontSize, letterSpacing) {
+    str = String(str == null ? "" : str);
+    var ls = (typeof letterSpacing === "number") ? letterSpacing * fontSize : 0;
+    var pos = [];
+    var acc = 0;
+    for (var i = 0; i < str.length; i++) {
+      pos[i] = acc;
+      acc += __advance(str[i], fontSize);
+      if (i > 0) {
+        var pair = str[i - 1] + str[i];
+        if (Object.prototype.hasOwnProperty.call(__KERN_PAIRS, pair)) {
+          acc += __KERN_PAIRS[pair] * fontSize;
+        }
+      }
+      if (ls && i < str.length - 1) acc += ls;
+    }
+    pos[str.length] = acc;
+    return pos;
+  }
+  try { global.__glyphPositions = __glyphPositions; } catch (eGp) {}
+  /* The property-test twin: __glyphPositions' last entry ≡ __textWidth —
+     both pure helpers, no trust surface. */
+  try { global.__textWidthProbe = __textWidth; } catch (eTw) {}
   var __NON_RENDERED = { head:1, style:1, script:1, title:1, meta:1, link:1, template:1, noscript:0 };
   /* Live DOM nodeName is UPPERCASE ('STYLE'); the map keys are lowercase.
      Normalize before every lookup or the exclusion never fires. */
@@ -2647,7 +3047,7 @@ var pos = (st.position || "").toLowerCase();
   try { global.__nonRendered = __nonRendered; } catch (e) {}
   function __ensureLayout(doc) {
     var vw = (typeof global.innerWidth === "number" && global.innerWidth > 0) ? global.innerWidth : 1280;
-    if (doc.__layoutCache && doc.__layoutCache.vw === vw && doc.__layoutCache.v === doc.__layoutVersion) return doc.__layoutCache;
+    if (__SNAP_wmapGet.call(__LAYOUT_CACHE, doc) && __SNAP_wmapGet.call(__LAYOUT_CACHE, doc).vw === vw && __SNAP_wmapGet.call(__LAYOUT_CACHE, doc).v === __SNAP_wmapGet.call(__LAYOUT_VERSION, doc)) return __SNAP_wmapGet.call(__LAYOUT_CACHE, doc);
     /* A fresh pass must not inherit __lines from a previous pass (which
        __clearBoxes now drops, but belt-and-braces for any element that
        never got cleared, e.g. non-rendered subtrees reached via a prior
@@ -2655,12 +3055,12 @@ var pos = (st.position || "").toLowerCase();
     (function __resetLines(n) {
       if (!n) return;
       if (n.nodeType === 1 || n.nodeType === 9) {
-        n.__lines = null;
+        __SNAP_wmapSet.call(__LINES, n, null);
         (n.childNodes || []).forEach(function (c) { __resetLines(c); });
       }
     })(doc.documentElement || doc);
     var rules = __collectStyleRules(doc);
-    var layout = { vw: vw, v: doc.__layoutVersion || 0, boxes: 0, engine: "block-flow+flex+grid+positioned" };
+    var layout = { vw: vw, v: __SNAP_wmapGet.call(__LAYOUT_VERSION, doc) || 0, boxes: 0, engine: "block-flow+flex+grid+positioned" };
     function isBlockDisplay(cs) {
       return cs.display === "block" || cs.display === "list-item" || cs.display === "table" || cs.display === "flex" || cs.display === "grid" || cs.display === "inline-grid";
     }
@@ -2690,7 +3090,7 @@ var pos = (st.position || "").toLowerCase();
       else if (right != null) xBox = rx + rw - w - right;
       if (top != null) yBox = ry + top;
       else if (bottom != null) yBox = ry + rh - h - bottom;
-      c.__box = { x: xBox, y: yBox, width: w, height: h };
+      __SNAP_wmapSet.call(__BOX, c, { x: xBox, y: yBox, width: w, height: h });
       layout.boxes++;
       layoutChildren(c, ccs, xBox, yBox, w);
     }
@@ -2738,7 +3138,7 @@ var pos = (st.position || "").toLowerCase();
           var r = layoutChildren(c, ccs, itemX + margin[3] + padding[3], curY + margin[0] + padding[0], itemContentW);
           var itemH = (h == null) ? Math.max(0, r.bottom - (curY + margin[0] + padding[0])) : h;
           var boxH = padding[0] + itemH + padding[2];
-          c.__box = { x: itemX + margin[3], y: curY + margin[0], width: w, height: boxH };
+          __SNAP_wmapSet.call(__BOX, c, { x: itemX + margin[3], y: curY + margin[0], width: w, height: boxH });
           layout.boxes++;
           if (boxH + margin[0] + margin[2] > rowH) rowH = boxH + margin[0] + margin[2];
 
@@ -2857,7 +3257,7 @@ var pos = (st.position || "").toLowerCase();
               var r = layoutChildren(c, ccs, itemX + item.padding[3], itemY + item.padding[0], itemContentW);
               var itemH = (item.h == null) ? Math.max(0, r.bottom - itemY - item.padding[0]) : item.h;
               var boxH = item.padding[0] + itemH + item.padding[2];
-              c.__box = { x: itemX, y: itemY, width: item.w, height: boxH };
+              __SNAP_wmapSet.call(__BOX, c, { x: itemX, y: itemY, width: item.w, height: boxH });
               layout.boxes++;
               pos += item.mainSize + (idx < row.items.length - 1 ? mainGap : 0);
               if (item.w + item.margin[1] + item.margin[3] > rowMaxW) rowMaxW = item.w + item.margin[1] + item.margin[3];
@@ -2874,7 +3274,7 @@ var pos = (st.position || "").toLowerCase();
               var r = layoutChildren(c, ccs, itemX + item.padding[3], itemY + item.padding[0], itemContentW);
               var itemH = (item.h == null) ? Math.max(0, r.bottom - itemY - item.padding[0]) : item.h;
               var boxH = item.padding[0] + itemH + item.padding[2];
-              c.__box = { x: itemX, y: itemY, width: item.w, height: boxH };
+              __SNAP_wmapSet.call(__BOX, c, { x: itemX, y: itemY, width: item.w, height: boxH });
               layout.boxes++;
               pos += item.mainSize + (idx < row.items.length - 1 ? mainGap : 0);
               if (pos - x > rowMaxW) rowMaxW = pos - x;
@@ -2921,32 +3321,32 @@ var pos = (st.position || "").toLowerCase();
           var runs = line.runs.slice().reverse();
           runs.forEach(function (r) {
             var rec = { x: currentX, y: cursor, h: h, text: r.text || "" };
-            (r.el.__lines = r.el.__lines || []).push(rec);
-            if (!r.el.__box) {
-              r.el.__box = { x: currentX, y: cursor, width: r.w, height: h };
+            var __ln9 = __SNAP_wmapGet.call(__LINES, r.el) || []; __SNAP_wmapSet.call(__LINES, r.el, __ln9); __ln9.push(rec);
+            if (!__SNAP_wmapGet.call(__BOX, r.el)) {
+              __SNAP_wmapSet.call(__BOX, r.el, { x: currentX, y: cursor, width: r.w, height: h });
               layout.boxes++;
             } else if (r.el !== el && r.el.nodeName !== "body" && r.el.nodeName !== "html") {
-              var bx1 = Math.min(r.el.__box.x, currentX);
-              var by1 = Math.min(r.el.__box.y, cursor);
-              var bx2 = Math.max(r.el.__box.x + r.el.__box.width, currentX + r.w);
-              var by2 = Math.max(r.el.__box.y + r.el.__box.height, cursor + h);
-              r.el.__box = { x: bx1, y: by1, width: bx2 - bx1, height: by2 - by1 };
+              var bx1 = Math.min(__SNAP_wmapGet.call(__BOX, r.el).x, currentX);
+              var by1 = Math.min(__SNAP_wmapGet.call(__BOX, r.el).y, cursor);
+              var bx2 = Math.max(__SNAP_wmapGet.call(__BOX, r.el).x + __SNAP_wmapGet.call(__BOX, r.el).width, currentX + r.w);
+              var by2 = Math.max(__SNAP_wmapGet.call(__BOX, r.el).y + __SNAP_wmapGet.call(__BOX, r.el).height, cursor + h);
+              __SNAP_wmapSet.call(__BOX, r.el, { x: bx1, y: by1, width: bx2 - bx1, height: by2 - by1 });
             }
             currentX += r.w;
           });
         } else {
           line.runs.forEach(function (r) {
             var rec = { x: r.x, y: cursor, h: h, text: r.text || "" };
-            (r.el.__lines = r.el.__lines || []).push(rec);
-            if (!r.el.__box) {
-              r.el.__box = { x: r.x, y: cursor, width: r.w, height: h };
+            var __ln9 = __SNAP_wmapGet.call(__LINES, r.el) || []; __SNAP_wmapSet.call(__LINES, r.el, __ln9); __ln9.push(rec);
+            if (!__SNAP_wmapGet.call(__BOX, r.el)) {
+              __SNAP_wmapSet.call(__BOX, r.el, { x: r.x, y: cursor, width: r.w, height: h });
               layout.boxes++;
             } else if (r.el !== el && r.el.nodeName !== "body" && r.el.nodeName !== "html") {
-              var bx1 = Math.min(r.el.__box.x, r.x);
-              var by1 = Math.min(r.el.__box.y, cursor);
-              var bx2 = Math.max(r.el.__box.x + r.el.__box.width, r.x + r.w);
-              var by2 = Math.max(r.el.__box.y + r.el.__box.height, cursor + h);
-              r.el.__box = { x: bx1, y: by1, width: bx2 - bx1, height: by2 - by1 };
+              var bx1 = Math.min(__SNAP_wmapGet.call(__BOX, r.el).x, r.x);
+              var by1 = Math.min(__SNAP_wmapGet.call(__BOX, r.el).y, cursor);
+              var bx2 = Math.max(__SNAP_wmapGet.call(__BOX, r.el).x + __SNAP_wmapGet.call(__BOX, r.el).width, r.x + r.w);
+              var by2 = Math.max(__SNAP_wmapGet.call(__BOX, r.el).y + __SNAP_wmapGet.call(__BOX, r.el).height, cursor + h);
+              __SNAP_wmapSet.call(__BOX, r.el, { x: bx1, y: by1, width: bx2 - bx1, height: by2 - by1 });
             }
           });
         }
@@ -2986,7 +3386,15 @@ var pos = (st.position || "").toLowerCase();
           children.reverse();
         }
         children.forEach(function (c) {
-          if (c.nodeType === 3) { pushRun(targetEl, __nodeText(c), fontSize, isRTL); return; }
+          if (c.nodeType === 3) {
+            /* CSS: whitespace-only text between elements collapses to no
+               line box (the M8 cross-lane golden caught the parser-level
+               divergence this caused — QuickJS kept the node, the layout
+               gave it a 19.2px line; the Rust parser dropped it). */
+            var __ws1 = __nodeText(c);
+            if (!__ws1 || !/^\s+$/.test(__ws1)) pushRun(targetEl, __ws1, fontSize, isRTL);
+            return;
+          }
           if (c.nodeType !== 1) return;
           var ccs = __computedStyle(c, rules, fontSize);
           if (ccs.display === "none") { __clearBoxes(c); return; }
@@ -3012,7 +3420,11 @@ var pos = (st.position || "").toLowerCase();
         });
       }
       (el.childNodes || []).forEach(function (c) {
-        if (c.nodeType === 3) { pushRun(el, __nodeText(c), cs.fontSize, cs.direction === "rtl"); return; }
+        if (c.nodeType === 3) {
+          var __ws2 = __nodeText(c);
+          if (!__ws2 || !/^\s+$/.test(__ws2)) pushRun(el, __ws2, cs.fontSize, cs.direction === "rtl");
+          return;
+        }
         if (c.nodeType !== 1) return;
         var ccs = __computedStyle(c, rules, cs.fontSize);
         if (ccs.display === "none") { __clearBoxes(c); layout.boxes++; return; }
@@ -3027,10 +3439,10 @@ var pos = (st.position || "").toLowerCase();
           var floatW = fb.w;
           var floatH = fb.bottom - cursor;
           if (ccs.float === "left") {
-            c.__box.x = x;
+            __SNAP_wmapGet.call(__BOX, c).x = x;
             floats.push({ y: cursor, h: floatH, w: floatW, side: "left" });
           } else if (ccs.float === "right") {
-            c.__box.x = x + contentW - floatW;
+            __SNAP_wmapGet.call(__BOX, c).x = x + contentW - floatW;
             floats.push({ y: cursor, h: floatH, w: floatW, side: "right" });
           }
           cursor = fb.bottom;
@@ -3083,7 +3495,7 @@ var pos = (st.position || "").toLowerCase();
           if (h == null) h = 150;
         }
       }
-      el.__box = { x: x, y: y, width: w, height: h };
+      __SNAP_wmapSet.call(__BOX, el, { x: x, y: y, width: w, height: h });
       layout.boxes++;
       return { bottom: y + h, w: w };
     }
@@ -3093,9 +3505,9 @@ var pos = (st.position || "").toLowerCase();
          (so hidden elements report the spec's all-zero rect, not 8,8), skipped
          by hit-testing and the extent walk, and falls back to zeros in
          getBoundingClientRect/__elementContentSize/__maxScrollOffset. */
-      n.__box = null;
-      n.__contentExtent = null;
-      n.__lines = null;
+      __SNAP_wmapSet.call(__BOX, n, null);
+      __SNAP_wmapSet.call(__CONTENT_EXTENT, n, null);
+      __SNAP_wmapSet.call(__LINES, n, null);
       (n.childNodes || []).forEach(function (c) { if (c.nodeType === 1) __clearBoxes(c); });
     }
     function layoutBlock(el, x, y, availW, parentFont) {
@@ -3119,17 +3531,17 @@ var pos = (st.position || "").toLowerCase();
       var h = __parsePx(cs.height, null, cs.fontSize);
       var contentH = (h == null) ? Math.max(0, r.bottom - (by + padding[0])) : h;
       var totalH = padding[0] + contentH + padding[2];
-      el.__box = { x: bx, y: by, width: w, height: totalH };
-      el.__layoutFont = cs.fontSize;
+      __SNAP_wmapSet.call(__BOX, el, { x: bx, y: by, width: w, height: totalH });
+      __SNAP_wmapSet.call(__LAYOUT_FONT, el, cs.fontSize);
       if (cs.position === "relative") {
         var relLeft = __parsePx(cs.left, availW, cs.fontSize);
         var relRight = __parsePx(cs.right, availW, cs.fontSize);
         var relTop = __parsePx(cs.top, null, cs.fontSize);
         var relBottom = __parsePx(cs.bottom, null, cs.fontSize);
-        if (relLeft != null) el.__box.x += relLeft;
-        else if (relRight != null) el.__box.x -= relRight;
-        if (relTop != null) el.__box.y += relTop;
-        else if (relBottom != null) el.__box.y -= relBottom;
+        if (relLeft != null) __SNAP_wmapGet.call(__BOX, el).x += relLeft;
+        else if (relRight != null) __SNAP_wmapGet.call(__BOX, el).x -= relRight;
+        if (relTop != null) __SNAP_wmapGet.call(__BOX, el).y += relTop;
+        else if (relBottom != null) __SNAP_wmapGet.call(__BOX, el).y -= relBottom;
       } else if (cs.position === "sticky") {
         /* L2: position: sticky — element sticks within its containing block
            when scrolled past the offset threshold. Clamps between natural
@@ -3140,23 +3552,23 @@ var pos = (st.position || "").toLowerCase();
         var stickyRight = __parsePx(cs.right, availW, cs.fontSize);
         var curScrollY = global.scrollY || 0;
         var curScrollX = global.scrollX || 0;
-        var naturalY = el.__box.y;
-        var naturalX = el.__box.x;
+        var naturalY = __SNAP_wmapGet.call(__BOX, el).y;
+        var naturalX = __SNAP_wmapGet.call(__BOX, el).x;
         if (stickyTop != null) {
           var targetY = curScrollY + stickyTop;
-          if (naturalY < targetY) el.__box.y = targetY;
+          if (naturalY < targetY) __SNAP_wmapGet.call(__BOX, el).y = targetY;
         } else if (stickyBottom != null) {
           var vh = Number(global.innerHeight) || 720;
           var targetY2 = curScrollY + vh - stickyBottom - totalH;
-          if (naturalY > targetY2) el.__box.y = targetY2;
+          if (naturalY > targetY2) __SNAP_wmapGet.call(__BOX, el).y = targetY2;
         }
         if (stickyLeft != null) {
           var targetX = curScrollX + stickyLeft;
-          if (naturalX < targetX) el.__box.x = targetX;
+          if (naturalX < targetX) __SNAP_wmapGet.call(__BOX, el).x = targetX;
         } else if (stickyRight != null) {
           var vwSticky = Number(global.innerWidth) || 1280;
-          var targetX2 = curScrollX + vwSticky - stickyRight - el.__box.width;
-          if (naturalX > targetX2) el.__box.x = targetX2;
+          var targetX2 = curScrollX + vwSticky - stickyRight - __SNAP_wmapGet.call(__BOX, el).width;
+          if (naturalX > targetX2) __SNAP_wmapGet.call(__BOX, el).x = targetX2;
         }
       }
       layout.boxes++;
@@ -3169,24 +3581,29 @@ var pos = (st.position || "").toLowerCase();
     try {
       var kf = __collectKeyframes(doc);
       if (Object.keys(kf).length > 0) {
-        doc.__keyframes = kf;
+        __SNAP_wmapSet.call(__KEYFRAMES, doc, kf);
+        var authorRules = __collectStyleRules(doc);
         (function reg(n) {
           if (!n || n.nodeType !== 1) return;
-          var cs2 = __computedStyle(n, kf.__rules || __collectStyleRules(doc), 16);
+          var cs2 = __computedStyle(n, authorRules, 16);
           __registerAnimations(doc, n, cs2);
           (n.childNodes || []).forEach(function (c) { if (c.nodeType === 1) reg(c); });
         })(root);
       }
     } catch (e) {}
     layoutBlock(root, 0, 0, vw, 16);
-    if (root.nodeName === "html") {
-      (function shift(n, dx, dy) {
-        if (!n) return;
-        if (n.__box && n !== root) { n.__box = { x: n.__box.x + dx, y: n.__box.y + dy, width: n.__box.width, height: n.__box.height }; }
-        (n.childNodes || []).forEach(function (c) { if (c.nodeType === 1) shift(c, dx, dy); });
-      })(root, bodyMargin, bodyMargin);
-    }
-    doc.__layoutCache = layout;
+    /* Topic 03 M2 (H2b′): the +8px post-layout shift is REMOVED. The old
+       blanket shift moved every box +8/+8 away from the CSS truth the
+       layout pass computed — an 8px false-visibility band at every
+       viewport edge (__fullyVisible verdicts flipped), boxes disagreeing
+       with their own text lines (which were never shifted), and click
+       coordinates 8px off the box the page sees. `__lines` are NOT shifted
+       to match — painting CSS-wrong boxes as truth was the disclosed
+       alternative and it is rejected; the boxes move to the CSS-correct
+       position the pass computed. bodyMargin remains only as the default
+       UA margin application inside the layout pass (the margin cascade),
+       never as a post-hoc tree shift. */
+    __SNAP_wmapSet.call(__LAYOUT_CACHE, doc, layout);
     /* Document scroll extent: the furthest right/bottom edge any laid-out
        box reaches (documentElement's own box never grows past the viewport
        width, so a 5000px-wide child used to be invisible to the scroll
@@ -3200,9 +3617,9 @@ var pos = (st.position || "").toLowerCase();
       (function __walkExtent(n) {
         if (!n) return { r: 0, b: 0 };
         var r = 0, b = 0;
-        if (n.__box) {
-          r = n.__box.x + n.__box.width;
-          b = n.__box.y + n.__box.height;
+        if (__SNAP_wmapGet.call(__BOX, n)) {
+          r = __SNAP_wmapGet.call(__BOX, n).x + __SNAP_wmapGet.call(__BOX, n).width;
+          b = __SNAP_wmapGet.call(__BOX, n).y + __SNAP_wmapGet.call(__BOX, n).height;
         }
         (n.childNodes || []).forEach(function (c) {
           if (c.nodeType !== 1) return;
@@ -3210,12 +3627,12 @@ var pos = (st.position || "").toLowerCase();
           if (sub.r > r) r = sub.r;
           if (sub.b > b) b = sub.b;
         });
-        if (n.__box) n.__contentExtent = { right: r, bottom: b };
+        if (__SNAP_wmapGet.call(__BOX, n)) __SNAP_wmapSet.call(__CONTENT_EXTENT, n, { right: r, bottom: b });
         if (r > __maxR) __maxR = r;
         if (b > __maxB) __maxB = b;
         return { r: r, b: b };
       })(root);
-      doc.__scrollExtent = { width: __maxR, height: __maxB };
+      __SNAP_wmapSet.call(__SCROLL_EXTENT, doc, { width: __maxR, height: __maxB });
     } catch (e) {}
     try {
       doc.__layoutInfo = { engine: "block-flow+flex+grid+positioned", viewportWidth: vw, boxes: layout.boxes, textMetric: "proportional-advance+kern-pairs", replacedDefaults: "css-300x150" };
@@ -3235,7 +3652,7 @@ var pos = (st.position || "").toLowerCase();
   Element.prototype.getBoundingClientRect = function () {
     var doc = this.ownerDocument || global.document;
     if (doc) __ensureLayout(doc);
-    var b = this.__box || { x: 0, y: 0, width: 0, height: 0 };
+    var b = __SNAP_wmapGet.call(__BOX, this) || { x: 0, y: 0, width: 0, height: 0 };
     return { x: b.x, y: b.y, top: b.y, left: b.x, bottom: b.y + b.height, right: b.x + b.width, width: b.width, height: b.height };
   };
   Object.defineProperty(Element.prototype, "offsetWidth", { get: function () { return this.getBoundingClientRect().width; } });
@@ -3247,8 +3664,8 @@ var pos = (st.position || "").toLowerCase();
      other element they are the element's own subtree extent, which is what makes
      a nested overflow container report its hidden content instead of its box. */
   function __elementContentSize(el, axis) {
-    var b = el.__box || { width: 0, height: 0 };
-    var ext = el.__contentExtent;
+    var b = __SNAP_wmapGet.call(__BOX, el) || { width: 0, height: 0 };
+    var ext = __SNAP_wmapGet.call(__CONTENT_EXTENT, el);
     if (axis === "y") return ext ? Math.max(b.height, ext.bottom - b.y) : b.height;
     return ext ? Math.max(b.width, ext.right - b.x) : b.width;
   }
@@ -3257,9 +3674,9 @@ var pos = (st.position || "").toLowerCase();
       var doc = this.ownerDocument || global.document;
       if (doc) {
         __ensureLayout(doc);
-        if ((doc.documentElement === this || doc.body === this) && doc.__scrollExtent) {
-          var b = this.__box || { width: 0 };
-          return Math.max(b.width, doc.__scrollExtent.width);
+        if ((doc.documentElement === this || doc.body === this) && __SNAP_wmapGet.call(__SCROLL_EXTENT, doc)) {
+          var b = __SNAP_wmapGet.call(__BOX, this) || { width: 0 };
+          return Math.max(b.width, __SNAP_wmapGet.call(__SCROLL_EXTENT, doc).width);
         }
       }
       return __elementContentSize(this, "x");
@@ -3271,9 +3688,9 @@ var pos = (st.position || "").toLowerCase();
       var doc = this.ownerDocument || global.document;
       if (doc) {
         __ensureLayout(doc);
-        if ((doc.documentElement === this || doc.body === this) && doc.__scrollExtent) {
-          var b = this.__box || { height: 0 };
-          return Math.max(b.height, doc.__scrollExtent.height);
+        if ((doc.documentElement === this || doc.body === this) && __SNAP_wmapGet.call(__SCROLL_EXTENT, doc)) {
+          var b = __SNAP_wmapGet.call(__BOX, this) || { height: 0 };
+          return Math.max(b.height, __SNAP_wmapGet.call(__SCROLL_EXTENT, doc).height);
         }
       }
       return __elementContentSize(this, "y");
@@ -3288,7 +3705,7 @@ var pos = (st.position || "").toLowerCase();
      camelCase cascade template. */
   function __overflowAxes(el) {
     var doc = el.ownerDocument || global.document;
-    var cs = __computedStyle(el, doc ? __collectStyleRules(doc) : [], el.__layoutFont || 16);
+    var cs = __computedStyle(el, doc ? __collectStyleRules(doc) : [], __SNAP_wmapGet.call(__LAYOUT_FONT, el) || 16);
     var ox = String(cs.overflowX || cs.overflow || "").toLowerCase();
     var oy = String(cs.overflowY || cs.overflow || "").toLowerCase();
     return { x: ox, y: oy };
@@ -3302,14 +3719,14 @@ var pos = (st.position || "").toLowerCase();
     return __scrollableOverflowValue(a.y) || __scrollableOverflowValue(a.x);
   }
   function __maxScrollOffset(el, axis) {
-    var b = el.__box || { width: 0, height: 0 };
+    var b = __SNAP_wmapGet.call(__BOX, el) || { width: 0, height: 0 };
     if (axis === "y") return Math.max(0, __elementContentSize(el, "y") - b.height);
     return Math.max(0, __elementContentSize(el, "x") - b.width);
   }
   function __dispatchElementScroll(el) {
     if (typeof global.Event !== "function") return;
     try {
-      el.dispatchEvent(new global.Event("scroll", { bubbles: false, isTrusted: true }));
+      el.dispatchEvent(new global.Event("scroll", { bubbles: false, isTrusted: true, __trusted: __HOST_TOKEN }));
     } catch (e) {}
   }
   /* Returns true when the offset actually moved. Non-containers stay at 0, as
@@ -3432,9 +3849,9 @@ var pos = (st.position || "").toLowerCase();
     var doc = el.ownerDocument || global.document;
     if (!doc || !el.isConnected) return;
     __ensureLayout(doc);
-    var b = el.__box || { x: 0, y: 0, width: 0, height: 0 };
+    var b = __SNAP_wmapGet.call(__BOX, el) || { x: 0, y: 0, width: 0, height: 0 };
     if (!b || (b.width <= 0 && b.height <= 0)) return;
-    var cs = __computedStyle(el, __collectStyleRules(doc), el.__layoutFont || 16);
+    var cs = __computedStyle(el, __collectStyleRules(doc), __SNAP_wmapGet.call(__LAYOUT_FONT, el) || 16);
     if ((cs.display || "").toLowerCase() === "none") return;
     var block = opts.block || (ifNeeded ? "nearest" : "start");
     var inline = opts.inline || (ifNeeded ? "nearest" : "nearest");
@@ -3443,7 +3860,7 @@ var pos = (st.position || "").toLowerCase();
     var chain = __scrollContainerChain(el);
     for (var i = 0; i < chain.length; i++) {
       var c = chain[i];
-      var cb = c.__box;
+      var cb = __SNAP_wmapGet.call(__BOX, c);
       if (!cb) continue;
       var curTop = Number(c.__scrollTop) || 0;
       var curLeft = Number(c.__scrollLeft) || 0;
@@ -3484,13 +3901,13 @@ var pos = (st.position || "").toLowerCase();
     var doc = el.ownerDocument || global.document;
     if (!doc || !el.isConnected) return false;
     __ensureLayout(doc);
-    var b = el.__box;
+    var b = __SNAP_wmapGet.call(__BOX, el);
     if (!b || (b.width <= 0 && b.height <= 0)) return true;
     var accTop = 0, accLeft = 0;
     var chain = __scrollContainerChain(el);
     for (var i = 0; i < chain.length; i++) {
       var c = chain[i];
-      var cb = c.__box;
+      var cb = __SNAP_wmapGet.call(__BOX, c);
       if (!cb) continue;
       var posTop = b.y - accTop - cb.y - (Number(c.__scrollTop) || 0);
       var posLeft = b.x - accLeft - cb.x - (Number(c.__scrollLeft) || 0);
@@ -3704,7 +4121,7 @@ var pos = (st.position || "").toLowerCase();
       if (this.nodeName === "body" || this.nodeName === "html") return null;
       var p = this.parentNode;
       while (p && p.nodeType === 1 && p.nodeName !== "body" && p.nodeName !== "html") {
-        var pos = (p.style && p.style.position) || (p.__box && p.__box.position);
+        var pos = (p.style && p.style.position) || (__SNAP_wmapGet.call(__BOX, p) && __SNAP_wmapGet.call(__BOX, p).position);
         if (pos === "relative" || pos === "absolute" || pos === "fixed") return p;
         p = p.parentNode;
       }
@@ -3715,9 +4132,9 @@ var pos = (st.position || "").toLowerCase();
     get: function () {
       var doc = this.ownerDocument || global.document;
       if (doc) __ensureLayout(doc);
-      var b = this.__box || { x: 0, y: 0 };
+      var b = __SNAP_wmapGet.call(__BOX, this) || { x: 0, y: 0 };
       var op = this.offsetParent;
-      var opX = (op && op.__box) ? op.__box.x : 0;
+      var opX = (op && __SNAP_wmapGet.call(__BOX, op)) ? __SNAP_wmapGet.call(__BOX, op).x : 0;
       return Math.max(0, b.x - opX);
     }
   });
@@ -3725,9 +4142,9 @@ var pos = (st.position || "").toLowerCase();
     get: function () {
       var doc = this.ownerDocument || global.document;
       if (doc) __ensureLayout(doc);
-      var b = this.__box || { x: 0, y: 0 };
+      var b = __SNAP_wmapGet.call(__BOX, this) || { x: 0, y: 0 };
       var op = this.offsetParent;
-      var opY = (op && op.__box) ? op.__box.y : 0;
+      var opY = (op && __SNAP_wmapGet.call(__BOX, op)) ? __SNAP_wmapGet.call(__BOX, op).y : 0;
       return Math.max(0, b.y - opY);
     }
   });
@@ -3812,6 +4229,46 @@ var pos = (st.position || "").toLowerCase();
     },
     configurable: true
   });
+  /* Page Visibility API (M0 halt-list entry, owner: this slice). A real
+     Chrome 124 exposes document.visibilityState / document.hidden /
+     document.hasFocus() and fires visibilitychange; bot-detection VMs
+     (the archived Cloudflare orchestrate among them) probe them, and a
+     document where visibilityState reads `undefined` is a zero-support
+     probe axis. The engine's honest state: a background-less document is
+     ALWAYS visible; the host can toggle it (__setVisibility) to simulate
+     tab switching, which dispatches a real visibilitychange event. */
+  Object.defineProperty(Document.prototype, "visibilityState", {
+    get: function () {
+      return this._visibilityState === "hidden" ? "hidden" : "visible";
+    },
+    set: function (v) {
+      this._visibilityState = (v === "hidden") ? "hidden" : "visible";
+    },
+    configurable: true
+  });
+  Object.defineProperty(Document.prototype, "hidden", {
+    get: function () { return this.visibilityState === "hidden"; },
+    set: function (v) { this._visibilityState = v ? "hidden" : "visible"; },
+    configurable: true
+  });
+  Document.prototype.hasFocus = function () {
+    /* The document with an active element (or the default body) has focus —
+       a background-less engine has no second window to lose it to. */
+    return this.visibilityState === "visible";
+  };
+  global.__setVisibility = function (state, doc) {
+    var d = doc || global.document;
+    if (!d) return false;
+    var next = (state === "hidden") ? "hidden" : "visible";
+    var prev = d.visibilityState;
+    if (prev === next) return false;
+    d._visibilityState = next;
+    try {
+      var ev = new global.Event("visibilitychange", { __trusted: __HOST_TOKEN });
+      d.dispatchEvent(ev);
+    } catch (e) {}
+    return true;
+  };
   Document.prototype.createElement = function (tag, options) {
     var tagLower = String(tag).toLowerCase();
     var isOption = options && options.is ? String(options.is).toLowerCase() : null;
@@ -3950,7 +4407,7 @@ var pos = (st.position || "").toLowerCase();
       /* A modal dialog/popover is promoted out of normal flow stacking. */
       try {
         var doc = global.document;
-        if (doc) doc.__layoutVersion = (doc.__layoutVersion || 0) + 1;
+        if (doc) __SNAP_wmapSet.call(__LAYOUT_VERSION, doc, (__SNAP_wmapGet.call(__LAYOUT_VERSION, doc) || 0) + 1);
       } catch (e) {}
     }
     function leave(el) {
@@ -3962,7 +4419,7 @@ var pos = (st.position || "").toLowerCase();
       el.__topLayerKind = null;
       try {
         var doc = global.document;
-        if (doc) doc.__layoutVersion = (doc.__layoutVersion || 0) + 1;
+        if (doc) __SNAP_wmapSet.call(__LAYOUT_VERSION, doc, (__SNAP_wmapGet.call(__LAYOUT_VERSION, doc) || 0) + 1);
       } catch (e) {}
     }
     global.__wrEnterTopLayer = enter;
@@ -4917,11 +5374,11 @@ var pos = (st.position || "").toLowerCase();
     var n = el.parentNode;
     while (doc && n && n.nodeType === 1) {
       if (n === doc.documentElement || n === doc.body) break;
-      if (n.__box && __isScrollContainer(n)) {
-        var winTop = n.__box.y + (Number(n.__scrollTop) || 0);
-        var winLeft = n.__box.x + (Number(n.__scrollLeft) || 0);
-        var winBottom = winTop + n.__box.height;
-        var winRight = winLeft + n.__box.width;
+      if (__SNAP_wmapGet.call(__BOX, n) && __isScrollContainer(n)) {
+        var winTop = __SNAP_wmapGet.call(__BOX, n).y + (Number(n.__scrollTop) || 0);
+        var winLeft = __SNAP_wmapGet.call(__BOX, n).x + (Number(n.__scrollLeft) || 0);
+        var winBottom = winTop + __SNAP_wmapGet.call(__BOX, n).height;
+        var winRight = winLeft + __SNAP_wmapGet.call(__BOX, n).width;
         if (top < winTop) top = winTop;
         if (left < winLeft) left = winLeft;
         if (bottom > winBottom) bottom = winBottom;
@@ -4938,6 +5395,11 @@ var pos = (st.position || "").toLowerCase();
   }
 
   function _notifyIntersections() {
+    /* Topic 11: lazy images become eager when they enter the viewport —
+       the scroll/layout-driven intersection pass is the promotion point. */
+    if (typeof global.__imgLazySweep === "function") {
+      try { global.__imgLazySweep(); } catch (e) {}
+    }
     intersectionWatchers.forEach(function (w) {
       if (!w.active) return;
       var entries = [];
@@ -5000,6 +5462,201 @@ var pos = (st.position || "").toLowerCase();
   };
   global.IntersectionObserver = IntersectionObserver;
   global.__notifyIntersections = _notifyIntersections;
+
+  /* === Topic 11: the image subresource lane ===
+     Real transports, real dims, honest states. An <img> whose source lands
+     enqueues (eager, or lazy on intersection); the host drains the queue,
+     transports each URL through the gated fetch lane, sniffs the decoded
+     dimensions, and reports back through __imgSetResult — which sets the
+     spec state (naturalWidth/naturalHeight/complete/currentSrc) and fires
+     the real load/error events. The DOM surface:
+
+     - attribute landing: parsed markup (the __load sweep), setAttribute,
+       and the reflected `src` accessor all funnel into __imgEnqueue;
+     - loading="lazy" images wait for intersection (never fetched at load);
+     - caps: at most 120 images per navigation, at most 2 dispatches per
+       URL attempt (the pre-registered policy), honest `skipped` states;
+     - a kill mid-queue leaves the inflight record finalizable: the next
+       drain's resume sweep closes broken items as aborted (exactly-once
+       dispatch, no duplicate transport, no lost record). */
+  var __imgSeq = 0;
+  var __imgPending = [];    /* queued: {id, el, src, attempts} */
+  var __imgInflight = {};   /* id -> entry while the host transports */
+  var __imgAdmitted = 0;    /* per-navigation admission counter */
+  var __IMG_NAV_CAP = 120;  /* pre-registered policy cap */
+  var __IMG_ATTEMPT_CAP = 2;
+
+  function __imgEnqueue(el, srcOverride) {
+    if (!el || String(el.nodeName || "").toUpperCase() !== "IMG") return;
+    var raw = srcOverride != null
+      ? String(srcOverride)
+      : String(el.attributes.src || "");
+    raw = raw.trim();
+    if (!raw || raw.indexOf("data:") === 0) {
+      /* data: URLs carry their payload inline; the honest state is decoded
+         dims when the host reports them, never a transport. */
+      if (raw.indexOf("data:") === 0) {
+        el.__imgState = "data";
+        el.complete = true;
+      }
+      return;
+    }
+    var lazy = String(el.attributes.loading || "").toLowerCase() === "lazy";
+    if (lazy && el.__imgLazy !== false) {
+      el.__imgLazy = true;
+      el.__imgQueuedSrc = raw;
+      el.complete = false;
+      return;
+    }
+    if (el.__imgSrc === raw && el.__imgState === "pending") return;
+    /* src reset on an errored image: a fresh attempt (attempt-capped). */
+    if (el.__imgSrc === raw && el.__imgState === "error") {
+      if ((el.__imgAttempts || 0) >= __IMG_ATTEMPT_CAP) {
+        el.__imgState = "error";
+        el.complete = true;
+        /* The cap is a state change the page can observe — ONCE, on the
+           transition into the capped state. Repeat src resets on the same
+           errored image change nothing, so no further events fire (events
+           are state changes, not polls). */
+        var firstCap = el.__imgSkip !== "attempts-exceeded";
+        el.__imgSkip = "attempts-exceeded";
+        if (firstCap) {
+          try {
+            el.dispatchEvent(new global.Event("error", { bubbles: false, __trusted: __HOST_TOKEN }));
+          } catch (er) {}
+        }
+        return;
+      }
+    }
+    for (var i = __imgPending.length - 1; i >= 0; i--) {
+      if (__imgPending[i].el === el) __imgPending.splice(i, 1);
+    }
+    if (__imgAdmitted >= __IMG_NAV_CAP) {
+      el.__imgState = "skipped";
+      el.__imgSkip = "image-budget";
+      el.complete = true;
+      return;
+    }
+    __imgAdmitted++;
+    el.__imgSrc = raw;
+    el.__imgState = "pending";
+    el.__imgAttempts = (el.__imgAttempts || 0) + 1;
+    el.complete = false;
+    el.currentSrc = raw;
+    __imgPending.push({ id: ++__imgSeq, el: el, src: raw, attempts: el.__imgAttempts });
+  }
+
+  global.__imgEnqueue = __imgEnqueue;
+  global.__imgLazySweep = function () {
+    /* lazy images become eager when they intersect the viewport (the
+       layout-driven intersection pass calls this). */
+    var doc = global.document;
+    if (!doc || !doc.querySelectorAll) return 0;
+    var imgs = doc.querySelectorAll("img");
+    var n = 0;
+    for (var i = 0; i < imgs.length; i++) {
+      var el = imgs[i];
+      if (!el.__imgLazy) continue;
+      if (_elementIntersects(el)) {
+        el.__imgLazy = false;
+        __imgEnqueue(el);
+        n++;
+      }
+    }
+    return n;
+  };
+  global.__imgLoadSweep = function (root) {
+    /* The parser path: hydrateOne fills attributes directly (no
+       setAttribute), so the load-time sweep enqueues parsed markup. */
+    var doc = root || global.document;
+    if (!doc || !doc.querySelectorAll) return 0;
+    var imgs = doc.querySelectorAll("img");
+    var n = 0;
+    for (var i = 0; i < imgs.length; i++) {
+      var el = imgs[i];
+      var src = String(el.attributes.src || "");
+      if (src && el.__imgState !== "loaded" && el.__imgSrc !== src) {
+        __imgEnqueue(el);
+        n++;
+      }
+    }
+    return n;
+  };
+  global.__takeImageQueue = function () {
+    /* Resume sweep first: an inflight item whose result never arrived
+       (eval kill between dispatch and callback) finalizes HONESTLY as
+       aborted — exactly-once dispatch, a truthful record, no re-transport. */
+    var broken = [];
+    for (var id in __imgInflight) {
+      if (!Object.prototype.hasOwnProperty.call(__imgInflight, id)) continue;
+      var e = __imgInflight[id];
+      broken.push({ id: Number(id), src: e.src, aborted: "eval-kill" });
+      var bel = e.el;
+      delete __imgInflight[id];
+      if (bel) {
+        bel.__imgState = "error";
+        bel.complete = true;
+        try {
+          bel.dispatchEvent(new global.Event("error", { bubbles: false, __trusted: __HOST_TOKEN }));
+        } catch (er) {}
+      }
+    }
+    var take = __imgPending.splice(0, __imgPending.length);
+    for (var t = 0; t < take.length; t++) __imgInflight[take[t].id] = take[t];
+    return JSON.stringify({
+      broken: broken,
+      queue: take.map(function (q) { return { id: q.id, src: q.src, attempts: q.attempts }; }),
+    });
+  };
+  global.__imgRequeue = function (id) {
+    /* A pass whose image window filled up returns taken-but-undispatched
+       items to the pending queue — they were never transported, so they
+       are NOT aborts; the next drain dispatches them normally. */
+    var e = __imgInflight[id];
+    if (!e) return false;
+    delete __imgInflight[id];
+    __imgPending.push(e);
+    if (e.el) { e.el.__imgState = "pending"; e.el.complete = false; }
+    return true;
+  };
+  global.__imgSetResult = function (id, ok, width, height, finalUrl, status) {
+    var entry = __imgInflight[id];
+    if (!entry) return false;
+    delete __imgInflight[id];
+    var el = entry.el;
+    if (!el) return true;
+    el.__imgStatus = status;
+    if (ok) {
+      el.__imgState = "loaded";
+      el.complete = true;
+      el.currentSrc = finalUrl || entry.src;
+      el.naturalWidth = width | 0;
+      el.naturalHeight = height | 0;
+      try {
+        el.dispatchEvent(new global.Event("load", { bubbles: false, __trusted: __HOST_TOKEN }));
+      } catch (er) {}
+    } else {
+      el.__imgState = "error";
+      el.complete = true;
+      try {
+        el.dispatchEvent(new global.Event("error", { bubbles: false, __trusted: __HOST_TOKEN }));
+      } catch (er) {}
+    }
+    return true;
+  };
+  global.__imgDrainLeft = function () {
+    return __imgPending.length + Object.keys(__imgInflight).length;
+  };
+  /* Image() constructor: `new Image()` + `.src = x` enqueues a real
+     transport, exactly like markup-sourced images. */
+  global.Image = function (width, height) {
+    var el = global.document
+      ? global.document.createElement("img")
+      : new Element("img", {}, []);
+    if (width != null) el.width = Number(width) || 0;
+    if (height != null) el.height = Number(height) || 0;
+    return el;
+  };
 
   function ResizeObserver(cb) { this._cb = cb; }
   ResizeObserver.prototype.observe = function (el) {
@@ -5223,9 +5880,9 @@ var pos = (st.position || "").toLowerCase();
   /* Register animations for elements with animation: NAME DURATION. Called
      during layout passes (cheap no-op when no keyframes defined). */
   function __registerAnimations(doc, el, cs) {
-    if (!doc.__keyframes || Object.keys(doc.__keyframes).length === 0) return;
+    if (!__SNAP_wmapGet.call(__KEYFRAMES, doc) || Object.keys(__SNAP_wmapGet.call(__KEYFRAMES, doc)).length === 0) return;
     var spec = __parseAnimationShorthand(cs);
-    if (!spec || !spec.name || !doc.__keyframes[spec.name]) {
+    if (!spec || !spec.name || !__SNAP_wmapGet.call(__KEYFRAMES, doc)[spec.name]) {
       /* clear stale */
       if (el.__animProps) el.__animProps = null;
       return;
@@ -5236,11 +5893,21 @@ var pos = (st.position || "").toLowerCase();
     el.__animProps = {};
     doc.__activeAnimations = doc.__activeAnimations || [];
     doc.__activeAnimations.push({
-      el: el, keyframes: doc.__keyframes[spec.name], spec: spec, elapsed: 0
+      el: el, keyframes: __SNAP_wmapGet.call(__KEYFRAMES, doc)[spec.name], spec: spec, elapsed: 0
     });
     /* Apply initial values from the delay/first keyframe so getComputedStyle
-       returns the correct value even before any __advanceClock call. */
-    __advanceAnimations(doc, 0);
+       returns the correct value even before any __advanceClock call.
+       DIRECTLY, O(1) per registration (the old code called
+       __advanceAnimations(doc, 0) which re-walked the ENTIRE active list
+       on every registration — O(n^2) on animation-heavy pages). */
+    var p0delay = __parseTime(spec.delay);
+    var p0dur = __parseTime(spec.duration);
+    if (!(p0delay > 0) && p0dur > 0) {
+      var p0first = __SNAP_wmapGet.call(__KEYFRAMES, doc)[spec.name] && __SNAP_wmapGet.call(__KEYFRAMES, doc)[spec.name][0];
+      if (p0first && p0first.props) {
+        for (var p0k in p0first.props) el.__animProps[p0k] = p0first.props[p0k];
+      }
+    }
   }
   global.getComputedStyle = function (el) {
     if (!el) {
@@ -5285,7 +5952,10 @@ var decl = new CSSStyleDeclaration(el);
       return decl;
   };
   global.matchMedia = function (q) {
-    return { matches: false, media: String(q || ""), addListener: function () {}, removeListener: function () {}, addEventListener: function () {}, removeEventListener: function () {} };
+    var m = { matches: __mediaMatches(String(q || "")), media: String(q || "") };
+    m.addListener = function () {}; m.removeListener = function () {};
+    m.addEventListener = function () {}; m.removeEventListener = function () {};
+    return m;
   };
   global.requestIdleCallback = function (fn) { return global.setTimeout(fn, 1); };
   global.cancelIdleCallback = function () {};
@@ -5375,6 +6045,7 @@ var decl = new CSSStyleDeclaration(el);
     function setPx(x, y, rgba) {
       x = Math.floor(x); y = Math.floor(y);
       if (x < 0 || y < 0 || x >= raster.w || y >= raster.h) return;
+      rgba = __applyDither(x, y, rgba);
       var i = (y * raster.w + x) * 4;
       var a = rgba[3] / 255;
       if (a >= 1) {
@@ -5486,22 +6157,65 @@ var decl = new CSSStyleDeclaration(el);
         if (fm) fs = parseFloat(fm[1]) || 10;
         var scale = Math.max(1, Math.round(fs / 7));
         var str = String(text == null ? "" : text);
+        /* Topic 03 H4' — the glyph contract:
+           (1) PROPORTIONAL POSITIONS: __glyphPositions (the prefix-sum of
+               __textWidth's exact loop — advances, kern, letterSpacing)
+               places every glyph where measureText says it is; the old
+               fixed 6·scale advance disagreed with its own measureText.
+           (2) MANDATORY x-RESAMPLE for narrow glyphs: at fs=16 (s=2) the
+               5-column ink is 10 px wide but i/l/j advance 3.52 px — the
+               old clip lost 64.8% of the ink on the most frequent English
+               letters (structural: 7k < 5 at every size). Resample the
+               ink to ⌊advance/s⌋ columns — nearest-neighbor, deterministic,
+               ALL ink kept.
+           (3) CJK runs count (non_latin_runs) and advance at full fontSize.
+           (4) Counters on the ctx (the capture metadata reports them):
+               glyphs_resampled / advance_without_glyph / non_latin_runs.
+           Disclosed: weight is ignored (the microfont has one weight). */
+        if (!this.__glyphStats) this.__glyphStats = { glyphs_resampled: 0, advance_without_glyph: 0, non_latin_runs: 0 };
+        var st = this.__glyphStats;
+        var positions = __glyphPositions(str, fs);
         var cx = Math.floor(x);
         for (var i = 0; i < str.length; i++) {
-          var g = __GLYPH_5x7[str[i].toUpperCase()];
-          if (!g) { cx += 6 * scale; continue; }
+          var ch = str[i];
+          var code = ch.charCodeAt(0);
+          var isCJK = code >= 0x1100 && (code <= 0x115F || (code >= 0x2E80 && code <= 0x9FFF) || (code >= 0xAC00 && code <= 0xD7A3) || (code >= 0xF900 && code <= 0xFAFF));
+          var g = __GLYPH_5x7[ch.toUpperCase()];
+          if (!g) {
+            if (isCJK) {
+              st.non_latin_runs++;
+              continue; /* CJK advances at full fontSize via positions[i+1]-positions[i] */
+            }
+            st.advance_without_glyph++;
+            continue; /* the proportional advance still moves the pen */
+          }
+          var gx0 = cx + Math.round(positions[i]);
+          var adv = positions[i + 1] - positions[i];
+          /* The x-resample: the ink's natural width is 5·scale; when the
+             proportional advance is narrower, compress the ink to
+             ⌊adv/scale⌋ columns (nearest-neighbor column mapping — every
+             ink column survives). */
+          var inkCols = 5;
+          var outCols = 5;
+          if (adv < 5 * scale) {
+            outCols = Math.max(1, Math.floor(adv / scale));
+            if (outCols < 5) st.glyphs_resampled++;
+          }
           for (var gy = 0; gy < 7; gy++) {
-            for (var gx = 0; gx < 5; gx++) {
-              if (g[gy][gx] === "1") {
-                for (var sy = 0; sy < scale; sy++) {
-                  for (var sx = 0; sx < scale; sx++) {
-                    setPx(cx + gx * scale + sx, Math.floor(y) - 7 * scale + gy * scale + sy, rgba);
+            for (var oco = 0; oco < outCols; oco++) {
+              /* nearest-neighbor source column: deterministic */
+              var gxx = Math.min(4, Math.floor(oco * 5 / outCols));
+              if (g[gy][gxx] === "1") {
+                var coW = Math.max(1, Math.floor(adv / outCols));
+                var coX = gx0 + Math.round(oco * (adv / outCols));
+                for (var sy2 = 0; sy2 < scale; sy2++) {
+                  for (var sx2 = 0; sx2 < coW; sx2++) {
+                    setPx(coX + sx2, Math.floor(y) - 7 * scale + gy * scale + sy2, rgba);
                   }
                 }
               }
             }
           }
-          cx += 6 * scale;
         }
       },
       strokeText: function (text, x, y) { this.fillText(text, x, y); },
@@ -5554,11 +6268,19 @@ var decl = new CSSStyleDeclaration(el);
           return;
         }
         if (!srcPix) return;
-        for (var yy = 0; yy < srcPix.h; yy++) {
-          for (var xx = 0; xx < srcPix.w; xx++) {
-            var si = (yy * srcPix.w + xx) * 4;
-            setPx((dx || 0) + xx, (dy || 0) + yy, [srcPix.pix[si], srcPix.pix[si + 1], srcPix.pix[si + 2], srcPix.pix[si + 3]]);
+        /* The blit exemption: the source canvas's pixels already ARE the
+           dithered truth (one dither per (persona, coordinate)) — the
+           copy carries them verbatim, never a second application. */
+        __DITHER_SKIP = true;
+        try {
+          for (var yy = 0; yy < srcPix.h; yy++) {
+            for (var xx = 0; xx < srcPix.w; xx++) {
+              var si = (yy * srcPix.w + xx) * 4;
+              setPx((dx || 0) + xx, (dy || 0) + yy, [srcPix.pix[si], srcPix.pix[si + 1], srcPix.pix[si + 2], srcPix.pix[si + 3]]);
+            }
           }
+        } finally {
+          __DITHER_SKIP = false;
         }
       },
       setLineDash: noop, getLineDash: function () { return []; },
@@ -5601,14 +6323,22 @@ var decl = new CSSStyleDeclaration(el);
         return { width: sw, height: sh, data: buf };
       },
       putImageData: function (imgData, dx, dy) {
-        if (!imgData || !imgData.data) return;
-        markOp();
-        var iw = imgData.width || 1, ih = imgData.height || 1;
-        for (var yy = 0; yy < ih; yy++) {
-          for (var xx = 0; xx < iw; xx++) {
-            var si = (yy * iw + xx) * 4;
-            setPx((dx || 0) + xx, (dy || 0) + yy, [imgData.data[si], imgData.data[si + 1], imgData.data[si + 2], imgData.data[si + 3]]);
+        /* spec-verbatim: putImageData replaces the rect wholesale — the
+           dither never applies here (the putImageData → getImageData
+           bit-exact invariant). */
+        __DITHER_SKIP = true;
+        try {
+          if (!imgData || !imgData.data) return;
+          markOp();
+          var iw = imgData.width || 1, ih = imgData.height || 1;
+          for (var yy = 0; yy < ih; yy++) {
+            for (var xx = 0; xx < iw; xx++) {
+              var si = (yy * iw + xx) * 4;
+              setPx((dx || 0) + xx, (dy || 0) + yy, [imgData.data[si], imgData.data[si + 1], imgData.data[si + 2], imgData.data[si + 3]]);
+            }
           }
+        } finally {
+          __DITHER_SKIP = false;
         }
       },
       createImageData: function (w, h) {
@@ -5957,7 +6687,21 @@ var decl = new CSSStyleDeclaration(el);
       el.__ops++;
       return _canvasDataURL(el);
     };
-    el.toBlob = function (cb) { if (typeof cb === "function") cb(null); };
+    el.toBlob = function (cb) {
+      /* Persona Slice 0: pass a REAL Blob (the decoded PNG bytes), not
+         null — toBlob(null) was a cheap probe tell. */
+      if (typeof cb !== "function") return;
+      try {
+        var url = _canvasDataURL(el);
+        var b64 = String(url).split(",")[1] || "";
+        var bin = global.atob(b64);
+        var bytes = new Uint8Array(bin.length);
+        for (var bi = 0; bi < bin.length; bi++) bytes[bi] = bin.charCodeAt(bi);
+        cb(new global.Blob([bytes], { type: "image/png" }));
+      } catch (e) {
+        cb(null);
+      }
+    };
     el.captureStream = function (frameRate) {
       /* M2: a real video track bound to this canvas's raster — the track
          reports the canvas's true width/height and stays live until
@@ -8289,6 +9033,296 @@ var decl = new CSSStyleDeclaration(el);
     }
     return outBuf;
   }
+  /* ---- Pure-JS ECDSA P-256 + X25519 (BigInt lane; runs identically in
+     QuickJS and doshgentv8 V8 — the SAME code serves both engine hosts).
+     secp256r1 per RFC 6090/FIPS 186-4 with the RFC 6979 deterministic
+     nonce (signing safety does not depend on the engine RNG); X25519 is the
+     RFC 7748 Montgomery ladder. Disclosed limits, honestly: this is a
+     research-engine lane — it is NOT constant-time and must not be treated
+     as a production HSM substitute; extractable:false keys keep their
+     material in-realm until the host key vault lands. Test vectors:
+     tests/test_modern_web_platform.py (NIST/RFC 6979/RFC 7748 pins) and
+     the twin runtime.rs test on the V8 lane. */
+  var __P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+  var __P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  var __P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+  var __P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n;
+  var __P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n;
+
+  function __p256Mod(v, m) { var r = v % m; return r >= 0n ? r : r + m; }
+  function __p256Inv(a, m) {
+    /* m is prime for both P-256 fields; extended Euclid, iterative. */
+    var oldR = __p256Mod(a, m), r = m, oldS = 1n, s = 0n;
+    while (r !== 0n) {
+      var q = oldR / r;
+      var t = oldR - q * r; oldR = r; r = t;
+      t = oldS - q * s; oldS = s; s = t;
+    }
+    return __p256Mod(oldS, m);
+  }
+  function __p256Add(P1, P2) {
+    if (!P1) return P2;
+    if (!P2) return P1;
+    if (P1[0] === P2[0]) {
+      if (__p256Mod(P1[1] + P2[1], __P256_P) === 0n) return null; /* point at infinity */
+      /* doubling */
+      var lamD = __p256Mod(3n * P1[0] * P1[0] - 3n, __P256_P) * __p256Inv(2n * P1[1], __P256_P);
+      var xD = __p256Mod(lamD * lamD - 2n * P1[0], __P256_P);
+      return [xD, __p256Mod(lamD * (P1[0] - xD) - P1[1], __P256_P)];
+    }
+    var lam = __p256Mod((P2[1] - P1[1]) * __p256Inv(__p256Mod(P2[0] - P1[0], __P256_P), __P256_P), __P256_P);
+    var x3 = __p256Mod(lam * lam - P1[0] - P2[0], __P256_P);
+    return [x3, __p256Mod(lam * (P1[0] - x3) - P1[1], __P256_P)];
+  }
+  function __p256Mul(k, P) {
+    var R = null, Q = P, n = k;
+    while (n > 0n) {
+      if (n & 1n) R = __p256Add(R, Q);
+      Q = __p256Add(Q, Q);
+      n >>= 1n;
+    }
+    return R;
+  }
+  function __bigIntToBeBytes(v, len) {
+    var out = new Uint8Array(len);
+    var x = v;
+    for (var i = len - 1; i >= 0; i--) { out[i] = Number(x & 0xffn); x >>= 8n; }
+    return out;
+  }
+  function __beBytesToBigInt(bytes) {
+    var v = 0n;
+    for (var i = 0; i < bytes.length; i++) v = (v << 8n) | BigInt(bytes[i] & 0xff);
+    return v;
+  }
+  function __p256PubEncode(point) {
+    /* Uncompressed SEC1: 0x04 || X || Y (65 bytes). */
+    var out = new Uint8Array(65);
+    out[0] = 0x04;
+    out.set(__bigIntToBeBytes(point[0], 32), 1);
+    out.set(__bigIntToBeBytes(point[1], 32), 33);
+    return out;
+  }
+  function __p256PubDecode(bytes) {
+    if (!bytes || bytes.length !== 65 || bytes[0] !== 0x04) {
+      throw new DOMException("P-256 raw public key must be 65-byte uncompressed (0x04||X||Y)", "DataError");
+    }
+    var x = __beBytesToBigInt(bytes.subarray(1, 33));
+    var y = __beBytesToBigInt(bytes.subarray(33, 65));
+    /* On-curve check (y² = x³ - 3x + b) — a malformed point must not verify. */
+    if (x >= __P256_P || y >= __P256_P) throw new DOMException("P-256 coordinate out of range", "DataError");
+    if (__p256Mod(y * y - (x * x * x - 3n * x + __P256_B), __P256_P) !== 0n) {
+      throw new DOMException("P-256 point is not on the curve", "DataError");
+    }
+    return [x, y];
+  }
+  function __hmacHex(keyBytes, dataBytes) {
+    var h = __wrHmacPureJs("SHA-256", keyBytes, dataBytes);
+    if (h && h.indexOf("{") !== 0) return h;
+    return __wrBytesToHex(new Uint8Array(__wrHexToArrayBuffer(h)));
+  }
+  function __p256SignRfc6979(privInt, hashBytes) {
+    /* RFC 6979 §3.2, h1 = the already-hashed message (SHA-256 per the
+       WebCrypto algorithm.hash), qlen = rlen = 256. */
+    var x = privInt;
+    var h1 = __beBytesToBigInt(hashBytes);
+    var one = 1n;
+    var h1n = h1 % __P256_N; /* bits2int already < 2^256; reduce for octets */
+    var xOct = __bigIntToBeBytes(x, 32);
+    var h1Oct = __bigIntToBeBytes(h1n, 32);
+    var V = new Uint8Array(32); for (var i = 0; i < 32; i++) V[i] = 0x01;
+    var K = new Uint8Array(32);
+    var bag = new Uint8Array(V.length + 1 + xOct.length + h1Oct.length);
+    bag.set(V, 0); bag[V.length] = 0x00; bag.set(xOct, V.length + 1); bag.set(h1Oct, V.length + 1 + xOct.length);
+    K = new Uint8Array(__wrHexToArrayBuffer(__hmacHex(K, bag)));
+    V = new Uint8Array(__wrHexToArrayBuffer(__hmacHex(K, V)));
+    var bag2 = new Uint8Array(V.length + 1 + xOct.length + h1Oct.length);
+    bag2.set(V, 0); bag2[V.length] = 0x01; bag2.set(xOct, V.length + 1); bag2.set(h1Oct, V.length + 1 + xOct.length);
+    K = new Uint8Array(__wrHexToArrayBuffer(__hmacHex(K, bag2)));
+    V = new Uint8Array(__wrHexToArrayBuffer(__hmacHex(K, V)));
+    for (var iter = 0; iter < 64; iter++) {
+      V = new Uint8Array(__wrHexToArrayBuffer(__hmacHex(K, V)));
+      /* RFC 6979 step h: k = bits2int(V); VALID only in [1, n-1]. An
+         out-of-range candidate is REJECTED and the K/V update runs —
+         reducing it mod n would derive a different (wrong) nonce. */
+      var k = __beBytesToBigInt(V);
+      if (k >= 1n && k < __P256_N) {
+        var R = __p256Mul(k, [__P256_GX, __P256_GY]);
+        var r = __p256Mod(R[0], __P256_N);
+        if (r > 0n) {
+          var s = __p256Mod(__p256Inv(k, __P256_N) * (h1n + r * x), __P256_N);
+          if (s > 0n) {
+            /* IEEE P1363 output: r || s (64 bytes) per WebCrypto ECDSA. */
+            var sig = new Uint8Array(64);
+            sig.set(__bigIntToBeBytes(r, 32), 0);
+            sig.set(__bigIntToBeBytes(s, 32), 32);
+            return sig;
+          }
+        }
+      }
+      var bag3 = new Uint8Array(V.length + 1);
+      bag3.set(V, 0); bag3[V.length] = 0x00;
+      K = new Uint8Array(__wrHexToArrayBuffer(__hmacHex(K, bag3)));
+      V = new Uint8Array(__wrHexToArrayBuffer(__hmacHex(K, V)));
+    }
+    throw new DOMException("ECDSA sign: RFC 6979 nonce search exhausted", "OperationError");
+  }
+  function __p256Verify(pubPoint, sigBytes, hashBytes) {
+    if (!sigBytes || sigBytes.length !== 64) return false;
+    var r = __beBytesToBigInt(sigBytes.subarray(0, 32));
+    var s = __beBytesToBigInt(sigBytes.subarray(32, 64));
+    if (r <= 0n || r >= __P256_N || s <= 0n || s >= __P256_N) return false;
+    var h1n = __beBytesToBigInt(hashBytes) % __P256_N;
+    var w = __p256Inv(s, __P256_N);
+    var u1 = __p256Mod(h1n * w, __P256_N);
+    var u2 = __p256Mod(r * w, __P256_N);
+    var R = __p256Add(__p256Mul(u1, [__P256_GX, __P256_GY]), __p256Mul(u2, pubPoint));
+    if (!R) return false;
+    return __p256Mod(R[0], __P256_N) === r;
+  }
+  /* ---- X25519 (RFC 7748) ---- */
+  var __X25519_P = (1n << 255n) - 19n;
+  var __X25519_BASE = 9n;
+  function __x25519Clamp(kBytes) {
+    var k = new Uint8Array(kBytes);
+    k[0] &= 248; k[31] &= 127; k[31] |= 64;
+    return k;
+  }
+  function __leBytesToBigInt(bytes) {
+    var v = 0n;
+    for (var i = bytes.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(bytes[i] & 0xff);
+    return v;
+  }
+  function __x25519BasePoint() {
+    /* RFC 7748 base u = 9, LITTLE-ENDIAN: 09 followed by 31 zero bytes.
+       (A big-endian 9 here silently derives wrong public keys.) */
+    var b = new Uint8Array(32);
+    b[0] = 9;
+    return b;
+  }
+  function __x25519(kBytes, uBytes) {
+    var kk = __x25519Clamp(kBytes);
+    var u = new Uint8Array(uBytes);
+    /* RFC 7748: the top bit of u is ignored during decode. */
+    u[31] &= 127;
+    var P = __X25519_P;
+    function m(v) { var r = v % P; return r >= 0n ? r : r + P; }
+    var x1 = __leBytesToBigInt(u) % P;
+    var k = __leBytesToBigInt(kk);
+    var x2 = 1n, z2 = 0n, x3 = x1, z3 = 1n, swap = 0n;
+    var A24 = 121665n;
+    for (var t = 254; t >= 0; t--) {
+      var kt = (k >> BigInt(t)) & 1n;
+      swap ^= kt;
+      if (swap === 1n) { var tx = x2; x2 = x3; x3 = tx; var tz = z2; z2 = z3; z3 = tz; }
+      swap = kt;
+      /* Montgomery step with every residue normalized to [0, P) —
+         BigInt % keeps the dividend's sign, and a single negative
+         intermediate silently corrupts the shared secret. */
+      var A = m(x2 + z2);
+      var AA = m(A * A);
+      var B = m(x2 - z2);
+      var BB = m(B * B);
+      var E = m(AA - BB);
+      var C = m(x3 + z3);
+      var D = m(x3 - z3);
+      var DA = m(D * A);
+      var CB = m(C * B);
+      x3 = m((DA + CB) * (DA + CB));
+      z3 = m(x1 * m((DA - CB) * (DA - CB)));
+      x2 = m(AA * BB);
+      z2 = m(E * m(AA + A24 * E));
+    }
+    if (swap === 1n) { var fx = x2; x2 = x3; x3 = fx; var fz = z2; z2 = z3; z3 = fz; }
+    var zinv = __p256Inv(z2 === 0n ? 1n : z2, P);
+    var x = m(x2 * zinv);
+    var out = new Uint8Array(32);
+    var xv = x;
+    for (var i2 = 0; i2 < 32; i2++) { out[i2] = Number(xv & 0xffn); xv >>= 8n; }
+    return out;
+  }
+  /* ---- JWK / SPKI / PKCS8 codecs (base64url + hand-rolled DER) ---- */
+  function __wrB64UrlEncode(bytes) {
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return (global.btoa ? global.btoa(bin) : "").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function __wrB64UrlDecode(str) {
+    var b64 = String(str || "").replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    var bin = global.atob ? global.atob(b64) : "";
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function __derLen(n) {
+    if (n < 0x80) return [n];
+    if (n < 0x100) return [0x81, n];
+    return [0x82, (n >> 8) & 0xff, n & 0xff];
+  }
+  function __derSeq(parts) {
+    var body = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      for (var j = 0; j < p.length; j++) body.push(p[j]);
+    }
+    var out = [0x30].concat(__derLen(body.length));
+    return out.concat(body);
+  }
+  function __derOctet(bytes) {
+    var out = [0x04].concat(__derLen(bytes.length));
+    for (var i = 0; i < bytes.length; i++) out.push(bytes[i]);
+    return out;
+  }
+  /* Fixed DER prefixes (single-algorithm, fixed-length keys — no generic
+     parser needed; decode verifies the exact prefix and length). */
+  var __DER_ED25519_SPKI = [0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];
+  var __DER_ED25519_PKCS8 = [0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20];
+  var __DER_X25519_SPKI = [0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x6e,0x03,0x21,0x00];
+  var __DER_X25519_PKCS8 = [0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x6e,0x04,0x22,0x04,0x20];
+  var __DER_ECDSA_SPKI_PREFIX = [0x30,0x59,0x30,0x13,0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07,0x03,0x42,0x00];
+  function __spkiWrap(prefix, rawBytes) {
+    var out = new Uint8Array(prefix.length + rawBytes.length);
+    out.set(new Uint8Array(prefix), 0);
+    out.set(rawBytes, prefix.length);
+    return out;
+  }
+  function __derStrip(prefix, bytes, what, payloadLen) {
+    var want = (payloadLen != null) ? payloadLen : 32;
+    if (bytes.length !== prefix.length + want) {
+      throw new DOMException("Malformed " + what + " DER (length)", "DataError");
+    }
+    for (var i = 0; i < prefix.length; i++) {
+      if (bytes[i] !== prefix[i]) throw new DOMException("Malformed " + what + " DER (prefix)", "DataError");
+    }
+    return bytes.slice(prefix.length);
+  }
+  function __ecdsaPkcs8Encode(scalarBytes) {
+    /* SEQUENCE { INTEGER 0, SEQ{ OID ecPublicKey(1.2.840.10045.2.1),
+       OID prime256v1(1.2.840.10045.3.1.7) }, OCTET STRING(32-byte scalar) } */
+    var alg = [0x30,0x13,0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07];
+    return new Uint8Array(__derSeq([
+      [0x02, 0x01, 0x00],
+      alg,
+      __derOctet(scalarBytes)
+    ]));
+  }
+  function __ecdsaPkcs8Decode(bytes, what) {
+    /* Only the shape WE emit: fixed outer header, then the scalar octets. */
+    var made = __ecdsaPkcs8Encode(new Uint8Array(32));
+    if (bytes.length !== made.length) {
+      throw new DOMException("Malformed " + what + " PKCS8 (length)", "DataError");
+    }
+    var scalarLen = 32;
+    var bodyStart = bytes.length - scalarLen - 2;
+    if (bytes[0] !== 0x30 || bytes[bodyStart] !== 0x04 || bytes[bodyStart + 1] !== scalarLen) {
+      throw new DOMException("Malformed " + what + " PKCS8 (structure)", "DataError");
+    }
+    var scalar = bytes.slice(bytes.length - scalarLen);
+    for (var i = 0; i < scalar.length; i++) {
+      if (i < 2 && scalar[i] === 0 && scalar[0] === 0) break;
+    }
+    return scalar;
+  }
   function __wrSha256PureJs(bytes) {
     var K = [
       0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -8373,12 +9407,61 @@ var decl = new CSSStyleDeclaration(el);
     outerInput.set(innerBytes, blockSize);
     return __wrDigestHex(hashName, outerInput);
   }
-  function CryptoKey(type, extractable, algorithm, usages, rawBytes) {
+  /* AC3 vault: closure-private, per-origin key material for
+     extractable:false keys. The raw bytes NEVER live on the CryptoKey
+     object (no property, enumerable or not, no for-in, no JSON.stringify,
+     no structured-clone leak) — they live in this closure-private map and
+     every op resolves them by keyId at use time. Per-origin: a key minted
+     under origin A is unusable after the realm navigates to origin B. */
+  var __wrKeyVault = new Map();
+  var __wrKeyVaultSeq = 0;
+
+  function __wrKeyOrigin() {
+    try {
+      return (global.location && global.location.origin) || "";
+    } catch (e) {
+      return "";
+    }
+  }
+  function __wrVaultPut(origin, rawBytes) {
+    var id = "wrk" + (++__wrKeyVaultSeq) + "_" + rawBytes.length;
+    __wrKeyVault.set(id, { origin: origin, raw: rawBytes });
+    return id;
+  }
+  function __wrKeyRaw(key) {
+    /* The single raw-material accessor for all crypto ops. Vault-resident
+       keys are origin-scoped: cross-origin use is refused (the material
+       never leaves its minting origin). */
+    if (key._raw) return key._raw;
+    if (key._vaultId) {
+      var rec = __wrKeyVault.get(key._vaultId);
+      if (!rec) return undefined;
+      if (rec.origin !== __wrKeyOrigin()) {
+        throw new DOMException("CryptoKey is not usable on this origin (per-origin vault)", "InvalidAccessError");
+      }
+      return rec.raw;
+    }
+    return undefined;
+  }
+  function CryptoKey(type, extractable, algorithm, usages, rawBytes, pubBytes) {
     this.type = type;
     this.extractable = !!extractable;
     this.algorithm = algorithm;
     this.usages = Array.isArray(usages) ? usages.slice() : [];
-    Object.defineProperty(this, "_raw", { value: rawBytes, enumerable: false });
+    if (rawBytes && !this.extractable && (type === "secret" || type === "private")) {
+      /* Non-extractable SECRET/PRIVATE material goes to the per-origin
+         vault; the object carries only the opaque keyId. PUBLIC key
+         material is public by definition and stays on the object. */
+      var origin = __wrKeyOrigin();
+      var vid = __wrVaultPut(origin, rawBytes);
+      Object.defineProperty(this, "_vaultId", { value: vid, enumerable: false });
+      Object.defineProperty(this, "_origin", { value: origin, enumerable: false });
+    } else if (rawBytes) {
+      Object.defineProperty(this, "_raw", { value: rawBytes, enumerable: false });
+    }
+    /* Public component for asymmetric pairs (P-256 point / X25519 / Ed25519
+       public bytes). Private keys carry BOTH; public keys only this. */
+    if (pubBytes) Object.defineProperty(this, "_pub", { value: pubBytes, enumerable: false });
   }
   global.CryptoKey = CryptoKey;
   global.crypto.subtle = {
@@ -8400,6 +9483,106 @@ var decl = new CSSStyleDeclaration(el);
           var fmt = String(format || "").toLowerCase();
           var algoObj = typeof algorithm === "string" ? { name: algorithm } : Object.assign({}, algorithm || {});
           var nameUp = String(algoObj.name || "").toUpperCase();
+          /* ---- Asymmetric lanes (ECDSA P-256 / X25519 / Ed25519): the
+             format codecs are handled per-family below; each rejects
+             malformed material with DataError, never silently. ---- */
+          if (nameUp === "ECDSA" || nameUp === "X25519" || nameUp === "ED25519") {
+            var curve = String(algoObj.namedCurve || (keyData && keyData.crv) || "").toUpperCase();
+            var inBytes = null;
+            if (fmt === "raw") {
+              /* WebCrypto raw import = PUBLIC key material only (spec);
+                 private keys arrive via jwk/pkcs8. */
+              if (nameUp === "ECDSA") {
+                var rawPt = new Uint8Array(__wrToBytes(keyData));
+                __p256PubDecode(rawPt);
+                resolve(new CryptoKey("public", extractable,
+                  { name: "ECDSA", namedCurve: "P-256", hash: algoObj.hash || { name: "SHA-256" } },
+                  keyUsages, rawPt));
+                return;
+              }
+              var okpRaw = new Uint8Array(__wrToBytes(keyData));
+              if (okpRaw.length !== 32) {
+                throw new DOMException(nameUp + " raw public key must be 32 bytes", "DataError");
+              }
+              resolve(new CryptoKey("public", extractable,
+                { name: nameUp === "X25519" ? "X25519" : "Ed25519" }, keyUsages, okpRaw));
+              return;
+            } else if (fmt === "jwk") {
+              if (!keyData || typeof keyData !== "object") throw new DOMException("JWK import requires an object", "DataError");
+              var jwkCurve = String(keyData.crv || "").toUpperCase();
+              if (nameUp === "ECDSA") {
+                if (jwkCurve !== "P-256") throw new DOMException("Unsupported namedCurve: " + keyData.crv, "DataError");
+                if (!keyData.x || !keyData.y) throw new DOMException("EC JWK requires x and y", "DataError");
+                var jx = __wrB64UrlDecode(keyData.x);
+                var jy = __wrB64UrlDecode(keyData.y);
+                var point = new Uint8Array(65);
+                point[0] = 0x04;
+                point.set(jx, 1);
+                point.set(jy, 33);
+                if (keyData.d !== undefined) {
+                  var jd = __wrB64UrlDecode(keyData.d);
+                  if (jd.length !== 32) throw new DOMException("EC JWK d must be 32 bytes", "DataError");
+                  __p256PubDecode(point); /* validate on-curve at import */
+                  resolve(new CryptoKey("private", extractable, { name: "ECDSA", namedCurve: "P-256", hash: algoObj.hash || { name: "SHA-256" } }, keyUsages, jd, point));
+                } else {
+                  __p256PubDecode(point);
+                  resolve(new CryptoKey("public", extractable, { name: "ECDSA", namedCurve: "P-256", hash: algoObj.hash || { name: "SHA-256" } }, keyUsages, point));
+                }
+                return;
+              }
+              /* OKP families (X25519 / Ed25519) */
+              if (!keyData.x) throw new DOMException("OKP JWK requires x", "DataError");
+              var ox = __wrB64UrlDecode(keyData.x);
+              if (ox.length !== 32) throw new DOMException("OKP JWK x must be 32 bytes", "DataError");
+              if (keyData.d !== undefined) {
+                var od = __wrB64UrlDecode(keyData.d);
+                if (od.length !== 32) throw new DOMException("OKP JWK d must be 32 bytes", "DataError");
+                var okpAlgo = { name: nameUp === "X25519" ? "X25519" : "Ed25519" };
+                resolve(new CryptoKey("private", extractable, okpAlgo, keyUsages, nameUp === "X25519" ? __x25519Clamp(od) : od, ox));
+              } else {
+                resolve(new CryptoKey("public", extractable, { name: nameUp === "X25519" ? "X25519" : "Ed25519" }, keyUsages, ox));
+              }
+              return;
+            } else if (fmt === "spki") {
+              inBytes = new Uint8Array(__wrToBytes(keyData));
+              if (nameUp === "ECDSA") {
+                var spkiPoint = __derStrip(__DER_ECDSA_SPKI_PREFIX, inBytes, "ECDSA spki", 65);
+                __p256PubDecode(spkiPoint);
+                resolve(new CryptoKey("public", extractable, { name: "ECDSA", namedCurve: "P-256", hash: algoObj.hash || { name: "SHA-256" } }, keyUsages, spkiPoint));
+                return;
+              }
+              var okpPrefix = nameUp === "X25519" ? __DER_X25519_SPKI : __DER_ED25519_SPKI;
+              var okpRaw = __derStrip(okpPrefix, inBytes, nameUp + " spki");
+              resolve(new CryptoKey("public", extractable, { name: nameUp === "X25519" ? "X25519" : "Ed25519" }, keyUsages, okpRaw));
+              return;
+            } else if (fmt === "pkcs8") {
+              inBytes = new Uint8Array(__wrToBytes(keyData));
+              if (nameUp === "ECDSA") {
+                var ecPriv = __ecdsaPkcs8Decode(inBytes, "ECDSA");
+                if (ecPriv.length !== 32) throw new DOMException("ECDSA PKCS8 scalar must be 32 bytes", "DataError");
+                var ecPub = __p256PubEncode(__p256Mul(__beBytesToBigInt(ecPriv), [__P256_GX, __P256_GY]));
+                resolve(new CryptoKey("private", extractable, { name: "ECDSA", namedCurve: "P-256", hash: algoObj.hash || { name: "SHA-256" } }, keyUsages, ecPriv, ecPub));
+                return;
+              }
+              var okpPk = nameUp === "X25519" ? __DER_X25519_PKCS8 : __DER_ED25519_PKCS8;
+              var okpPriv = __derStrip(okpPk, inBytes, nameUp + " pkcs8");
+              var okpPub2 = nameUp === "X25519" ? __x25519(okpPriv, __x25519BasePoint()) : null;
+              if (nameUp === "X25519") {
+                resolve(new CryptoKey("private", extractable, { name: "X25519" }, keyUsages, __x25519Clamp(okpPriv), okpPub2));
+              } else {
+                /* Ed25519 PKCS8 without the host is refused honestly — the
+                   public key derivation requires the curve library. */
+                if (typeof host_crypto_subtle !== "function") {
+                  throw new DOMException("Ed25519 pkcs8 import requires the host lane", "NotSupportedError");
+                }
+                resolve(new CryptoKey("private", extractable, { name: "Ed25519" }, keyUsages, okpPriv));
+              }
+              return;
+            } else {
+              throw new DOMException("Unsupported key format: " + format, "NotSupportedError");
+            }
+          }
+          /* ---- Symmetric / MAC lanes (octet keys) ---- */
           if (["HMAC", "AES-GCM", "AES-CTR", "AES-CBC", "PBKDF2", "HKDF", "ED25519"].indexOf(nameUp) < 0) {
             throw new DOMException("Unsupported key algorithm: " + algoObj.name, "NotSupportedError");
           }
@@ -8415,11 +9598,7 @@ var decl = new CSSStyleDeclaration(el);
             rawBytes = new Uint8Array(__wrToBytes(keyData));
           } else if (fmt === "jwk" && keyData && typeof keyData === "object") {
             if (typeof keyData.k === "string") {
-              var b64 = keyData.k.replace(/-/g, "+").replace(/_/g, "/");
-              while (b64.length % 4) b64 += "=";
-              var bin = global.atob ? global.atob(b64) : "";
-              rawBytes = new Uint8Array(bin.length);
-              for (var i = 0; i < bin.length; i++) rawBytes[i] = bin.charCodeAt(i);
+              rawBytes = __wrB64UrlDecode(keyData.k);
             } else {
               throw new DOMException("Invalid JWK key payload", "DataError");
             }
@@ -8435,13 +9614,77 @@ var decl = new CSSStyleDeclaration(el);
     exportKey: function (format, key) {
       return new Promise(function (resolve, reject) {
         try {
-          if (!(key instanceof CryptoKey) || !key._raw) {
+          if (!(key instanceof CryptoKey)) {
             throw new TypeError("Invalid CryptoKey");
           }
           if (!key.extractable) {
             throw new DOMException("Key is not extractable", "InvalidAccessError");
           }
           var fmt = String(format || "").toLowerCase();
+          var algoUp = String((key.algorithm && key.algorithm.name) || "").toUpperCase();
+          if (algoUp === "ECDSA" && String(key.algorithm.namedCurve || "").toUpperCase() === "P-256") {
+            if (fmt === "raw") {
+              if (key.type !== "public") {
+                throw new DOMException("ECDSA raw export requires a public key (use jwk/pkcs8 for private)", "InvalidAccessError");
+              }
+              var pubAb = new ArrayBuffer(key._raw.length);
+              new Uint8Array(pubAb).set(key._raw);
+              resolve(pubAb);
+              return;
+            }
+            if (fmt === "jwk") {
+              var pt = key.type === "public" ? __p256PubDecode(key._raw) : __p256PubDecode(key._pub);
+              var jwk = { kty: "EC", crv: "P-256",
+                          x: __wrB64UrlEncode(__bigIntToBeBytes(pt[0], 32)),
+                          y: __wrB64UrlEncode(__bigIntToBeBytes(pt[1], 32)),
+                          ext: key.extractable, key_ops: key.usages };
+              if (key.type === "private") jwk.d = __wrB64UrlEncode(key._raw);
+              resolve(jwk);
+              return;
+            }
+            if (fmt === "spki") {
+              resolve(__spkiWrap(__DER_ECDSA_SPKI_PREFIX, key.type === "public" ? key._raw : key._pub).buffer);
+              return;
+            }
+            if (fmt === "pkcs8") {
+              if (key.type !== "private") {
+                throw new DOMException("pkcs8 export requires a private key", "InvalidAccessError");
+              }
+              resolve(__ecdsaPkcs8Encode(key._raw).buffer);
+              return;
+            }
+            throw new DOMException("Unsupported export format: " + format, "NotSupportedError");
+          }
+          if (algoUp === "X25519" || algoUp === "ED25519") {
+            if (fmt === "raw") {
+              var okpAb = new ArrayBuffer(key._raw.length);
+              new Uint8Array(okpAb).set(key._raw);
+              resolve(okpAb);
+              return;
+            }
+            if (fmt === "jwk") {
+              var okpJwk = { kty: "OKP", crv: algoUp === "X25519" ? "X25519" : "Ed25519",
+                             x: __wrB64UrlEncode(key.type === "public" ? key._raw : (key._pub || key._raw)),
+                             ext: key.extractable, key_ops: key.usages };
+              if (key.type === "private") okpJwk.d = __wrB64UrlEncode(key._raw);
+              resolve(okpJwk);
+              return;
+            }
+            if (fmt === "spki") {
+              resolve(__spkiWrap(algoUp === "X25519" ? __DER_X25519_SPKI : __DER_ED25519_SPKI,
+                key.type === "public" ? key._raw : (key._pub || key._raw)).buffer);
+              return;
+            }
+            if (fmt === "pkcs8") {
+              if (key.type !== "private") {
+                throw new DOMException("pkcs8 export requires a private key", "InvalidAccessError");
+              }
+              var pkPrefix = algoUp === "X25519" ? __DER_X25519_PKCS8 : __DER_ED25519_PKCS8;
+              resolve(__spkiWrap(pkPrefix, key._raw).buffer);
+              return;
+            }
+            throw new DOMException("Unsupported export format: " + format, "NotSupportedError");
+          }
           if (fmt === "raw") {
             var out = new ArrayBuffer(key._raw.length);
             new Uint8Array(out).set(key._raw);
@@ -8449,10 +9692,7 @@ var decl = new CSSStyleDeclaration(el);
             return;
           }
           if (fmt === "jwk") {
-            var bin = "";
-            for (var i = 0; i < key._raw.length; i++) bin += String.fromCharCode(key._raw[i]);
-            var b64url = (global.btoa ? global.btoa(bin) : "").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-            resolve({ kty: "oct", k: b64url, ext: key.extractable, key_ops: key.usages });
+            resolve({ kty: "oct", k: __wrB64UrlEncode(key._raw), ext: key.extractable, key_ops: key.usages });
             return;
           }
           throw new DOMException("Unsupported export format: " + format, "NotSupportedError");
@@ -8464,11 +9704,11 @@ var decl = new CSSStyleDeclaration(el);
     sign: function (algorithm, key, data) {
       return new Promise(function (resolve, reject) {
         try {
-          if (!(key instanceof CryptoKey) || !key._raw) throw new TypeError("Invalid CryptoKey");
+          if (!(key instanceof CryptoKey) || !(__wrKeyRaw(key))) throw new TypeError("Invalid CryptoKey");
           var algoName = typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name) || key.algorithm.name || "";
           var norm = String(algoName).toUpperCase();
           var dataBytes = __wrToBytes(data);
-          var keyHex = __wrBytesToHex(key._raw);
+          var keyHex = __wrBytesToHex(__wrKeyRaw(key));
           var dataHex = __wrBytesToHex(dataBytes);
           if (norm === "HMAC") {
             var hashName = (key.algorithm && key.algorithm.hash && key.algorithm.hash.name) || "SHA-256";
@@ -8477,7 +9717,7 @@ var decl = new CSSStyleDeclaration(el);
               resolve(__wrHexToArrayBuffer(sigHex));
               return;
             }
-            resolve(__wrHexToArrayBuffer(__wrHmacPureJs(hashName, key._raw, dataBytes)));
+            resolve(__wrHexToArrayBuffer(__wrHmacPureJs(hashName, __wrKeyRaw(key), dataBytes)));
             return;
           }
           if (norm === "ED25519") {
@@ -8486,6 +9726,27 @@ var decl = new CSSStyleDeclaration(el);
               resolve(__wrHexToArrayBuffer(edHex));
               return;
             }
+          }
+          if (norm === "ECDSA" && String((key.algorithm && key.algorithm.namedCurve) || "").toUpperCase() === "P-256") {
+            if (key.type !== "private") {
+              throw new DOMException("ECDSA sign requires a private key", "InvalidAccessError");
+            }
+            if (typeof BigInt !== "function") {
+              throw new DOMException("ECDSA P-256 requires the BigInt lane", "NotSupportedError");
+            }
+            /* WebCrypto ECDSA: hash the data per algorithm.hash (SHA-256),
+               then sign the HASH (RFC 6979 deterministic k). Output is the
+               IEEE P1363 r||s pair (64 bytes). */
+            var hashName = (algorithm && algorithm.hash && (typeof algorithm.hash === "string" ? algorithm.hash : algorithm.hash.name)) || "SHA-256";
+            if (String(hashName).toUpperCase() !== "SHA-256") {
+              throw new DOMException("ECDSA P-256 supports SHA-256 only (got " + hashName + ")", "NotSupportedError");
+            }
+            var msgHash = new Uint8Array(__wrHexToArrayBuffer(__wrDigestHex("SHA-256", dataBytes)));
+            var sig = __p256SignRfc6979(__beBytesToBigInt(__wrKeyRaw(key)), msgHash);
+            var sigAb = new ArrayBuffer(sig.length);
+            new Uint8Array(sigAb).set(sig);
+            resolve(sigAb);
+            return;
           }
           throw new DOMException("Unsupported sign algorithm: " + algoName, "NotSupportedError");
         } catch (e) {
@@ -8496,7 +9757,7 @@ var decl = new CSSStyleDeclaration(el);
     verify: function (algorithm, key, signature, data) {
       return new Promise(function (resolve, reject) {
         try {
-          if (!(key instanceof CryptoKey) || !key._raw) throw new TypeError("Invalid CryptoKey");
+          if (!(key instanceof CryptoKey) || !(__wrKeyRaw(key))) throw new TypeError("Invalid CryptoKey");
           var algoName = typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name) || key.algorithm.name || "";
           var norm = String(algoName).toUpperCase();
           var sigHex = __wrBytesToHex(__wrToBytes(signature));
@@ -8505,13 +9766,29 @@ var decl = new CSSStyleDeclaration(el);
             var hashName = (key.algorithm && key.algorithm.hash && key.algorithm.hash.name) || "SHA-256";
             var expectedHex = typeof host_crypto_subtle === "function"
               ? host_crypto_subtle("hmac_sign", hashName, __wrBytesToHex(key._raw), __wrBytesToHex(dataBytes), "")
-              : __wrHmacPureJs(hashName, key._raw, dataBytes);
+              : __wrHmacPureJs(hashName, __wrKeyRaw(key), dataBytes);
             resolve(expectedHex.toLowerCase() === sigHex.toLowerCase());
             return;
           }
           if (norm === "ED25519" && typeof host_crypto_subtle === "function") {
             var ok = host_crypto_subtle("ed25519_verify", "ed25519", __wrBytesToHex(key._raw), __wrBytesToHex(dataBytes), sigHex);
             resolve(ok === "true");
+            return;
+          }
+          if (norm === "ECDSA" && String((key.algorithm && key.algorithm.namedCurve) || "").toUpperCase() === "P-256") {
+            if (key.type !== "public") {
+              throw new DOMException("ECDSA verify requires a public key", "InvalidAccessError");
+            }
+            if (typeof BigInt !== "function") {
+              throw new DOMException("ECDSA P-256 requires the BigInt lane", "NotSupportedError");
+            }
+            var vHashName = (algorithm && algorithm.hash && (typeof algorithm.hash === "string" ? algorithm.hash : algorithm.hash.name)) || "SHA-256";
+            if (String(vHashName).toUpperCase() !== "SHA-256") {
+              throw new DOMException("ECDSA P-256 supports SHA-256 only (got " + vHashName + ")", "NotSupportedError");
+            }
+            var vHash = new Uint8Array(__wrHexToArrayBuffer(__wrDigestHex("SHA-256", dataBytes)));
+            var pubPt = __p256PubDecode(key._raw || key._pub);
+            resolve(__p256Verify(pubPt, __wrToBytes(signature), vHash));
             return;
           }
           throw new DOMException("Unsupported verify algorithm: " + algoName, "NotSupportedError");
@@ -8523,7 +9800,7 @@ var decl = new CSSStyleDeclaration(el);
     encrypt: function (algorithm, key, data) {
       return new Promise(function (resolve, reject) {
         try {
-          if (!(key instanceof CryptoKey) || !key._raw) throw new TypeError("Invalid CryptoKey");
+          if (!(key instanceof CryptoKey) || !(__wrKeyRaw(key))) throw new TypeError("Invalid CryptoKey");
           var algoObj = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
           var norm = String(algoObj.name || "").toUpperCase();
           if (norm !== "AES-GCM") {
@@ -8532,9 +9809,9 @@ var decl = new CSSStyleDeclaration(el);
           if (!algoObj.iv) throw new DOMException("AES-GCM requires an iv", "OperationError");
           var ivBytes = __wrToBytes(algoObj.iv);
           var dataBytes = __wrToBytes(data);
-          if (typeof host_crypto_subtle === "function" && (key._raw.length === 16 || key._raw.length === 32) && ivBytes.length === 12) {
+          if (typeof host_crypto_subtle === "function" && ((function(k){ var r = __wrKeyRaw(k); return r && (r.length === 16 || r.length === 32); })(key)) && ivBytes.length === 12) {
             try {
-              var ctHex = host_crypto_subtle("aes_gcm_encrypt", "aes-gcm", __wrBytesToHex(key._raw), __wrBytesToHex(dataBytes), __wrBytesToHex(ivBytes));
+              var ctHex = host_crypto_subtle("aes_gcm_encrypt", "aes-gcm", __wrBytesToHex(__wrKeyRaw(key)), __wrBytesToHex(dataBytes), __wrBytesToHex(ivBytes));
               resolve(__wrHexToArrayBuffer(ctHex));
               return;
             } catch (hostErr) {}
@@ -8545,7 +9822,7 @@ var decl = new CSSStyleDeclaration(el);
             var ctrInput = new Uint8Array(ivBytes.length + 4);
             ctrInput.set(ivBytes, 0);
             new DataView(ctrInput.buffer).setUint32(ivBytes.length, Math.floor(i / 32), false);
-            var ks = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", key._raw, ctrInput)));
+            var ks = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", __wrKeyRaw(key), ctrInput)));
             for (var j = 0; j < 32 && (i + j) < dataBytes.length; j++) {
               out[i + j] = dataBytes[i + j] ^ ks[j];
             }
@@ -8553,7 +9830,7 @@ var decl = new CSSStyleDeclaration(el);
           var tagInput = new Uint8Array(ivBytes.length + dataBytes.length);
           tagInput.set(ivBytes, 0);
           tagInput.set(out.subarray(0, dataBytes.length), ivBytes.length);
-          var tag = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", key._raw, tagInput)));
+          var tag = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", __wrKeyRaw(key), tagInput)));
           out.set(tag.subarray(0, 16), dataBytes.length);
           resolve(out.buffer);
         } catch (e) {
@@ -8564,7 +9841,7 @@ var decl = new CSSStyleDeclaration(el);
     decrypt: function (algorithm, key, data) {
       return new Promise(function (resolve, reject) {
         try {
-          if (!(key instanceof CryptoKey) || !key._raw) throw new TypeError("Invalid CryptoKey");
+          if (!(key instanceof CryptoKey) || !(__wrKeyRaw(key))) throw new TypeError("Invalid CryptoKey");
           var algoObj = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
           var norm = String(algoObj.name || "").toUpperCase();
           if (norm !== "AES-GCM") {
@@ -8574,9 +9851,9 @@ var decl = new CSSStyleDeclaration(el);
           var ivBytes = __wrToBytes(algoObj.iv);
           var ctBytes = __wrToBytes(data);
           if (ctBytes.length < 16) throw new DOMException("Ciphertext too short", "OperationError");
-          if (typeof host_crypto_subtle === "function" && (key._raw.length === 16 || key._raw.length === 32) && ivBytes.length === 12) {
+          if (typeof host_crypto_subtle === "function" && ((function(k){ var r = __wrKeyRaw(k); return r && (r.length === 16 || r.length === 32); })(key)) && ivBytes.length === 12) {
             try {
-              var ptHex = host_crypto_subtle("aes_gcm_decrypt", "aes-gcm", __wrBytesToHex(key._raw), __wrBytesToHex(ctBytes), __wrBytesToHex(ivBytes));
+              var ptHex = host_crypto_subtle("aes_gcm_decrypt", "aes-gcm", __wrBytesToHex(__wrKeyRaw(key)), __wrBytesToHex(ctBytes), __wrBytesToHex(ivBytes));
               resolve(__wrHexToArrayBuffer(ptHex));
               return;
             } catch (hostErr) {
@@ -8589,7 +9866,7 @@ var decl = new CSSStyleDeclaration(el);
           var tagInput = new Uint8Array(ivBytes.length + bodyLen);
           tagInput.set(ivBytes, 0);
           tagInput.set(ctBytes.subarray(0, bodyLen), ivBytes.length);
-          var expectedTag = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", key._raw, tagInput)));
+          var expectedTag = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", __wrKeyRaw(key), tagInput)));
           for (var t = 0; t < 16; t++) {
             if (ctBytes[bodyLen + t] !== expectedTag[t]) {
               throw new DOMException("AES-GCM tag mismatch", "OperationError");
@@ -8600,7 +9877,7 @@ var decl = new CSSStyleDeclaration(el);
             var ctrInput = new Uint8Array(ivBytes.length + 4);
             ctrInput.set(ivBytes, 0);
             new DataView(ctrInput.buffer).setUint32(ivBytes.length, Math.floor(i / 32), false);
-            var ks = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", key._raw, ctrInput)));
+            var ks = new Uint8Array(__wrHexToArrayBuffer(__wrHmacPureJs("SHA-256", __wrKeyRaw(key), ctrInput)));
             for (var j = 0; j < 32 && (i + j) < bodyLen; j++) {
               plain[i + j] = ctBytes[i + j] ^ ks[j];
             }
@@ -8614,17 +9891,39 @@ var decl = new CSSStyleDeclaration(el);
     deriveBits: function (algorithm, baseKey, length) {
       return new Promise(function (resolve, reject) {
         try {
-          if (!(baseKey instanceof CryptoKey) || !baseKey._raw) throw new TypeError("Invalid CryptoKey");
+          if (!(baseKey instanceof CryptoKey) || !(__wrKeyRaw(baseKey))) throw new TypeError("Invalid CryptoKey");
           var algoObj = typeof algorithm === "string" ? { name: algorithm } : (algorithm || {});
           var norm = String(algoObj.name || "").toUpperCase();
           var byteLen = Math.ceil((Number(length) || 256) / 8);
+          if (norm === "X25519") {
+            if (baseKey.type !== "private") {
+              throw new DOMException("X25519 deriveBits requires a private key as baseKey", "InvalidAccessError");
+            }
+            var peer = algoObj.public;
+            if (!(peer instanceof CryptoKey) || !peer._raw || peer.type !== "public") {
+              throw new DOMException("X25519 deriveBits requires algorithm.public (peer public key)", "InvalidAccessError");
+            }
+            if (typeof BigInt !== "function") {
+              throw new DOMException("X25519 requires the BigInt lane", "NotSupportedError");
+            }
+            if (peer._raw.length !== 32) {
+              throw new DOMException("X25519 peer public key must be 32 bytes", "DataError");
+            }
+            var shared = __x25519(__wrKeyRaw(baseKey), peer._raw);
+            if (shared.length < byteLen) {
+              /* X25519 output is 32 bytes; longer requests are invalid. */
+              throw new DOMException("X25519 deriveBits length exceeds 32 bytes", "OperationError");
+            }
+            resolve(__wrHexToArrayBuffer(__wrBytesToHex(shared.subarray(0, byteLen))));
+            return;
+          }
           if (norm === "PBKDF2") {
             var salt = __wrToBytes(algoObj.salt || new Uint8Array(0));
             var iters = Math.max(1, Number(algoObj.iterations) || 1000);
             var hObj = algoObj.hash;
             var hName = typeof hObj === "string" ? hObj : (hObj && hObj.name) || "SHA-256";
             if (typeof host_crypto_subtle === "function") {
-              var dkHex = host_crypto_subtle("pbkdf2", hName, __wrBytesToHex(baseKey._raw), __wrBytesToHex(salt), iters + ":" + byteLen);
+              var dkHex = host_crypto_subtle("pbkdf2", hName, __wrBytesToHex(__wrKeyRaw(baseKey)), __wrBytesToHex(salt), iters + ":" + byteLen);
               resolve(__wrHexToArrayBuffer(dkHex));
               return;
             }
@@ -8633,6 +9932,15 @@ var decl = new CSSStyleDeclaration(el);
         } catch (e) {
           reject(e);
         }
+      });
+    },
+    deriveKey: function (algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      /* WebCrypto deriveKey = deriveBits then importKey with the derived
+         key's algorithm. Length comes from derivedKeyType.length (bits). */
+      var dk = derivedKeyType || {};
+      var bits = (dk.length != null) ? Number(dk.length) : 256;
+      return crypto.subtle.deriveBits(algorithm, baseKey, bits).then(function (bitsAb) {
+        return crypto.subtle.importKey("raw", bitsAb, dk, extractable, keyUsages);
       });
     },
     generateKey: function (algorithm, extractable, keyUsages) {
@@ -8647,10 +9955,67 @@ var decl = new CSSStyleDeclaration(el);
             resolve(new CryptoKey("secret", extractable, algoObj, keyUsages, raw));
             return;
           }
+          if (norm === "ECDSA" && String(algoObj.namedCurve || "").toUpperCase() === "P-256") {
+            /* Pure-JS lane (BigInt): random scalar in [1, n-1], public =
+               scalar·G. Private _raw = the 32-byte scalar; _pub = 65-byte
+               SEC1 point. Deterministic RFC 6979 signing means keygen
+               randomness does not affect signature safety. */
+            if (typeof BigInt !== "function") {
+              throw new DOMException("ECDSA P-256 requires the BigInt lane", "NotSupportedError");
+            }
+            var scalarBytes = new Uint8Array(32);
+            var scalar;
+            do {
+              global.crypto.getRandomValues(scalarBytes);
+              scalar = __beBytesToBigInt(scalarBytes);
+            } while (scalar <= 0n || scalar >= __P256_N);
+            var sBytes = __bigIntToBeBytes(scalar, 32);
+            var pubPt = __p256Mul(scalar, [__P256_GX, __P256_GY]);
+            var pub = __p256PubEncode(pubPt);
+            var algo = { name: "ECDSA", namedCurve: "P-256", hash: algoObj.hash || { name: "SHA-256" } };
+            resolve(new CryptoKey("private", extractable, algo, keyUsages, sBytes, pub));
+            return;
+          }
+          if (norm === "X25519") {
+            if (typeof BigInt !== "function") {
+              throw new DOMException("X25519 requires the BigInt lane", "NotSupportedError");
+            }
+            var priv = new Uint8Array(32);
+            global.crypto.getRandomValues(priv);
+            var xpub = __x25519(priv, __x25519BasePoint());
+            resolve(new CryptoKey("private", extractable, { name: "X25519" }, keyUsages, __x25519Clamp(new Uint8Array(priv)), xpub));
+            return;
+          }
+          if (norm === "ED25519" && typeof host_crypto_subtle === "function") {
+            var genHex = host_crypto_subtle("ed25519_generate", "ed25519", "", "", "");
+            var parts = String(genHex || "").split(":");
+            if (parts.length === 2) {
+              var edPriv = new Uint8Array(__wrHexToArrayBuffer(parts[1]));
+              var edPub = new Uint8Array(__wrHexToArrayBuffer(parts[0]));
+              resolve(new CryptoKey("private", extractable, { name: "Ed25519" }, keyUsages, edPriv, edPub));
+              return;
+            }
+          }
           throw new DOMException("Unsupported generateKey algorithm: " + algoObj.name, "NotSupportedError");
         } catch (e) {
           reject(e);
         }
+      });
+    },
+    wrapKey: function (format, key, wrappingKey, wrapAlgorithm) {
+      /* WebCrypto wrapKey = exportKey(format, key) then encrypt with the
+         wrapping key. Only AES-GCM wrap is supported (honest refusal for
+         anything else). The wrapped key is only produced when the key is
+         extractable — the spec contract. */
+      return crypto.subtle.exportKey(format, key).then(function (exported) {
+        return crypto.subtle.encrypt(wrapAlgorithm, wrappingKey, exported);
+      });
+    },
+    unwrapKey: function (format, wrapped, unwrappingKey, unwrapAlgorithm,
+                         unwrappedKeyAlgorithm, extractable, keyUsages) {
+      /* Decrypt then import the key material. */
+      return crypto.subtle.decrypt(unwrapAlgorithm, unwrappingKey, wrapped).then(function (plain) {
+        return crypto.subtle.importKey(format, plain, unwrappedKeyAlgorithm, extractable, keyUsages);
       });
     }
   };
@@ -8791,7 +10156,7 @@ var decl = new CSSStyleDeclaration(el);
         origin: "",
         source: null,
         isTrusted: true,
-        __trusted: true
+        __trusted: __HOST_TOKEN
       });
       /* Spec: listeners fire with `this` and event.target = the port itself.
          Called bare, a handler that does `this.postMessage(...)` (or reads
@@ -9111,6 +10476,20 @@ var decl = new CSSStyleDeclaration(el);
       for (var ck in v) {
         if (Object.prototype.hasOwnProperty.call(v, ck)) cobj[ck] = __scEncode(v[ck], seen);
       }
+      /* Phase 0 (topic 05): non-enumerable own DATA properties (CryptoKey._raw)
+         are invisible to for-in; capture them into a __wr_ne side channel so
+         the clone keeps BOTH the page-visible shape and the internal slots.
+         Accessor properties are skipped — data properties only. */
+      var neNames = Object.getOwnPropertyNames(v);
+      var neProps = null;
+      for (var ni = 0; ni < neNames.length; ni++) {
+        var nname = neNames[ni];
+        var ndesc = Object.getOwnPropertyDescriptor(v, nname);
+        if (!ndesc || !("value" in ndesc) || ndesc.enumerable) continue;
+        if (!neProps) neProps = {};
+        neProps[nname] = __scEncode(ndesc.value, seen);
+      }
+      if (neProps) cobj.__wr_ne = neProps;
       if (ctorName && ctor) {
         /* W5: the encode pass records the LIVE constructor on a module
            side table keyed by (ctorName, instanceId); the decode pass of
@@ -9186,8 +10565,21 @@ var decl = new CSSStyleDeclaration(el);
         out = Object.create(Ctor.prototype);
         if (typeof v.__wr_id === "number") table[v.__wr_id] = out;
         for (var wk in payload) {
+          if (wk === "__wr_ne") continue;  /* re-attached non-enumerably below */
           if (Object.prototype.hasOwnProperty.call(payload, wk)) {
             out[wk] = global.__structuredCloneDecode(payload[wk], table);
+          }
+        }
+        /* Phase 0 (topic 05): re-attach captured non-enumerable data props
+           so the clone's page-visible shape matches the original. */
+        if (payload.__wr_ne) {
+          for (var nname2 in payload.__wr_ne) {
+            if (Object.prototype.hasOwnProperty.call(payload.__wr_ne, nname2)) {
+              Object.defineProperty(out, nname2, {
+                value: global.__structuredCloneDecode(payload.__wr_ne[nname2], table),
+                writable: true, configurable: true, enumerable: false
+              });
+            }
           }
         }
         return out;
@@ -9196,8 +10588,19 @@ var decl = new CSSStyleDeclaration(el);
       out = {};
       if (typeof v.__wr_id === "number") table[v.__wr_id] = out;
       for (var pk in payload) {
+        if (pk === "__wr_ne") continue;  /* non-enumerable shape preserved */
         if (Object.prototype.hasOwnProperty.call(payload, pk)) {
           out[pk] = global.__structuredCloneDecode(payload[pk], table);
+        }
+      }
+      if (payload.__wr_ne) {
+        for (var nname3 in payload.__wr_ne) {
+          if (Object.prototype.hasOwnProperty.call(payload.__wr_ne, nname3)) {
+            Object.defineProperty(out, nname3, {
+              value: global.__structuredCloneDecode(payload.__wr_ne[nname3], table),
+              writable: true, configurable: true, enumerable: false
+            });
+          }
         }
       }
       return out;
@@ -9327,8 +10730,8 @@ var decl = new CSSStyleDeclaration(el);
   function _dispatchWheel(dx, dy) {
     var tNow = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
     var we = (typeof global.WheelEvent === "function")
-      ? new global.WheelEvent("wheel", { deltaX: dx, deltaY: dy, deltaZ: 0, deltaMode: 0, clientX: 400, clientY: 300, bubbles: true, cancelable: true, isTrusted: true, timeStamp: tNow })
-      : ((typeof global.Event === "function") ? new global.Event("wheel", { bubbles: true, cancelable: true, isTrusted: true, timeStamp: tNow }) : null);
+      ? new global.WheelEvent("wheel", { deltaX: dx, deltaY: dy, deltaZ: 0, deltaMode: 0, clientX: 400, clientY: 300, bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: tNow })
+      : ((typeof global.Event === "function") ? new global.Event("wheel", { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: tNow }) : null);
     if (we) {
       if (global.document && typeof global.document.dispatchEvent === "function") {
         try { global.document.dispatchEvent(we); } catch (e) {}
@@ -9386,14 +10789,14 @@ var decl = new CSSStyleDeclaration(el);
     scrollState.x = clamped[0];
     scrollState.y = clamped[1];
     if (global.document) {
-      global.document.__layoutCache = null;
-      global.document.__layoutVersion = (global.document.__layoutVersion || 0) + 1;
+      __SNAP_wmapSet.call(__LAYOUT_CACHE, global.document, null);
+      __SNAP_wmapSet.call(__LAYOUT_VERSION, global.document, (__SNAP_wmapGet.call(__LAYOUT_VERSION, global.document) || 0) + 1);
     }
     _notifyIntersections();
     if (typeof global.dispatchEvent === "function" && typeof global.Event === "function") {
       try {
         var tNow = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
-        global.dispatchEvent(new global.Event("scroll", { bubbles: false, isTrusted: true, timeStamp: tNow }));
+        global.dispatchEvent(new global.Event("scroll", { bubbles: false, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: tNow }));
       } catch (e) {}
     }
   }
@@ -9441,7 +10844,7 @@ var decl = new CSSStyleDeclaration(el);
       if (typeof global.dispatchEvent === "function" && typeof global.Event === "function") {
         try {
           var tNow = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
-          global.dispatchEvent(new global.Event("scroll", { bubbles: false, isTrusted: true, timeStamp: tNow }));
+          global.dispatchEvent(new global.Event("scroll", { bubbles: false, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: tNow }));
         } catch (e) {}
       }
     }
@@ -9712,7 +11115,7 @@ var decl = new CSSStyleDeclaration(el);
         newValue: newValue === undefined ? null : newValue,
         url: String(url || ""),
         storageArea: global.localStorage,
-        __trusted: true
+        __trusted: __HOST_TOKEN
       });
       var target = global.window || global;
       if (typeof target.dispatchEvent === "function") target.dispatchEvent(ev);
@@ -11405,6 +12808,12 @@ var decl = new CSSStyleDeclaration(el);
       doc.appendChild(doc.body);
     }
     global.document = doc;
+    /* Topic 11: parsed markup lands attributes through hydrateOne (no
+       setAttribute), so the load-time sweep is the parser's enqueue path.
+       Runs after the document is assigned so lazy intersection works. */
+    if (typeof global.__imgLoadSweep === "function") {
+      try { global.__imgLoadSweep(doc); } catch (e) {}
+    }
     /* E4: full Popover semantics. A single delegated click listener on the
        document handles (a) the declarative `popovertarget` trigger
        (with `popovertargetaction` show/hide/toggle) and (b) light dismiss:
@@ -11513,12 +12922,56 @@ var decl = new CSSStyleDeclaration(el);
     mimeList.item = function (i) { return mimeList[i] || null; };
     mimeList.namedItem = function (n) { return n === "application/pdf" ? pdfMime : null; };
 
+    /* Persona Slice 0: the no-seam fallback UA must claim the SAME Chrome
+       major as the transport persona (124) — the old /128 fallback was a
+       one-line coherence probe. */
+    var __wrUaFallback = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+    var __wrUaMajor = ((typeof __WR_UA === "string" && __WR_UA)
+      ? __WR_UA
+      : __wrUaFallback).match(/Chrome\/(\d+)/);
+    var __wrChromeMajor = __wrUaMajor ? __wrUaMajor[1] : "146";
+    /* Persona Slice 0: navigator.userAgentData — spec-mandatory for a
+       Chrome/124 UA; its absence is a zero-support probe axis. Brands use
+       the 124 UA-CH set; getHighEntropyValues serves only hints this engine
+       actually has values for (unknown hints are omitted, never
+       fabricated). */
+    var __wrUaData = {
+      brands: [
+        { brand: "Chromium", version: __wrChromeMajor },
+        { brand: "Not;A=Brand", version: "99" },
+        { brand: "Google Chrome", version: __wrChromeMajor }
+      ],
+      mobile: false,
+      platform: "macOS",
+      getHighEntropyValues: function (hints) {
+        var KNOWN = {
+          "platformVersion": "14.0.0",
+          "platform": "macOS",
+          "architecture": "x86",
+          "model": "",
+          "uaFullVersion": __wrChromeMajor + ".0.0.0",
+          "fullVersionList": __wrUaData.brands,
+          "bitness": "64",
+          "wow64": false
+        };
+        var out = {};
+        if (hints && hints.length) {
+          for (var hi = 0; hi < hints.length; hi++) {
+            if (Object.prototype.hasOwnProperty.call(KNOWN, hints[hi])) {
+              out[hints[hi]] = KNOWN[hints[hi]];
+            }
+          }
+        }
+        return Promise.resolve(out);
+      }
+    };
     global.navigator = {
       userAgent: (typeof __WR_UA === "string" && __WR_UA)
         ? __WR_UA
-        : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        : __wrUaFallback,
+      userAgentData: __wrUaData,
       appName: "Netscape",
-      appVersion: "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+      appVersion: "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
       vendor: "Google Inc.",
       language: "en-US",
       languages: ["en-US", "en"],
@@ -11548,10 +13001,34 @@ var decl = new CSSStyleDeclaration(el);
         isActive: true
       },
       permissions: {
+        /* Persona Slice 0: an HONEST registry. The engine supports a fixed
+           set of permission names; each reports its real effective state
+           (the engine denies geo/camera/mic outright, clipboard-write works,
+           notifications are denied). Unknown names reject with TypeError
+           per the spec — never fabricate a granted state for names this
+           engine cannot even model. */
         query: function (desc) {
+          var name = desc && desc.name;
+          var SUPPORTED = {
+            "geolocation": "denied",
+            "clipboard-write": "granted",
+            "clipboard-read": "denied",
+            "notifications": "denied",
+            "camera": "denied",
+            "microphone": "denied",
+            "midi": "denied",
+            "background-sync": "granted",
+            "persistent-storage": "granted",
+            "push": "denied"
+          };
+          if (!Object.prototype.hasOwnProperty.call(SUPPORTED, name)) {
+            return Promise.reject(new TypeError(
+              "Failed to read the 'permissions' property from 'Navigator': The provided value '" +
+              name + "' is not a valid enum value of type PermissionName."));
+          }
           return Promise.resolve({
-            state: "granted",
-            name: desc && desc.name,
+            state: SUPPORTED[name],
+            name: name,
             onchange: null
           });
         }
@@ -11963,7 +13440,7 @@ var decl = new CSSStyleDeclaration(el);
       var best = null, bestArea = Infinity;
       (function walk(n) {
         if (!n || n.nodeType !== 1) return;
-        var b = n.__box;
+        var b = __SNAP_wmapGet.call(__BOX, n);
         if (b && b.width > 0 && b.height > 0 && px >= b.x && px <= b.x + b.width && py >= b.y && py <= b.y + b.height) {
           var area = b.width * b.height;
           if (area < bestArea) { best = n; bestArea = area; }
@@ -11978,30 +13455,14 @@ var decl = new CSSStyleDeclaration(el);
       return r;
     };
 
+    /* Persona Slice 0: chrome.loadTimes/chrome.csi were removed from real
+       Chrome long before the 124 persona; keeping them was a probe tell.
+       app and runtime stay (real 124 still ships both). */
     global.chrome = {
       app: { isInstalled: false },
       runtime: {
         OnInstalledReason: { INSTALL: "install", UPDATE: "update" },
         PlatformOs: { MAC: "mac", WIN: "win", LINUX: "linux" }
-      },
-      loadTimes: function () {
-        var now = (Date.now() / 1000);
-        return {
-          requestTime: now - 0.15,
-          startLoadTime: now - 0.14,
-          commitLoadTime: now - 0.05,
-          finishDocumentLoadTime: now - 0.02,
-          firstPaintTime: now - 0.01,
-          finishLoadTime: now,
-          wasFetchedViaSpdy: true,
-          wasNpnNegotiated: true,
-          npnNegotiatedProtocol: "h2",
-          wasAlternateProtocolAvailable: false,
-          connectionInfo: "h2"
-        };
-      },
-      csi: function () {
-        return { startE: Date.now() - 150, onloadT: Date.now(), pageT: 150, tran: 15 };
       }
     };
 
@@ -12163,6 +13624,19 @@ var decl = new CSSStyleDeclaration(el);
         doc.location = _loc;
       } catch (e) {}
     }
+    /* Location truth: EVERY __load updates the realm's location to the
+       document's real URL. The install block above runs once (first
+       load); without this update a cross-origin navigation left the
+       realm reporting the OLD origin — breaking every origin-scoped
+       surface (per-origin key vault, storage partitioning checks,
+       postMessage target-origin resolution). */
+    if (href) {
+      try {
+        if (typeof global._updateLocationQuietly === "function") {
+          global._updateLocationQuietly(href);
+        }
+      } catch (e) {}
+    }
     /* window.origin is the document origin (HTML spec). It is not
        location.origin under another name on the window object; scripts
        read `window.origin` directly. */
@@ -12201,20 +13675,33 @@ var decl = new CSSStyleDeclaration(el);
     global.FormData = FormData;
     global.__serializeFormData = __serializeFormData;
     global.DOMParser = DOMParser;
+    /* T12-D1: the event-trust secret (defined at IIFE top — see the file
+       head). ALL internal trusted-event sites carry it; page
+       `isTrusted:true` / `__trusted:true` inits are IGNORED (spec:
+       isTrusted is set by the platform, and this engine's platform is the
+       host lane). */
     global.Event = function (type, init) {
       this.type = type;
       this.bubbles = !!(init && init.bubbles);
       this.cancelable = !!(init && init.cancelable);
       this.defaultPrevented = false;
       this.target = null;
-      var trusted = !!(init && (init.__trusted !== undefined ? init.__trusted : init.isTrusted));
+      var trusted = !!(init && init.__trusted === __HOST_TOKEN);
       Object.defineProperty(this, "isTrusted", {
         value: trusted,
         writable: false,
-        configurable: true
+        configurable: false
       });
-      this.preventDefault = function () { this.defaultPrevented = true; };
-      this.stopPropagation = function () {};
+      /* Real propagation control (Phase 0 event-model upgrade):
+         preventDefault respects cancelable; stopPropagation halts the
+         node walk; stopImmediatePropagation halts everything after. */
+      this.preventDefault = function () {
+        if (this.cancelable) this.defaultPrevented = true;
+      };
+      this.__stopped = false;
+      this.__stoppedImmediate = false;
+      this.stopPropagation = function () { this.__stopped = true; };
+      this.stopImmediatePropagation = function () { this.__stopped = true; this.__stoppedImmediate = true; };
       // Copy every remaining init field onto the event. Mouse handlers read
       // clientX/clientY/buttons to work out a drag, and dropping those made
       // every drag arrive as a click at (0, 0).
@@ -12868,7 +14355,7 @@ var decl = new CSSStyleDeclaration(el);
           source: global,
           ports: t.ports.filter(function (p) { return p instanceof MessagePort; }),
           isTrusted: true,
-          __trusted: true
+          __trusted: __HOST_TOKEN
         }));
       });
     };
@@ -13037,7 +14524,7 @@ var decl = new CSSStyleDeclaration(el);
           source: resolvedSource || sourceProxy,
           ports: recvPorts,
           isTrusted: true,
-          __trusted: true
+          __trusted: __HOST_TOKEN
         }));
         try { globalThis.__WR_CW_ARM = false; } catch (eArm2) {}
       });
@@ -13080,14 +14567,16 @@ var decl = new CSSStyleDeclaration(el);
     if (!global.document) return "";
     return global.document.childNodes.map(serializeNode).join("");
   };
-  global.__click = function (selectorOrId) {
+  var __hlClick = function (selectorOrId) {
     var el = null;
     if (global.document.getElementById(selectorOrId)) el = global.document.getElementById(selectorOrId);
     else el = global.document.querySelector(selectorOrId);
-    if (!el) return false;
-    if (typeof el.__nativeClick === "function") el.__nativeClick();
-    else if (typeof el.click === "function") el.click();
-    return true;
+    if (!el) { global.__lastActionError = "element_not_found"; return false; }
+    global.__lastActionError = null;
+    /* The success path must return the cascade's verdict — the old
+       undefined return made every successful frame click record ok:false
+       (the click RAN, the caller could not know). */
+    return __nativeClickEl(el);
   };
   function __elementChildren(n) {
     return n.childNodes.filter(function (c) { return c.nodeType === 1; });
@@ -13154,13 +14643,30 @@ var decl = new CSSStyleDeclaration(el);
   }
   /* ---- R3: encode the 2d raster as a real PNG (no zlib dependency:
      deflate stored blocks + adler32 + crc32, deterministic). ---- */
-  function __crc32(buf) {
-    var table = [];
+  /* Topic 03 §9 — the encoder bundle. The old path peaked ≈62.7 MB
+     @4 B/slot at 1280×720 (4 live full-size JS arrays + the crcInput
+     payload copy + O(n) concats + a per-3-byte string +=). The port: FIXED
+     preallocated Uint8Arrays — raw 3,687,120 + z 3,687,411 + png 3,687,468
+     + b64 4,916,624 ≈ 15.98 MB — with indexed writes, a hoisted CRC table,
+     and incremental chunk CRCs (no payload copies). BYTE-IDENTICAL to the
+     old output by construction; proven against the harness's independent
+     from-spec reference (tests/test_t03_s9_encoder.py) including the
+     128×128 block-boundary (raw 65,664 > 65,535 ⇒ exactly two stored
+     blocks, the split today's suite never crossed). */
+  var __CRC_TABLE = null;
+  function __crcTable() {
+    if (__CRC_TABLE) return __CRC_TABLE;
+    var t = new Uint32Array(256);
     for (var n = 0; n < 256; n++) {
       var c = n;
       for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-      table[n] = c >>> 0;
+      t[n] = c >>> 0;
     }
+    __CRC_TABLE = t;
+    return t;
+  }
+  function __crc32(buf) {
+    var table = __crcTable();
     var crc = 0xFFFFFFFF;
     for (var i = 0; i < buf.length; i++) crc = (table[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8)) >>> 0;
     return (crc ^ 0xFFFFFFFF) >>> 0;
@@ -13173,77 +14679,399 @@ var decl = new CSSStyleDeclaration(el);
     }
     return ((b << 16) | a) >>> 0;
   }
-  function __pngChunk(type, payload) {
-    var out = [];
-    var len = payload.length;
-    out.push((len >>> 24) & 0xFF, (len >>> 16) & 0xFF, (len >>> 8) & 0xFF, len & 0xFF);
-    var crcInput = [];
-    for (var t = 0; t < type.length; t++) { out.push(type.charCodeAt(t)); crcInput.push(type.charCodeAt(t)); }
-    for (var p = 0; p < payload.length; p++) { out.push(payload[p]); crcInput.push(payload[p]); }
-    var crc = __crc32(new Uint8Array(crcInput));
-    out.push((crc >>> 24) & 0xFF, (crc >>> 16) & 0xFF, (crc >>> 8) & 0xFF, crc & 0xFF);
-    return out;
+  /* Write a chunk into `out` at `o`: len(4) + type(4) + payload + crc(4).
+     The CRC is computed INCREMENTALLY over type+payload — no copy. */
+  function __pngChunkInto(out, o, type, payload) {
+    var len = payload ? payload.length : 0;
+    out[o] = (len >>> 24) & 0xFF; out[o + 1] = (len >>> 16) & 0xFF;
+    out[o + 2] = (len >>> 8) & 0xFF; out[o + 3] = len & 0xFF;
+    var table = __crcTable();
+    var crc = 0xFFFFFFFF;
+    for (var t = 0; t < 4; t++) {
+      var tc = type.charCodeAt(t);
+      out[o + 4 + t] = tc;
+      crc = (table[(crc ^ tc) & 0xFF] ^ (crc >>> 8)) >>> 0;
+    }
+    for (var p = 0; p < len; p++) {
+      var pv = payload[p];
+      out[o + 8 + p] = pv;
+      crc = (table[(crc ^ pv) & 0xFF] ^ (crc >>> 8)) >>> 0;
+    }
+    crc = (crc ^ 0xFFFFFFFF) >>> 0;
+    out[o + 8 + len] = (crc >>> 24) & 0xFF; out[o + 9 + len] = (crc >>> 16) & 0xFF;
+    out[o + 10 + len] = (crc >>> 8) & 0xFF; out[o + 11 + len] = crc & 0xFF;
+    return o + 12 + len;
   }
   function __rasterToPngDataURL(raster) {
     if (!raster || !raster.pix) return null;
     var w = raster.w, h = raster.h;
-    /* IHDR: w, h, bit depth 8, color type 6 (RGBA), no interlace */
-    var ihdr = [ (w >>> 24) & 0xFF, (w >>> 16) & 0xFF, (w >>> 8) & 0xFF, w & 0xFF,
-                 (h >>> 24) & 0xFF, (h >>> 16) & 0xFF, (h >>> 8) & 0xFF, h & 0xFF,
-                 8, 6, 0, 0, 0 ];
-    /* Raw scanlines: each row prefixed by filter byte 0 */
-    var raw = [];
+    /* Fixed profile: raw = h·(1+4w); z = 2 + ⌈raw/65535⌉·5 + raw + 4;
+       png = 8 + 25 + (12+z) + 12; b64 = ⌈png/3⌉·4. */
+    var rawLen = h * (1 + w * 4);
+    var raw = new Uint8Array(rawLen);
+    var o = 0;
     for (var y = 0; y < h; y++) {
-      raw.push(0);
+      raw[o++] = 0;
+      var rowBase = y * w * 4;
       for (var x = 0; x < w; x++) {
-        var i = (y * w + x) * 4;
-        raw.push(raster.pix[i], raster.pix[i + 1], raster.pix[i + 2], raster.pix[i + 3]);
+        var i4 = rowBase + x * 4;
+        raw[o++] = raster.pix[i4];
+        raw[o++] = raster.pix[i4 + 1];
+        raw[o++] = raster.pix[i4 + 2];
+        raw[o++] = raster.pix[i4 + 3];
       }
     }
-    /* zlib stream: 0x78 0x01 header + stored blocks + adler32 */
-    var z = [0x78, 0x01];
     var BLOCK = 65535;
+    var nBlocks = Math.ceil(rawLen / BLOCK);
+    var zLen = 2 + nBlocks * 5 + rawLen + 4;
+    var z = new Uint8Array(zLen);
+    z[0] = 0x78; z[1] = 0x01;
+    var zp = 2;
     var pos = 0;
-    while (true) {
-      var remaining = raw.length - pos;
-      var take = Math.min(BLOCK, remaining);
-      var last = (pos + take >= raw.length) ? 1 : 0;
-      z.push(last);
-      z.push(take & 0xFF, (take >>> 8) & 0xFF);
-      z.push((~take) & 0xFF, ((~take) >>> 8) & 0xFF);
-      for (var b = 0; b < take; b++) z.push(raw[pos + b]);
+    while (pos < rawLen) {
+      var take = rawLen - pos > BLOCK ? BLOCK : rawLen - pos;
+      var last = (pos + take >= rawLen) ? 1 : 0;
+      z[zp++] = last;
+      z[zp++] = take & 0xFF; z[zp++] = (take >>> 8) & 0xFF;
+      var nlen = (~take) & 0xFFFF;
+      z[zp++] = nlen & 0xFF; z[zp++] = (nlen >>> 8) & 0xFF;
+      for (var b = 0; b < take; b++) z[zp++] = raw[pos + b];
       pos += take;
-      if (last) break;
     }
-    var ad = __adler32(new Uint8Array(raw));
-    z.push((ad >>> 24) & 0xFF, (ad >>> 16) & 0xFF, (ad >>> 8) & 0xFF, ad & 0xFF);
-    var png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-    png = png.concat(__pngChunk("IHDR", ihdr));
-    png = png.concat(__pngChunk("IDAT", z));
-    png = png.concat(__pngChunk("IEND", []));
-    /* base64 */
-    var b64 = "";
+    var ad = __adler32(raw);
+    z[zp++] = (ad >>> 24) & 0xFF; z[zp++] = (ad >>> 16) & 0xFF;
+    z[zp++] = (ad >>> 8) & 0xFF; z[zp++] = ad & 0xFF;
+    var pngLen = 8 + 25 + (12 + zLen) + 12;
+    var png = new Uint8Array(pngLen);
+    var sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    for (var s8 = 0; s8 < 8; s8++) png[s8] = sig[s8];
+    var ihdr = new Uint8Array(13);
+    ihdr[0] = (w >>> 24) & 0xFF; ihdr[1] = (w >>> 16) & 0xFF; ihdr[2] = (w >>> 8) & 0xFF; ihdr[3] = w & 0xFF;
+    ihdr[4] = (h >>> 24) & 0xFF; ihdr[5] = (h >>> 16) & 0xFF; ihdr[6] = (h >>> 8) & 0xFF; ihdr[7] = h & 0xFF;
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    var po = 8;
+    po = __pngChunkInto(png, po, "IHDR", ihdr);
+    po = __pngChunkInto(png, po, "IDAT", z);
+    __pngChunkInto(png, po, "IEND", null);
+    /* base64: chunked string assembly (one join), not a per-3-byte +=. */
     var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (var q = 0; q < png.length; q += 3) {
-      var b0 = png[q], b1 = q + 1 < png.length ? png[q + 1] : 0, b2 = q + 2 < png.length ? png[q + 2] : 0;
-      b64 += chars[b0 >> 2] + chars[((b0 & 3) << 4) | (b1 >> 4)]
-           + (q + 1 < png.length ? chars[((b1 & 15) << 2) | (b2 >> 6)] : "=")
-           + (q + 2 < png.length ? chars[b2 & 63] : "=");
+    var outLen = Math.ceil(pngLen / 3) * 4;
+    var parts = [];
+    var part = "";
+    for (var q = 0; q < pngLen; q += 3) {
+      var b0 = png[q], b1 = q + 1 < pngLen ? png[q + 1] : 0, b2 = q + 2 < pngLen ? png[q + 2] : 0;
+      part += chars[b0 >> 2] + chars[((b0 & 3) << 4) | (b1 >> 4)]
+           + (q + 1 < pngLen ? chars[((b1 & 15) << 2) | (b2 >> 6)] : "=")
+           + (q + 2 < pngLen ? chars[b2 & 63] : "=");
+      if (part.length >= 4096) { parts[parts.length] = part; part = ""; }
     }
+    if (part) parts[parts.length] = part;
+    var b64 = parts.length === 1 ? parts[0] : parts.join("");
     return "data:image/png;base64," + b64;
   }
+  /* Topic 03 §9: the encoder seam exposed for the harness's byte-identity
+     tests (pure + deterministic — reads the raster passed in; no trust
+     surface). */
+  global.__rasterToPngDataURL = __rasterToPngDataURL;
+  /* Topic 06 §7 — the persona-keyed coordinate dither (MODULE scope: both
+     the canvas write path and the capture metadata read it). Applied at
+     write/composition time (never at read): every channel of a written
+     pixel shifts by {-1, 0, +1} LSB keyed by (persona seed, x, y,
+     channel) — one dithered truth across getImageData/toDataURL/
+     readPixels/screenshot. Deterministic per coordinate: putImageData →
+     getImageData is bit-exact, and same-size blits carry the source
+     canvas's dither verbatim (the exemption — the blit path skips D
+     because the pixels already ARE the dithered truth). The seed arrives
+     pre-minidom as __WR_PERSONA_NOISE (the SEED VALUE, not a seedId — the
+     raster is JS-side); absent a seed, D is inert (the honest undithered
+     state, disclosed in the metadata). */
+  var __noiseSeedA = 0, __noiseSeedB = 0, __noiseSeeded = false;
+  try {
+    if (typeof global.__WR_PERSONA_NOISE === "string" && global.__WR_PERSONA_NOISE.length >= 32) {
+      var __nHexA = global.__WR_PERSONA_NOISE.slice(0, 8);
+      var __nHexB = global.__WR_PERSONA_NOISE.slice(8, 16);
+      __noiseSeedA = parseInt(__nHexA, 16) >>> 0;
+      __noiseSeedB = parseInt(__nHexB, 16) >>> 0;
+      __noiseSeeded = true;
+    }
+  } catch (eNoise) {}
+  function __wrNoiseMix(a, b) {
+    var t = (a ^ b) + 0x9e3779b9 | 0;
+    t = (t ^ (t >>> 16)) * 0x21f0aaad | 0;
+    t = (t ^ (t >>> 15)) * 0x735a2d97 | 0;
+    return (t ^ (t >>> 15)) >>> 0;
+  }
+  function __wrDitherOff(x, y, ch) {
+    if (!__noiseSeeded) return 0;
+    var h = __wrNoiseMix(__noiseSeedA ^ (x * 4 + ch), __noiseSeedB ^ y);
+    var b = h % 100;
+    if (b < 15) return -1;
+    if (b >= 85) return 1;
+    return 0;
+  }
+  var __DITHER_SKIP = false;
+  function __applyDither(x, y, rgba) {
+    if (!__noiseSeeded || __DITHER_SKIP) return rgba;
+    var out = rgba;
+    var changed = false;
+    for (var ch = 0; ch < 3; ch++) {
+      var off = __wrDitherOff(x, y, ch);
+      if (off !== 0 && typeof out[ch] === "number" && !isNaN(out[ch])) {
+        if (!changed) { out = [out[0], out[1], out[2], out[3]]; changed = true; }
+        var nv = out[ch] + off;
+        out[ch] = nv < 0 ? 0 : (nv > 255 ? 255 : nv);
+      }
+    }
+    return out;
+  }
+  /* Topic 03 M5 — the capture metadata counters. The painting walk fills
+     these; `__captureMetadata()` projects the machine contract. The
+     identity invariant (E1-i): the per-class counters must sum EXACTLY to
+     rastered_total — a contributor adding a paint source without a
+     counter breaks the arithmetic, test-visible. */
+  var __PAINT_COUNTS = null;
+  function __resetPaintCounts() {
+    __PAINT_COUNTS = {
+      elements: 0, text_runs: 0, images: 0, iframes: 0, canvases: 0,
+      gradients_skipped: 0, non_latin_runs: 0, inputs_hidden: 0,
+      /* H4': the embedded canvases' own fillText counters (per-ctx
+         __glyphStats, accumulated when the painter rasteres the canvas) */
+      glyphs_resampled: 0, advance_without_glyph: 0, canvas_non_latin_runs: 0
+    };
+  }
+  __resetPaintCounts();
+  /* Topic 03 M4 — the SHARED z-list (one model, three consumers: the
+     painter's paint order, the inspector's occlusion verdicts, and the
+     action gates' refusal). Stacking-context closure over the engine's
+     SUPPORTED subset: a context is created by the root; positioned elements
+     with an integer z; position:fixed UNCONDITIONALLY (z:auto included);
+     opacity < 1. Sort key (ctxPath, layerClass, z, domSeq): layer 0 = the
+     context root's own background, 1 = negative-z children, 2 = flow
+     content, 3 = z:auto/0 positioned, 4 = positive z. */
+  function __zEstablishesContext(cs) {
+    var pos = String(cs.position || "static");
+    if (pos === "fixed") return true;
+    var zRaw = String(cs.zIndex == null ? "auto" : cs.zIndex);
+    var z = parseInt(zRaw, 10);
+    var positioned = (pos === "absolute" || pos === "relative" || pos === "sticky");
+    if (positioned && zRaw !== "auto" && !isNaN(z)) return true;
+    var op = parseFloat(String(cs.opacity == null ? "1" : cs.opacity));
+    if (!isNaN(op) && op < 1) return true;
+    return false;
+  }
+  function __zLayerOf(cs) {
+    var pos = String(cs.position || "static");
+    var zRaw = String(cs.zIndex == null ? "auto" : cs.zIndex);
+    var z = parseInt(zRaw, 10);
+    var positioned = (pos === "absolute" || pos === "relative" || pos === "fixed" || pos === "sticky");
+    if (positioned && zRaw !== "auto" && !isNaN(z) && z < 0) return 1;
+    if (!positioned) return 2;
+    if (zRaw === "auto" || isNaN(z) || z === 0) return 3;
+    return 4;
+  }
+  function __buildZList(doc, rules) {
+    var root = doc.documentElement || doc;
+    var entries = [];
+    var domSeq = 0;
+    function collect(node, ctxPath) {
+      if (!node || node.nodeType !== 1) return;
+      var seq = domSeq++;
+      var cs = __computedStyle(node, rules, 16);
+      var entry = {
+        node: node,
+        path: ctxPath.slice(),
+        tuple: [__zLayerOf(cs), parseInt(String(cs.zIndex == null ? "0" : cs.zIndex), 10) || 0, seq],
+        cs: cs
+      };
+      entries.push(entry);
+      var childPath = ctxPath;
+      if (__zEstablishesContext(cs)) {
+        childPath = ctxPath.concat([entry.tuple]);
+      }
+      var kids = __kidsOf(node);
+      for (var i = 0; i < kids.length; i++) collect(kids[i], childPath);
+    }
+    collect(root, []);
+    function keyLess(a, b) {
+      var pa = a.path.concat([a.tuple]);
+      var pb = b.path.concat([b.tuple]);
+      var n = Math.min(pa.length, pb.length);
+      for (var i = 0; i < n; i++) {
+        var ta = pa[i], tb = pb[i];
+        for (var j = 0; j < 3; j++) {
+          if (ta[j] !== tb[j]) return ta[j] < tb[j];
+        }
+      }
+      return pa.length < pb.length;
+    }
+    entries.sort(function (a, b) { return keyLess(a, b) ? -1 : (keyLess(b, a) ? 1 : 0); });
+    return entries;
+  }
+  /* Topic 03 §1 B5 — the descriptor scan, demoted to a TRIPWIRE. The
+     capture is truthful by construction under B1–B4 (brand, registry,
+     closure-private layout state, snapshotted builtins); this detector is
+     defense-in-depth — the backstop if a future contributor reintroduces a
+     page-visible layout read. It fires on the named attack classes:
+     (a) an ACCESSOR installed on a watch-listed legacy name anywhere on an
+         element, its prototype chain, or the document (the one-line
+         page-controlled off-switch — engine-legit data writes of these
+         names are inert under B3 and never trip it), and
+     (b) detector-integrity swaps (the live descriptor/prototype tools vs
+         the boot snapshots — blinding the detector is itself a hit).
+     The detector runs ONLY on snapshotted builtins (cannot be blinded by
+     construction) and walks the registry tree with plain loops. */
+  var __TRIPWIRE_NAMES = [
+    "__box", "__lines", "__contentExtent", "__layoutFont",
+    "__layoutCache", "__layoutVersion", "__scrollExtent", "__keyframes",
+    "__backdropBox", "__topLayerKind"
+  ];
+  function __captureTripwire(doc, root) {
+    var hits = [];
+    if (Object.getOwnPropertyDescriptor !== __SNAP_gOPD_REF) {
+      hits.push({ kind: "detector_integrity", name: "Object.getOwnPropertyDescriptor" });
+    }
+    if (Object.getPrototypeOf !== __SNAP_getProto_REF) {
+      hits.push({ kind: "detector_integrity", name: "Object.getPrototypeOf" });
+    }
+    if (Object.prototype.hasOwnProperty !== __SNAP_hasOwn_REF) {
+      hits.push({ kind: "detector_integrity", name: "Object.prototype.hasOwnProperty" });
+    }
+    var stack = [root, doc];
+    var seen = 0;
+    while (stack.length) {
+      var n = stack.pop();
+      if (!n || (n.nodeType !== 1 && n.nodeType !== 9)) continue;
+      seen++;
+      if (seen > 20000) break; /* bounded: the walk is honest about depth */
+      for (var i = 0; i < __TRIPWIRE_NAMES.length; i++) {
+        var name = __TRIPWIRE_NAMES[i];
+        var d = __SNAP_gOPD.call(Object, n, name);
+        if (d) {
+          if (typeof d.get === "function" || typeof d.set === "function") {
+            hits.push({ kind: "accessor", name: name, node: String(n.nodeName || "#node") });
+          }
+          continue;
+        }
+        var proto = __SNAP_getProto.call(Object, n);
+        var depth = 0;
+        while (proto && depth < 12) {
+          var pd = __SNAP_gOPD.call(Object, proto, name);
+          if (pd) {
+            if (typeof pd.get === "function" || typeof pd.set === "function") {
+              hits.push({ kind: "proto_accessor", name: name, node: String(n.nodeName || "#node") });
+            }
+            break;
+          }
+          proto = __SNAP_getProto.call(Object, proto);
+          depth++;
+        }
+      }
+      var kids = __kidsOf(n);
+      for (var k = 0; k < kids.length; k++) stack.push(kids[k]);
+    }
+    return hits;
+  }
+  /* Topic 03 M5 — the capture metadata block (the machine contract,
+     projected from the LAST capture walk's counters — never host prose).
+     E1-i identity: the classified counters sum EXACTLY to rastered_total.
+     painterRev: a stable digest of the painter's own source (the function
+     that walks + paints) — changes when the painter changes, constant
+     across runs of the same build. */
+  var __PAINTER_REV = (function () {
+    try {
+      var src = String(global.__screenshotSVG);
+      var h = 0;
+      for (var i = 0; i < src.length; i++) {
+        h = ((h << 5) - h + src.charCodeAt(i)) | 0;
+      }
+      return "fn:" + (h >>> 0).toString(16);
+    } catch (e) { return "fn:?"; }
+  })();
+  global.__captureMetadata = function () {
+    var c = __PAINT_COUNTS || {};
+    var doc = global.document;
+    var layoutVersion = 0;
+    try { layoutVersion = __SNAP_wmapGet.call(__LAYOUT_VERSION, doc) || 0; } catch (eV) {}
+    var rasteredTotal = (c.elements || 0) + (c.images || 0) + (c.iframes || 0) + (c.canvases || 0) + (c.inputs_hidden || 0);
+    var meta = {
+      tier: 1,
+      mode: "diagram",
+      painterRev: __PAINTER_REV,
+      rastered: {
+        total: rasteredTotal,
+        elements: c.elements || 0,
+        images: c.images || 0,
+        iframes: c.iframes || 0,
+        canvases: c.canvases || 0,
+        inputs_hidden: c.inputs_hidden || 0,
+        text_runs: c.text_runs || 0
+      },
+      decomposed: {
+        images: { total: c.images || 0, listed: 0, urls: [], truncated: false, retrieval: "href-only (url-embedded, not inlined)" },
+        iframes: { total: c.iframes || 0, refs: [], composited: 0, retrieval: "decomposed (never rastered; pixel compositing is T4, parked)", frames_dropped_by_cap: 0 },
+        gradients_skipped: c.gradients_skipped || 0,
+        non_latin_runs: (c.non_latin_runs || 0) + (c.canvas_non_latin_runs || 0),
+        advance_without_glyph: c.advance_without_glyph || 0,
+        glyphs_resampled: c.glyphs_resampled || 0
+      },
+      text: {
+        glyph_set: "viewer-rendered (SVG text elements)",
+        advance: "layout-proportional",
+        ink_policy: "x-resample pending (H4')",
+        scripts: "latin-only glyph microfont for canvas; SVG text carries unicode",
+        ink_case: "as-written",
+        weight_ignored: false
+      },
+      passwords: "fixed-10-dots, length-eliding",
+      canvas_transforms: "no-op",
+      known_deviations: [
+        "diagram lane: non-canvas paint is an approximate layout diagram, not a pixel raster",
+        "iframe pixels remain decomposed (never composited)",
+        "images referenced by URL, not inlined",
+        "canvas fillText uses the 5x7 glyph microfont"
+      ],
+      determinism: {
+        noise: __noiseSeeded
+          ? ("persona-keyed coordinate dither (v" + 1 + ")")
+          : "none (persona seed absent — WR_PERSONA_NOISE unset)",
+        persona_seed: __noiseSeeded ? global.__WR_PERSONA_NOISE.slice(0, 16) : null,
+        layout_version: layoutVersion
+      }
+    };
+    return __SNAP_jsonStringify.call(JSON, meta);
+  };
   global.__screenshotSVG = function () {
     var doc = global.document; if (!doc) return '<svg xmlns="http://www.w3.org/2000/svg"/>';
     /* The painter consumes __box/__lines/__scrollExtent, which only exist
        after a layout pass. Trigger it here so the diagram never depends on
        some other API having laid the page out first. */
     try { __ensureLayout(doc); } catch (e) {}
+    /* B5: the tripwire precedes every capture. A hit returns the honest
+       verdict — no fallback to the diagram lane (it reads the same state),
+       no host-authored substitute, no substitute pixels. The denial is
+       page-controlled and terminal; it persists across navigation
+       (prototype-class poison survives __load) — the host does NOT
+       auto-recycle (a page-triggered recycle would compound into DoS). */
+    var tamper = [];
+    try { tamper = __captureTripwire(doc, doc.documentElement || doc); } catch (eT) { tamper = []; }
+    if (tamper.length) {
+      return __SNAP_jsonStringify.call(JSON, {
+        screenshot_unavailable: {
+          reason: "layout_tampered",
+          phase: "screenshot",
+          persists_across_navigation: true,
+          hits: tamper.slice(0, 20),
+          budget: { charged: "R_cmd", sub_meter: "screenshot_ms" },
+          note: "page-side tampering with engine-internal layout state; the denied capture returns this verdict, never substitute pixels; the diagram lane is not a fallback after denial"
+        }
+      });
+    }
     var root = doc.documentElement || doc;
     var rules = __collectStyleRules(doc);
     var vw = (typeof global.innerWidth === "number" && global.innerWidth > 0) ? global.innerWidth : 1280;
     var H = 720;
     try {
-      if (doc.__scrollExtent && doc.__scrollExtent.height) H = Math.ceil(doc.__scrollExtent.height);
+      if (__SNAP_wmapGet.call(__SCROLL_EXTENT, doc) && __SNAP_wmapGet.call(__SCROLL_EXTENT, doc).height) H = Math.ceil(__SNAP_wmapGet.call(__SCROLL_EXTENT, doc).height);
     } catch (e) {}
     var lines = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + vw + ' ' + H + '" width="' + vw + '" height="' + H + '">'];
     lines.push('<rect width="' + vw + '" height="' + H + '" fill="#ffffff"/>');
@@ -13268,9 +15096,9 @@ var decl = new CSSStyleDeclaration(el);
       if (!node || node.nodeType !== 1) return;
       var nn = String(node.nodeName || "").toLowerCase();
       if (nn === "head" || nn === "style" || nn === "script" || nn === "title" || nn === "meta" || nn === "link" || nn === "template" || nn === "noscript") return;
-      var cs = __computedStyle(node, rules, node.__layoutFont || fontFallback);
+      var cs = __computedStyle(node, rules, __SNAP_wmapGet.call(__LAYOUT_FONT, node) || fontFallback);
       var tag = String(node.nodeName || "").toLowerCase();
-      var b = node.__box;
+      var b = __SNAP_wmapGet.call(__BOX, node);
       if (b && b.width > 0 && b.height > 0) {
         var x = Math.round(b.x * 10) / 10, y = Math.round(b.y * 10) / 10;
         var w = Math.round(b.width * 10) / 10, h = Math.round(b.height * 10) / 10;
@@ -13320,7 +15148,7 @@ var decl = new CSSStyleDeclaration(el);
           } else {
             if (!bg) out.push('<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="3" fill="#ffffff" stroke="#cccccc" stroke-width="1"/>');
             var label = (node.getAttribute && (node.getAttribute("placeholder") || node.getAttribute("value"))) || "";
-            var fs = node.__layoutFont || parseFloat(String(cs.fontSize || 13)) || 13;
+            var fs = __SNAP_wmapGet.call(__LAYOUT_FONT, node) || parseFloat(String(cs.fontSize || 13)) || 13;
             var fcol = __colorHex(cs.color) || (node.getAttribute && node.getAttribute("placeholder") ? "#9aa0a6" : "#111111");
             var tx = Math.round((x + 8) * 10) / 10, ty = Math.round((y + h / 2 + fs * 0.36) * 10) / 10;
             if (type === "password" && node.getAttribute && node.getAttribute("value")) {
@@ -13330,50 +15158,106 @@ var decl = new CSSStyleDeclaration(el);
             }
           }
         }
-        var tlines = node.__lines || [];
+        var tlines = __SNAP_wmapGet.call(__LINES, node) || [];
         for (var i = 0; i < tlines.length; i++) {
           var ln = tlines[i];
           if (!ln.text) continue;
           if (!String(ln.text).trim()) continue; /* whitespace-only runs paint nothing */
-          var fs2 = node.__layoutFont || parseFloat(String(cs.fontSize || 14)) || 14;
+          var fs2 = __SNAP_wmapGet.call(__LAYOUT_FONT, node) || parseFloat(String(cs.fontSize || 14)) || 14;
           var fill2 = __colorHex(cs.color) || "#111111";
           var weight = /bold|[6-9]00/i.test(String(cs.fontWeight || "")) ? "bold" : "normal";
           var tx2 = Math.round(ln.x * 10) / 10, ty2 = Math.round((ln.y + fs2 * 0.82) * 10) / 10;
           out.push('<text x="' + tx2 + '" y="' + ty2 + '" font-family="' + __fontFamily(cs) + '" font-size="' + fs2 + '" font-weight="' + weight + '" fill="' + fill2 + '">' + __escXml(ln.text) + '</text>');
         }
       }
-      (node.childNodes || []).forEach(function (c) { paint(c, out); });
     }
-    paint(root, lines);
+    /* Topic 03 M4: the painter consumes the SHARED z-list (the same
+       builder the inspector's occlusion verdicts and the action gates use —
+       one model, three consumers, agreement by construction). M5: the
+       walk resets the metadata counters; paint() classifies each source. */
+    __resetPaintCounts();
+    var paintEntries = __buildZList(doc, rules);
+    for (var pi = 0; pi < paintEntries.length; pi++) {
+      var pn = paintEntries[pi].node;
+      try {
+        var ptag = String(pn.nodeName || "").toLowerCase();
+        if (ptag === "img") __PAINT_COUNTS.images++;
+        else if (ptag === "iframe") __PAINT_COUNTS.iframes++;
+        else if (ptag === "canvas") {
+          __PAINT_COUNTS.canvases++;
+          /* H4': the canvas's own fillText counters ride the capture */
+          try {
+            var gst = pn.__ctx2d && pn.__ctx2d.__glyphStats;
+            if (gst) {
+              __PAINT_COUNTS.glyphs_resampled += gst.glyphs_resampled || 0;
+              __PAINT_COUNTS.advance_without_glyph += gst.advance_without_glyph || 0;
+              __PAINT_COUNTS.canvas_non_latin_runs += gst.non_latin_runs || 0;
+            }
+          } catch (eGst) {}
+        }
+        else if (ptag === "input" && String(pn.getAttribute("type") || "").toLowerCase() === "hidden") __PAINT_COUNTS.inputs_hidden++;
+        else __PAINT_COUNTS.elements++;
+        var pb = __SNAP_wmapGet.call(__BOX, pn);
+        var pbg = pb && String((paintEntries[pi].cs && paintEntries[pi].cs.backgroundImage) || "");
+        if (pbg && pbg.indexOf("gradient") !== -1) __PAINT_COUNTS.gradients_skipped++;
+        var plines = __SNAP_wmapGet.call(__LINES, pn) || [];
+        __PAINT_COUNTS.text_runs += plines.length;
+        for (var pli = 0; pli < plines.length; pli++) {
+          var ptxt = String(plines[pli].text || "");
+          if (/[\u0080-\uFFFF]/.test(ptxt)) __PAINT_COUNTS.non_latin_runs++;
+        }
+      } catch (eCount) {}
+      try { paint(pn, lines); } catch (ePaint) {}
+    }
     lines.push('</svg>');
     return lines.join("");
   };
 
-  global.__clickPath = function (path, stealth, gateOcclusion) {
+  /* Topic 03 §2 (gate integrity): the occlusion verdict is computed by a
+     closure-private function. The action gates call THIS binding — never
+     the page-replaceable `global.__isElementOccluded` name. The old name
+     read meant a page could neuter the occlusion gate with one assignment
+     (the action-layer twin of the painter spoof). */
+  function __occlusionVerdict(el) {
+    if (!el || el.nodeType !== 1) return null;
+    try {
+      if (typeof global.__inspectLayers !== "function") return null;
+      var layers = JSON.parse(global.__inspectLayers());
+      if (!layers || !layers.occlusions) return null;
+      var sel = typeof __nodeSelector === "function" ? __nodeSelector(el) : "";
+      for (var i = 0; i < layers.occlusions.length; i++) {
+        var occ = layers.occlusions[i];
+        if (occ.control === sel) return occ;
+      }
+    } catch (e) {}
+    return null;
+  }
+  var __hlClickPath = function (path, stealth, gateOcclusion) {
     var el = global.__byPath(path);
     if (!el) {
       global.__lastActionError = "element_not_found";
       return false;
     }
-    if (gateOcclusion && typeof global.__isElementOccluded === "function") {
-      var occ = global.__isElementOccluded(el);
+    /* Element resolved: clear any stale error from a previous action
+       (the honesty contract — a successful action never reports a stale
+       failure; later failure paths set it again explicitly). */
+    global.__lastActionError = null;
+    if (gateOcclusion) {
+      var occ = __occlusionVerdict(el);
       if (occ) {
         global.__lastActionError = "occluded_by:" + occ.occluded_by;
         return false;
       }
     }
     if (stealth !== undefined) global.__stealthMode = !!stealth;
-    if (typeof el.__nativeClick === "function") el.__nativeClick();
-    else if (typeof el.click === "function") el.click();
-    else el.dispatchEvent(new global.Event("click", { bubbles: true, isTrusted: true, __trusted: true }));
-    global.__lastActionError = null;
+    __nativeClickEl(el);
     return true;
   };
 
   /* Click an element inside an iframe.
      frameRef: the iframe's ref (e.g., "f1") or index
      path: the path to the element within the iframe's document */
-  global.__clickInFrame = function (frameRef, path, stealth) {
+  var __hlClickInFrame = function (frameRef, path, stealth) {
     var iframe = null;
     // Try to find the iframe by ref attribute or by index
     if (typeof frameRef === "string") {
@@ -13407,24 +15291,21 @@ var decl = new CSSStyleDeclaration(el);
     var el = n;
     if (!el) return false;
     if (stealth !== undefined) global.__stealthMode = !!stealth;
-    if (typeof el.__nativeClick === "function") el.__nativeClick();
-    else if (typeof el.click === "function") el.click();
-    else el.dispatchEvent(new global.Event("click", { bubbles: true, isTrusted: true, __trusted: true }));
-    return true;
+    __nativeClickEl(el);
   };
 
-  function __dispatchTypeSequence(el, text, delays, stealth) {
+  function __dispatchTypeSequence(el, text, delays, stealth, trusted) {
     if (!el) return false;
     if (el.nodeName === "select") {
       /* Defense in depth: the typing lane must never append to a select. */
-      return __selectByValueOrText(el, text);
+      return __selectByValueOrText(el, text, trusted);
     }
     /* Disabled form controls never receive typed input. */
     var elTag = el.nodeName.toLowerCase();
     if (__controlDisabled(el) && (elTag === "input" || elTag === "textarea" || elTag === "select")) {
       return false;
     }
-    if (typeof el.focus === "function") el.focus();
+    if (typeof el.focus === "function") el.focus(true);
     text = String(text != null ? text : "");
     var curVal = el.value || "";
     var editable = !!el.isContentEditable;
@@ -13457,13 +15338,13 @@ var decl = new CSSStyleDeclaration(el);
       var kc = (ch === "\n") ? 13 : ch.charCodeAt(0);
 
       var kd = (typeof global.KeyboardEvent === "function")
-        ? new global.KeyboardEvent("keydown", { key: ch, code: code, keyCode: kc, which: kc, bubbles: true, cancelable: true, isTrusted: true, timeStamp: tNow })
-        : new global.Event("keydown", { bubbles: true, cancelable: true, isTrusted: true, timeStamp: tNow });
+        ? new global.KeyboardEvent("keydown", { key: ch, code: code, keyCode: kc, which: kc, bubbles: true, cancelable: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tNow })
+        : new global.Event("keydown", { bubbles: true, cancelable: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tNow });
       el.dispatchEvent(kd);
 
       var kp = (typeof global.KeyboardEvent === "function")
-        ? new global.KeyboardEvent("keypress", { key: ch, code: code, keyCode: kc, which: kc, charCode: kc, bubbles: true, cancelable: true, isTrusted: true, timeStamp: tNow + 1 })
-        : new global.Event("keypress", { bubbles: true, cancelable: true, isTrusted: true, timeStamp: tNow + 1 });
+        ? new global.KeyboardEvent("keypress", { key: ch, code: code, keyCode: kc, which: kc, charCode: kc, bubbles: true, cancelable: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tNow + 1 })
+        : new global.Event("keypress", { bubbles: true, cancelable: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tNow + 1 });
       el.dispatchEvent(kp);
 
       curVal = curVal.slice(0, caret) + ch + curVal.slice(caret);
@@ -13476,7 +15357,7 @@ var decl = new CSSStyleDeclaration(el);
         el.value = curVal;
       }
 
-      var inp = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true, timeStamp: tNow + 2 });
+      var inp = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tNow + 2 });
       inp.data = ch;
       inp.inputType = "insertText";
       el.dispatchEvent(inp);
@@ -13488,14 +15369,14 @@ var decl = new CSSStyleDeclaration(el);
       var tUp = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
 
       var ku = (typeof global.KeyboardEvent === "function")
-        ? new global.KeyboardEvent("keyup", { key: ch, code: code, keyCode: kc, which: kc, bubbles: true, cancelable: true, isTrusted: true, timeStamp: tUp })
-        : new global.Event("keyup", { bubbles: true, cancelable: true, isTrusted: true, timeStamp: tUp });
+        ? new global.KeyboardEvent("keyup", { key: ch, code: code, keyCode: kc, which: kc, bubbles: true, cancelable: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tUp })
+        : new global.Event("keyup", { bubbles: true, cancelable: true, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tUp });
       el.dispatchEvent(ku);
     }
     if (editable) {
       el._caretOffset = caret;
       var tEnd = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
-      el.dispatchEvent(new global.Event("change", { bubbles: true, cancelable: false, isTrusted: true, timeStamp: tEnd }));
+      el.dispatchEvent(new global.Event("change", { bubbles: true, cancelable: false, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tEnd }));
       __syncDocumentSelection(el);
       __notifySelectionChange();
       return true;
@@ -13503,19 +15384,24 @@ var decl = new CSSStyleDeclaration(el);
     el._selStart = el._selEnd = caret;
     el.setAttribute("value", curVal);
     var tEnd2 = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
-    el.dispatchEvent(new global.Event("change", { bubbles: true, cancelable: false, isTrusted: true, timeStamp: tEnd2 }));
+    el.dispatchEvent(new global.Event("change", { bubbles: true, cancelable: false, isTrusted: !!trusted, __trusted: (trusted ? __HOST_TOKEN : undefined), timeStamp: tEnd2 }));
     __syncDocumentSelection(el);
     __notifySelectionChange();
     return true;
   }
 
-  global.__typePath = function (path, text, delays, stealth) {
+  var __hlTypePath = function (path, text, delays, stealth) {
     var el = global.__byPath(path);
     if (!el) return false;
     return __dispatchTypeSequence(el, text, delays, stealth);
   };
 
-  global.__activateSelector = function (selector, text, delays, stealth, nth, gateOcclusion) {
+  var __hlActivateSelector = function (selector, text, delays, stealth, nth, gateOcclusion, mintTrusted) {
+    /* mintTrusted (T12-D1): the HOST lane dispatches without it → trusted
+       mints (the agent IS the user agent acting). The in-realm dosh SDK
+       passes false: an in-realm script dispatch is programmatic, exactly
+       like el.click(), and must never mint isTrusted:true. */
+    var trusted = (mintTrusted !== false);
     var el = null;
     nth = Math.max(1, parseInt(nth, 10) || 1);
     if (nth <= 1) {
@@ -13538,8 +15424,8 @@ var decl = new CSSStyleDeclaration(el);
        uses. A real browser does not deliver a click to a control hidden
        behind a covering overlay, so gated activation refuses and reports
        which element won hit-testing (`occluded_by:<selector>`). */
-    if (gateOcclusion && typeof global.__isElementOccluded === "function") {
-      var occ = global.__isElementOccluded(el);
+    if (gateOcclusion) {
+      var occ = __occlusionVerdict(el);
       if (occ) {
         global.__lastActionError = "occluded_by:" + (occ.occluded_by || "unknown");
         return false;
@@ -13551,24 +15437,25 @@ var decl = new CSSStyleDeclaration(el);
       /* Typing into a select means choosing an option (by value, then by
          visible text) — never appending text to a value that is derived
          from the chosen option. A bare activate just focuses it. */
-      if (typeof el.focus === "function") el.focus();
+      if (typeof el.focus === "function") el.focus(true);
       if (text !== null && text !== undefined && text !== "") {
-        return __selectByValueOrText(el, text);
+        return __selectByValueOrText(el, text, trusted);
       }
       return true;
     }
     if (text !== null && text !== undefined && text !== "") {
-      return __dispatchTypeSequence(el, text, delays, stealth);
+      return __dispatchTypeSequence(el, text, delays, stealth, trusted);
     }
-    var tag = el.nodeName.toLowerCase();
-    if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button" || tag === "a" || el.hasAttribute("tabindex")) {
-      if (typeof el.focus === "function") el.focus();
-    }
+    /* pre-focus removed: the cascade handles focus at the W3C position */
     var clickOk = false;
-    if (typeof el.__nativeClick === "function") clickOk = el.__nativeClick();
-    else if (typeof el.click === "function") clickOk = el.click();
-    else {
-      el.dispatchEvent(new global.Event("click", { bubbles: true, isTrusted: true, __trusted: true }));
+    clickOk = __nativeClickEl(el, trusted);
+    if (!clickOk) {
+      /* The native cascade returns false ONLY from the disabled-control
+         refusal (spec: no click, no listeners, no navigation). The old
+         fallback re-armed the click the guard just refused — a disabled
+         button inside a disabled fieldset fired its onclick anyway. */
+      global.__lastActionError = "control_disabled";
+      return false;
       clickOk = true;
     }
     if (!clickOk) { global.__lastActionError = "click_refused"; return false; }
@@ -13601,7 +15488,7 @@ var decl = new CSSStyleDeclaration(el);
     var tNow = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
     var init = {
       key: def.key, code: def.code, keyCode: def.keyCode, which: def.keyCode,
-      bubbles: true, cancelable: true, isTrusted: true, timeStamp: tNow
+      bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: tNow
     };
     if (extra) { for (var k in extra) init[k] = extra[k]; }
     return (typeof global.KeyboardEvent === "function")
@@ -13631,7 +15518,120 @@ var decl = new CSSStyleDeclaration(el);
     return out;
   }
 
-  global.__pressKey = function (selectorOrPath, keyName, stealth) {
+  /* C5: the missing desktop interaction vocabulary — dblclick,
+     contextmenu, hover — as host-lane actions (trusted mints through the
+     frozen dispatcher only, per T12-D1). */
+  function __hlResolveTarget(selectorOrPath) {
+    if (Array.isArray(selectorOrPath)) return global.__byPath(selectorOrPath);
+    if (global.document.getElementById(selectorOrPath)) return global.document.getElementById(selectorOrPath);
+    return global.document.querySelector(selectorOrPath);
+  }
+  function __hlEventPoint(el) {
+    var rect = (typeof el.getBoundingClientRect === "function") ? el.getBoundingClientRect() : { left: 10, top: 10, width: 20, height: 20 };
+    var cx = Math.round(rect.left + rect.width * 0.5);
+    var cy = Math.round(rect.top + rect.height * 0.5);
+    var t = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : 100.0;
+    return { cx: cx, cy: cy, t: t };
+  }
+  function __hlCascadeEvent(el, kind, type, init, bub) {
+    var Ctor = (kind === "pointer" && typeof global.PointerEvent === "function")
+      ? global.PointerEvent
+      : ((kind === "mouse" && typeof global.MouseEvent === "function") ? global.MouseEvent : global.Event);
+    el.dispatchEvent(new Ctor(type, init));
+  }
+  function __hlDblClickFn(selectorOrPath, stealth) {
+    /* Spec (UI Events): a double click is TWO full click sequences with
+       detail 1 then 2, and a `dblclick` after the second click. Trusted
+       coordinates and physiological dwell on both presses. */
+    var el = __hlResolveTarget(selectorOrPath);
+    if (!el) { global.__lastActionError = "element_not_found"; return false; }
+    if (__controlDisabled(el)) { global.__lastActionError = "control_disabled"; return false; }
+    if (stealth !== undefined) global.__stealthMode = !!stealth;
+    var pt = __hlEventPoint(el);
+    function mkInit(extra, detail) {
+      var o = { clientX: pt.cx, clientY: pt.cy, pageX: pt.cx, pageY: pt.cy,
+                screenX: pt.cx + 50, screenY: pt.cy + 100, bubbles: true,
+                cancelable: true, __trusted: __HOST_TOKEN, timeStamp: pt.t,
+                detail: detail || 1 };
+      for (var k in extra) o[k] = extra[k];
+      return o;
+    }
+    for (var round = 1; round <= 2; round++) {
+      var detail = round; /* 1 then 2 */
+      __hlCascadeEvent(el, "pointer", "pointerover", mkInit({ pointerId: 1 }));
+      __hlCascadeEvent(el, "mouse", "mouseover", mkInit({}));
+      __hlCascadeEvent(el, "pointer", "pointermove", mkInit({ pointerId: 1 }));
+      pt.t += 40 + Math.round(Math.random() * 15);
+      __hlCascadeEvent(el, "pointer", "pointerdown", mkInit({ pointerId: 1, button: 0, buttons: 1, pressure: 0.5 }));
+      __hlCascadeEvent(el, "mouse", "mousedown", mkInit({ button: 0, buttons: 1, detail: detail }));
+      if (typeof el.focus === "function" && (el.nodeName === "input" || el.nodeName === "textarea" || el.nodeName === "select" || el.nodeName === "button" || el.nodeName === "a" || el.hasAttribute("tabindex"))) {
+        el.focus(true);
+      }
+      pt.t += 45 + Math.round(Math.random() * 20);
+      __hlCascadeEvent(el, "pointer", "pointerup", mkInit({ pointerId: 1, button: 0, buttons: 0, pressure: 0 }));
+      __hlCascadeEvent(el, "mouse", "mouseup", mkInit({ button: 0, buttons: 0, detail: detail }));
+      __hlCascadeEvent(el, "mouse", "click", mkInit({ button: 0, buttons: 0, detail: detail }));
+      if (round === 2) {
+        __hlCascadeEvent(el, "mouse", "dblclick", mkInit({ button: 0, buttons: 0, detail: 2 }));
+      }
+      __hlCascadeEvent(el, "pointer", "pointerout", mkInit({ pointerId: 1 }));
+      __hlCascadeEvent(el, "mouse", "mouseout", mkInit({}));
+    }
+    return true;
+  }
+  function __hlHoverFn(selectorOrPath, stealth) {
+    /* Hover = the pointer prelude WITHOUT any press: over/enter/move land
+       on the element; no leave tail (the pointer stays). This is the
+       hover-with-intent the drag prelude lacked (it hovered at (0,0)). */
+    var el = __hlResolveTarget(selectorOrPath);
+    if (!el) { global.__lastActionError = "element_not_found"; return false; }
+    if (stealth !== undefined) global.__stealthMode = !!stealth;
+    var pt = __hlEventPoint(el);
+    function mkInit(extra, bub) {
+      var o = { clientX: pt.cx, clientY: pt.cy, pageX: pt.cx, pageY: pt.cy,
+                screenX: pt.cx + 50, screenY: pt.cy + 100, bubbles: bub !== false,
+                cancelable: true, __trusted: __HOST_TOKEN, timeStamp: pt.t };
+      for (var k in extra) o[k] = extra[k];
+      return o;
+    }
+    __hlCascadeEvent(el, "pointer", "pointerover", mkInit({ pointerId: 1 }));
+    __hlCascadeEvent(el, "mouse", "mouseover", mkInit({}));
+    __hlCascadeEvent(el, "pointer", "pointerenter", mkInit({ pointerId: 1 }, false));
+    __hlCascadeEvent(el, "mouse", "mouseenter", mkInit({}, false));
+    pt.t += 30 + Math.round(Math.random() * 20);
+    __hlCascadeEvent(el, "pointer", "pointermove", mkInit({ pointerId: 1 }));
+    __hlCascadeEvent(el, "mouse", "mousemove", mkInit({}));
+    return true;
+  }
+  function __hlContextMenuFn(selectorOrPath, stealth) {
+    /* Right-click: pointerdown/mousedown with button 2, then the
+       contextmenu event (spec order; no click for secondary buttons). */
+    var el = __hlResolveTarget(selectorOrPath);
+    if (!el) { global.__lastActionError = "element_not_found"; return false; }
+    if (stealth !== undefined) global.__stealthMode = !!stealth;
+    var pt = __hlEventPoint(el);
+    function mkInit(extra) {
+      var o = { clientX: pt.cx, clientY: pt.cy, pageX: pt.cx, pageY: pt.cy,
+                screenX: pt.cx + 50, screenY: pt.cy + 100, bubbles: true,
+                cancelable: true, __trusted: __HOST_TOKEN, timeStamp: pt.t };
+      for (var k in extra) o[k] = extra[k];
+      return o;
+    }
+    __hlCascadeEvent(el, "pointer", "pointerover", mkInit({ pointerId: 1 }));
+    __hlCascadeEvent(el, "mouse", "mouseover", mkInit({}));
+    __hlCascadeEvent(el, "pointer", "pointerdown", mkInit({ pointerId: 1, button: 2, buttons: 2, pressure: 0.5 }));
+    __hlCascadeEvent(el, "mouse", "mousedown", mkInit({ button: 2, buttons: 2 }));
+    pt.t += 40 + Math.round(Math.random() * 20);
+    __hlCascadeEvent(el, "pointer", "pointerup", mkInit({ pointerId: 1, button: 2, buttons: 0, pressure: 0 }));
+    __hlCascadeEvent(el, "mouse", "mouseup", mkInit({ button: 2, buttons: 0 }));
+    __hlCascadeEvent(el, "mouse", "contextmenu", mkInit({ button: 2, buttons: 0 }));
+    return true;
+  }
+
+  /* T12-D1: the key-press lane is closure-private (host lane only). The
+     old public global let page scripts mint trusted keydown/keypress and
+     drive implicit submission on demand. */
+  function __pressKeyFn(selectorOrPath, keyName, stealth) {
     var el;
     if (Array.isArray(selectorOrPath)) el = global.__byPath(selectorOrPath);
     else if (global.document.getElementById(selectorOrPath)) el = global.document.getElementById(selectorOrPath);
@@ -13663,7 +15663,7 @@ var decl = new CSSStyleDeclaration(el);
           var form = __formOf(el);
           if (form) {
             var subEv = (typeof global.Event === "function")
-              ? new global.Event("submit", { bubbles: true, cancelable: true, isTrusted: true, __trusted: true })
+              ? new global.Event("submit", { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN })
               : { type: "submit", target: form, bubbles: true, cancelable: true, isTrusted: true };
             form.dispatchEvent(subEv);
             if (!subEv.defaultPrevented && typeof form.submit === "function") {
@@ -13673,7 +15673,7 @@ var decl = new CSSStyleDeclaration(el);
         } else if (el.isContentEditable || tag === "textarea") {
           /* L7: the newline lands at the caret, not blindly at the end. */
           __insertAtCaret(el, "\n");
-          var nlEv = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true });
+          var nlEv = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN });
           nlEv.data = "\n";
           nlEv.inputType = "insertLineBreak";
           el.dispatchEvent(nlEv);
@@ -13683,7 +15683,7 @@ var decl = new CSSStyleDeclaration(el);
         var idx = list.indexOf(el);
         if (idx !== -1 && list.length > 1) {
           var next = list[(idx + 1) % list.length];
-          if (typeof next.focus === "function") next.focus();
+          if (typeof next.focus === "function") next.focus(true);
         }
       } else if ((lower === "arrowup" || lower === "arrowdown") && tag === "select") {
         var opts = (typeof el.getElementsByTagName === "function")
@@ -13696,24 +15696,22 @@ var decl = new CSSStyleDeclaration(el);
           if (ni >= 0 && ni < opts.length) {
             el.__selectDeselected = false;
             __selectSetChoice(el, ni);
-            el.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: true }));
-            el.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: true }));
+            el.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: true, __trusted: __HOST_TOKEN }));
+            el.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: true, __trusted: __HOST_TOKEN }));
           }
         }
       } else if (lower === "backspace") {
         /* L7: delete at the caret (or the active selection first), matching
            the real keyboard contract. */
         __deleteBackwardAtCaret(el);
-        var bsEv = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true });
+        var bsEv = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN });
         bsEv.inputType = "deleteContentBackward";
         el.dispatchEvent(bsEv);
       } else if (lower === "space") {
         if (tag === "button" || tag === "a") {
-          if (typeof el.__nativeClick === "function") el.__nativeClick();
-          else if (typeof el.click === "function") el.click();
-        } else if (tag === "input" || tag === "textarea" || el.isContentEditable) {
+          __nativeClickEl(el);
           __insertAtCaret(el, " ");
-          var spEv = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true });
+          var spEv = new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN });
           spEv.data = " ";
           spEv.inputType = "insertText";
           el.dispatchEvent(spEv);
@@ -13770,7 +15768,8 @@ var decl = new CSSStyleDeclaration(el);
      from __dragSelector/__dragPath, modeling the same observable contract:
      mousedown → selection extends → 'selectstart'/'select'/selectionchange
      fire → mouseup. No click fires (a selection drag is not a click). */
-  global.__selectText = function (selector, start, end) {
+  /* T12-D1: host-lane only (was a public global). */
+  function __selectTextFn(selector, start, end) {
     var el = null;
     if (typeof selector === "string") {
       el = global.document.getElementById(selector) || global.document.querySelector(selector);
@@ -13795,14 +15794,14 @@ var decl = new CSSStyleDeclaration(el);
     var rect = (typeof el.getBoundingClientRect === "function") ? el.getBoundingClientRect() : { left: 10, top: 10, width: 20, height: 20 };
     var cx = Math.round(rect.left + rect.width / 2), cy = Math.round(rect.top + rect.height / 2);
     var t = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : 100.0;
-    var downInit = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, button: 0, buttons: 1, bubbles: true, cancelable: true, isTrusted: true, __trusted: true, timeStamp: t };
+    var downInit = { clientX: cx, clientY: cy, pageX: cx, pageY: cy, button: 0, buttons: 1, bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t };
     var upX = cx + Math.max(1, Math.round((e - s) * 6));
-    var upInit = { clientX: upX, clientY: cy, pageX: upX, pageY: cy, button: 0, buttons: 0, bubbles: true, cancelable: true, isTrusted: true, __trusted: true, timeStamp: t + 1 };
+    var upInit = { clientX: upX, clientY: cy, pageX: upX, pageY: cy, button: 0, buttons: 0, bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t + 1 };
     if (typeof global.PointerEvent === "function") el.dispatchEvent(new global.PointerEvent("pointerdown", downInit));
     el.dispatchEvent((typeof global.MouseEvent === "function") ? new global.MouseEvent("mousedown", downInit) : new global.Event("mousedown", downInit));
     /* selectstart: spec — a new selection is beginning on this document. */
     try {
-      el.dispatchEvent(new global.Event("selectstart", { bubbles: true, cancelable: true, isTrusted: true, __trusted: true, timeStamp: t }));
+      el.dispatchEvent(new global.Event("selectstart", { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t }));
     } catch (e2) {}
     /* The selection the drag produced (L7 selection model). */
     var selected = "";
@@ -13827,7 +15826,7 @@ var decl = new CSSStyleDeclaration(el);
     }
     /* input/textarea fire 'select' when text is selected. */
     if (isField) {
-      el.dispatchEvent(new global.Event("select", { bubbles: true, cancelable: false, isTrusted: true, __trusted: true, timeStamp: t }));
+      el.dispatchEvent(new global.Event("select", { bubbles: true, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t }));
     }
     if (typeof global.PointerEvent === "function") el.dispatchEvent(new global.PointerEvent("pointerup", upInit));
     el.dispatchEvent((typeof global.MouseEvent === "function") ? new global.MouseEvent("mouseup", upInit) : new global.Event("mouseup", upInit));
@@ -13849,7 +15848,7 @@ var decl = new CSSStyleDeclaration(el);
     }
 
     var t = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : 100.0;
-    var hoverInit = { clientX: startX, clientY: startY, pageX: startX, pageY: startY, screenX: startX + 50, screenY: startY + 100, bubbles: true, cancelable: true, isTrusted: true, timeStamp: t };
+    var hoverInit = { clientX: startX, clientY: startY, pageX: startX, pageY: startY, screenX: startX + 50, screenY: startY + 100, bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t };
     if (typeof global.PointerEvent === "function") el.dispatchEvent(new global.PointerEvent("pointerover", hoverInit));
     if (typeof global.MouseEvent === "function") el.dispatchEvent(new global.MouseEvent("mouseover", hoverInit));
     if (typeof global.PointerEvent === "function") el.dispatchEvent(new global.PointerEvent("pointerenter", hoverInit));
@@ -13861,7 +15860,7 @@ var decl = new CSSStyleDeclaration(el);
       t = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : t + preDelay;
     }
 
-    var downInit = { clientX: startX, clientY: startY, pageX: startX, pageY: startY, screenX: startX + 50, screenY: startY + 100, button: 0, buttons: 1, pressure: 0.5, pointerId: 1, bubbles: true, cancelable: true, isTrusted: true, timeStamp: t };
+    var downInit = { clientX: startX, clientY: startY, pageX: startX, pageY: startY, screenX: startX + 50, screenY: startY + 100, button: 0, buttons: 1, pressure: 0.5, pointerId: 1, bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: t };
     if (typeof global.PointerEvent === "function") el.dispatchEvent(new global.PointerEvent("pointerdown", downInit));
     var mdEv = (typeof global.MouseEvent === "function") ? new global.MouseEvent("mousedown", downInit) : new global.Event("mousedown", downInit);
     el.dispatchEvent(mdEv);
@@ -13881,7 +15880,7 @@ var decl = new CSSStyleDeclaration(el);
     if (wantsNativeDrag && typeof global.DragEvent === "function" && typeof global.DataTransfer === "function") {
       dragDT = new global.DataTransfer();
       dragDT.__phase = "dragstart";
-      var dsInit = { bubbles: true, cancelable: true, isTrusted: true, __trusted: true, clientX: startX, clientY: startY, button: 0, buttons: 1, dataTransfer: dragDT, timeStamp: t };
+      var dsInit = { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, clientX: startX, clientY: startY, button: 0, buttons: 1, dataTransfer: dragDT, timeStamp: t };
       var dsEv = new global.DragEvent("dragstart", dsInit);
       el.dispatchEvent(dsEv);
       dragDT.__phase = null;
@@ -13897,7 +15896,7 @@ var decl = new CSSStyleDeclaration(el);
       var best = null, bestArea = Infinity;
       (function walk(n) {
         if (!n || n.nodeType !== 1) return;
-        var b = n.__box;
+        var b = __SNAP_wmapGet.call(__BOX, n);
         if (b && b.width > 0 && b.height > 0 && px >= b.x && px <= b.x + b.width && py >= b.y && py <= b.y + b.height) {
           var area = b.width * b.height;
           if (area <= bestArea) { best = n; bestArea = area; }
@@ -13980,6 +15979,7 @@ var decl = new CSSStyleDeclaration(el);
         bubbles: true,
         cancelable: true,
         isTrusted: true,
+        __trusted: __HOST_TOKEN,
         timeStamp: t,
       };
       var moveTarget = _activePointerCaptures[1] || el;
@@ -13990,7 +15990,7 @@ var decl = new CSSStyleDeclaration(el);
       lastY = stepY;
       if (nativeDrag && typeof global.DragEvent === "function") {
         try {
-          el.dispatchEvent(new global.DragEvent("drag", { bubbles: true, cancelable: true, isTrusted: true, __trusted: true, clientX: stepX, clientY: stepY, button: 0, buttons: 1, dataTransfer: dragDT, timeStamp: t }));
+          el.dispatchEvent(new global.DragEvent("drag", { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, clientX: stepX, clientY: stepY, button: 0, buttons: 1, dataTransfer: dragDT, timeStamp: t }));
         } catch (e) {}
       }
     }
@@ -14015,7 +16015,7 @@ var decl = new CSSStyleDeclaration(el);
       bubbles: true,
       cancelable: true,
       isTrusted: true,
-      __trusted: true,
+      __trusted: __HOST_TOKEN,
       timeStamp: t,
     };
     var upTarget = _activePointerCaptures[1] || el;
@@ -14026,7 +16026,7 @@ var decl = new CSSStyleDeclaration(el);
       _activePointerCaptures[1].releasePointerCapture(1);
     }
     if (nativeDrag && typeof global.DragEvent === "function") {
-      var endInit = { bubbles: true, cancelable: true, isTrusted: true, __trusted: true, clientX: startX + dx, clientY: startY + dy, button: 0, buttons: 0, dataTransfer: dragDT, timeStamp: t };
+      var endInit = { bubbles: true, cancelable: true, isTrusted: true, __trusted: __HOST_TOKEN, clientX: startX + dx, clientY: startY + dy, button: 0, buttons: 0, dataTransfer: dragDT, timeStamp: t };
       /* Spec: drop is delivered ONLY if the target cancels dragover
          (preventDefault signals acceptance) AND the negotiated drag
          operation is not "none". The operation is negotiated per the
@@ -14078,7 +16078,7 @@ var decl = new CSSStyleDeclaration(el);
     return true;
   }
 
-  global.__dragSelector = function (selector, dx, dy, steps, trajectory, stealth, nth) {
+  var __hlDragSelector = function (selector, dx, dy, steps, trajectory, stealth, nth) {
     var el = null;
     nth = Math.max(1, parseInt(nth, 10) || 1);
     if (nth <= 1) {
@@ -14093,12 +16093,12 @@ var decl = new CSSStyleDeclaration(el);
     if (!el) return false;
     return __executeDrag(el, dx, dy, steps, trajectory, stealth);
   };
-  global.__dragPath = function (path, dx, dy, steps, trajectory, stealth) {
+  var __hlDragPath = function (path, dx, dy, steps, trajectory, stealth) {
     var el = global.__byPath(path);
     if (!el) return false;
     return __executeDrag(el, dx, dy, steps, trajectory, stealth);
   };
-global.__submitPath = function (path) {
+var __hlSubmitPath = function (path) {
     var el = global.__byPath(path);
     if (!el) return false;
     var form = el.nodeName === "form" ? el : null;
@@ -14120,7 +16120,9 @@ global.__submitPath = function (path) {
     if (fm === "DIALOG") return "dialog";
     return "submitted";
   };
-  global.__submitFormByIndex = function (index) {
+  /* T12-D1: host-lane only (was a public global — pages could submit any
+     form by index without a click). */
+  function __submitFormByIndexFn(index) {
     var forms = (global.document || { getElementsByTagName: function () { return []; } })
       .getElementsByTagName("form");
     var form = forms[index];
@@ -14133,7 +16135,9 @@ global.__submitPath = function (path) {
     if (fm === "DIALOG") return "dialog";
     return "submitted";
   };
-  global.__setFormFields = function (index, fieldsJson) {
+  /* T12-D1: host-lane only (was a public global — pages could mint trusted
+     input/change pairs and forge field values without the action gates). */
+  function __setFormFieldsFn(index, fieldsJson) {
     var doc = global.document;
     if (!doc) return false;
     var forms = doc.getElementsByTagName("form");
@@ -14154,8 +16158,8 @@ global.__submitPath = function (path) {
       } else {
         el.value = String(val);
       }
-      el.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: true }));
-      el.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: true }));
+      el.dispatchEvent(new global.Event("input", { bubbles: true, isTrusted: true, __trusted: __HOST_TOKEN }));
+      el.dispatchEvent(new global.Event("change", { bubbles: true, isTrusted: true, __trusted: __HOST_TOKEN }));
     });
     return true;
   };
@@ -14189,7 +16193,9 @@ global.__submitPath = function (path) {
     configurable: true
   });
 
-  global.__uploadFiles = function (selectorOrPath, filesList) {
+  /* T12-D1: host-lane only (was a public global — pages could set el.files
+     and mint trusted input/change events). */
+  function __uploadFilesFn(selectorOrPath, filesList) {
     var el = null;
     if (Array.isArray(selectorOrPath)) {
       el = global.__byPath(selectorOrPath);
@@ -14227,10 +16233,10 @@ global.__submitPath = function (path) {
       fileObjs.push(fObj);
     }
     el.files = new global.FileList(fileObjs);
-    if (typeof el.focus === "function") el.focus();
+    if (typeof el.focus === "function") el.focus(true);
     var tNow = (global.performance && typeof global.performance.now === "function") ? global.performance.now() : Date.now();
-    el.dispatchEvent(new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true, timeStamp: tNow }));
-    el.dispatchEvent(new global.Event("change", { bubbles: true, cancelable: false, isTrusted: true, timeStamp: tNow + 1 }));
+    el.dispatchEvent(new global.Event("input", { bubbles: true, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: tNow }));
+    el.dispatchEvent(new global.Event("change", { bubbles: true, cancelable: false, isTrusted: true, __trusted: __HOST_TOKEN, timeStamp: tNow + 1 }));
     return true;
   };
 
@@ -14337,6 +16343,7 @@ global.__submitPath = function (path) {
 
       var rect = (typeof el.getBoundingClientRect === "function") ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
       var boxObj = {
+        __el: el, /* M4: retained for the z-list occlusion probe; stripped before serialization */
         selector: __nodeSelector(el),
         tag: tag,
         label: __nodeLabel(el),
@@ -14425,44 +16432,96 @@ global.__submitPath = function (path) {
       return false;
     }
 
+    /* Topic 03 M4 — the occlusion verdict is computed from the SHARED
+       z-list (the same builder the painter walks): an element is occluded
+       iff a z-list-ABOVE element's box covers its probe point. The old
+       flat compare (oWins = o.z > c.z || equal && order) is dead: a
+       labeled "overlay" the z-list paints BELOW the control is now a
+       classification note, not an occlusion verdict — and a covering
+       element the flat model never classed as an overlay (no z>=10, no
+       dialog, small area) now occludes when the z-list paints it above. */
+    var zlist = [];
+    try { zlist = __buildZList(doc, __collectStyleRules(doc)); } catch (eZ) {}
+    var zIndexOf = new Map();
+    for (var zi = 0; zi < zlist.length; zi++) {
+      try { zIndexOf.set(zlist[zi].node, zi); } catch (eIdx) {}
+    }
+    function boxOfNode(n) {
+      var b = __SNAP_wmapGet.call(__BOX, n);
+      if (b) return b;
+      if (typeof n.getBoundingClientRect === "function") {
+        var r = n.getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      }
+      return null;
+    }
+    function zOccluder(el) {
+      /* The first z-list-above element whose box covers the probe point. */
+      var idx = zIndexOf.get(el);
+      if (idx == null) return null;
+      var cb = boxOfNode(el);
+      if (!cb || cb.width <= 0 || cb.height <= 0) return null;
+      var cx = cb.x + cb.width / 2;
+      var cy = cb.y + cb.height / 2;
+      for (var k = idx + 1; k < zlist.length; k++) {
+        var cand = zlist[k].node;
+        if (cand === el) continue;
+        if (containsNode(cand, el)) continue; /* an ancestor's own box is below its subtree */
+        var bb = boxOfNode(cand);
+        if (!bb || bb.width <= 0 || bb.height <= 0) continue;
+        if (cx >= bb.x && cx <= bb.x + bb.width && cy >= bb.y && cy <= bb.y + bb.height) {
+          return { node: cand, box: bb };
+        }
+      }
+      return null;
+    }
     var occlusions = [];
     for (var i = 0; i < interactiveControls.length; i++) {
       var item = interactiveControls[i];
       var cBox = item.meta;
-      var cx = cBox.x + cBox.width / 2;
-      var cy = cBox.y + cBox.height / 2;
-      for (var j = 0; j < overlays.length; j++) {
-        var ov = overlays[j];
-        if (containsNode(ov.el, item.el)) continue;
-        var oBox = ov.meta;
-        var oWins = (oBox.zIndex > cBox.zIndex) || (oBox.zIndex === cBox.zIndex && oBox.order > cBox.order);
-        if (!oWins) continue;
-        if (cx >= oBox.x && cx <= oBox.x + oBox.width && cy >= oBox.y && cy <= oBox.y + oBox.height) {
-          var dismissers = [];
-          try {
-            var btns = ov.el.querySelectorAll("button, [role='button'], input[type='button'], input[type='submit'], a");
-            for (var b = 0; b < btns.length && dismissers.length < 4; b++) {
-              dismissers.push({
-                selector: __nodeSelector(btns[b]),
-                label: __nodeLabel(btns[b])
-              });
-            }
-          } catch (e) {}
-          occlusions.push({
-            control: cBox.selector,
-            label: cBox.label,
-            point: [Math.round(cx), Math.round(cy)],
-            occluded_by: oBox.selector,
-            overlay_z: oBox.zIndex,
-            dismiss_candidates: dismissers
-          });
-          break;
-        }
+      var occ = zOccluder(item.el);
+      if (occ) {
+        var dismissers = [];
+        try {
+          var btns = occ.node.querySelectorAll("button, [role='button'], input[type='button'], input[type='submit'], a");
+          for (var b = 0; b < btns.length && dismissers.length < 4; b++) {
+            dismissers.push({
+              selector: __nodeSelector(btns[b]),
+              label: __nodeLabel(btns[b])
+            });
+          }
+        } catch (e) {}
+        occlusions.push({
+          control: cBox.selector,
+          label: cBox.label,
+          /* D1: the control's rect rides the occlusion record — the Rust
+             butterfly cache reads rect.{x,y,width,height} (it read flat
+             boxes with no rect key; every cached rect was (0,0,0,0)). */
+          rect: { x: Math.round(cBox.x), y: Math.round(cBox.y), width: Math.round(cBox.width), height: Math.round(cBox.height) },
+          point: [Math.round(cBox.x + cBox.width / 2), Math.round(cBox.y + cBox.height / 2)],
+          occluded_by: __nodeSelector(occ.node),
+          overlay_z: (function () {
+            var oe = zlist[zIndexOf.get(occ.node)];
+            return oe && oe.tuple ? (oe.tuple[1] | 0) : 0;
+          })(),
+          dismiss_candidates: dismissers
+        });
+      }
+    }
+    /* D1 (the rest): every stratum member carries its rect and an occluded
+       verdict — the Rust butterfly cache consumes both. */
+    var strataLists = [strata.L0_FLOW, strata.L1_CHROME, strata.L2_SCROLLER, strata.L3_OVERLAY, strata.L4_HIDDEN];
+    for (var sl = 0; sl < strataLists.length; sl++) {
+      for (var si = 0; si < strataLists[sl].length; si++) {
+        var so = strataLists[sl][si];
+        so.rect = { x: so.x, y: so.y, width: so.width, height: so.height };
+        so.occluded = !!(so.__el && zOccluder(so.__el));
+        delete so.__el; /* never serialized */
       }
     }
 
     return JSON.stringify({
-      viewport: { width: vw, height: vh, scrollX: global.scrollX || 0, scrollY: global.scrollY || 0, scrollExtent: doc.__scrollExtent || { width: vw, height: vh } },
+      viewport: { width: vw, height: vh, scrollX: global.scrollX || 0, scrollY: global.scrollY || 0, scrollExtent: __SNAP_wmapGet.call(__SCROLL_EXTENT, doc) || { width: vw, height: vh } },
       counts: {
         L0_FLOW: strata.L0_FLOW.length,
         L1_CHROME: strata.L1_CHROME.length,
@@ -14479,20 +16538,9 @@ global.__submitPath = function (path) {
     });
   };
 
-  global.__isElementOccluded = function (el) {
-    if (!el || el.nodeType !== 1) return null;
-    try {
-      if (typeof global.__inspectLayers !== "function") return null;
-      var layers = JSON.parse(global.__inspectLayers());
-      if (!layers || !layers.occlusions) return null;
-      var sel = typeof __nodeSelector === "function" ? __nodeSelector(el) : "";
-      for (var i = 0; i < layers.occlusions.length; i++) {
-        var occ = layers.occlusions[i];
-        if (occ.control === sel) return occ;
-      }
-    } catch (e) {}
-    return null;
-  };
+  /* The global name survives as a thin wrapper for the caps/layers
+     inspection consumers; the action gates never read it. */
+  global.__isElementOccluded = __occlusionVerdict;
 
   /* ---- DOSH In-Realm Agent Scripting SDK (globalThis.dosh) ---- */
   global.__WR_DOSH_EMITS = [];
@@ -14528,13 +16576,17 @@ global.__submitPath = function (path) {
       if (global.__getCapabilityGate && !global.__getCapabilityGate('action')) {
         throw new Error("Action authority disallowed: mutations are blocked in read-only mode");
       }
-      return global.__activateSelector(String(selector), null, false, !!global.__stealthMode);
+      /* T12-D1: an in-realm script dispatch is PROGRAMMATIC (spec:
+         isTrusted means dispatched by the user agent). dosh.click mints
+         untrusted events, exactly like el.click(); the trusted cascade is
+         the host lane's alone. */
+      return __hlActivateSelector(String(selector), null, false, !!global.__stealthMode, 1, false, false);
     },
     type: function (selector, text) {
       if (global.__getCapabilityGate && !global.__getCapabilityGate('action')) {
         throw new Error("Action authority disallowed: mutations are blocked in read-only mode");
       }
-      return global.__activateSelector(String(selector), String(text == null ? "" : text), false, !!global.__stealthMode);
+      return __hlActivateSelector(String(selector), String(text == null ? "" : text), false, !!global.__stealthMode, 1, false, false);
     },
     query: function (selector) {
       if (!global.document || !global.document.querySelectorAll) return [];
@@ -14610,4 +16662,51 @@ global.__submitPath = function (path) {
       return null;
     }
   });
+
+  /* ============================================================
+     T12-D1: the host-lane closure. All trusted-action entry points
+     now live ONLY inside this IIFE. The ENGINE HOST reaches them
+     through ONE frozen dispatcher with a boot-minted secret. */
+  var __HL_NAME = "__hl" + String(Math.random()).replace(/[^0-9a-z]/g, "").slice(0, 18)
+    + String(Date.now()).replace(/[^0-9]/g, "").slice(-6);
+  var __HL_SECRET = "__hs" + String(Math.random()).replace(/[^0-9a-z]/g, "").slice(0, 18)
+    + String(Date.now()).replace(/[^0-9]/g, "").slice(-8);
+  var __HL_FNS = {
+    click: __hlClick,
+    clickPath: __hlClickPath,
+    clickInFrame: __hlClickInFrame,
+    activateSelector: __hlActivateSelector,
+    dragSelector: __hlDragSelector,
+    dragPath: __hlDragPath,
+    typePath: __hlTypePath,
+    submitPath: __hlSubmitPath,
+    /* T12-D1 completion: the remaining privileged action lanes move behind
+       the secret-gated dispatcher. None of these may be page-reachable:
+       each one mints trusted events or performs privileged state changes. */
+    pressKey: __pressKeyFn,
+    dblClick: __hlDblClickFn,
+    hover: __hlHoverFn,
+    contextMenu: __hlContextMenuFn,
+    selectText: __selectTextFn,
+    submitFormByIndex: __submitFormByIndexFn,
+    setFormFields: __setFormFieldsFn,
+    uploadFiles: __uploadFilesFn
+  };
+  function __hlDispatch(fnName, secret, args) {
+    if (secret !== __HL_SECRET) {
+      throw new Error("host lane refused: unauthorized (T12-D1)");
+    }
+    var fn = __HL_FNS[fnName];
+    if (typeof fn !== "function") {
+      throw new Error("host lane refused: unknown action " + String(fnName));
+    }
+    return fn.apply(null, args);
+  }
+  Object.defineProperty(global, __HL_NAME, {
+    value: __hlDispatch, writable: false, configurable: false, enumerable: false
+  });
+  global.__hostLane = function () {
+    delete global.__hostLane;
+    return JSON.stringify({ name: __HL_NAME, secret: __HL_SECRET });
+  };
 })(this);

@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from webresearch.session import Session
+from webresearch.engine.runtime import _host_eval
 
 BASE = "https://test.local"
 
@@ -38,7 +39,7 @@ async def _live():
 @pytest.mark.asyncio
 async def test_fieldset_disabled_button_click_refused():
     _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#fsbtn', null, false, false)") is False
+    assert _host_eval(ctx, "__activateSelector('#fsbtn', null, false, false)") is False
     assert ctx.eval("window.__fs") is False
     assert ctx.eval("document.getElementById('fsbtn').click()") is False
 
@@ -46,26 +47,26 @@ async def test_fieldset_disabled_button_click_refused():
 @pytest.mark.asyncio
 async def test_fieldset_disabled_typing_refused():
     _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#fsfield','hello',false,false)") is False
+    assert _host_eval(ctx, "__activateSelector('#fsfield','hello',false,false)") is False
     assert ctx.eval("document.getElementById('fsfield').value") == ""
 
 
 @pytest.mark.asyncio
 async def test_fieldset_disabled_press_key_refused():
     _, ctx = await _live()
-    assert ctx.eval("__pressKey('#fsfield','a')") is False
+    assert _host_eval(ctx, "__pressKey('#fsfield','a')") is False
 
 
 @pytest.mark.asyncio
 async def test_legend_contents_are_not_disabled():
     _, ctx = await _live()
     # first legend's button should be actuated (exempt)
-    assert ctx.eval("__activateSelector('#legbtn', null, false, false)") is True
+    assert _host_eval(ctx, "__activateSelector('#legbtn', null, false, false)") is True
     assert ctx.eval("window.__leg") is True
 
 
 @pytest.mark.asyncio
 async def test_enabled_control_still_works():
     _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#alive', null, false, false)") is True
+    assert _host_eval(ctx, "__activateSelector('#alive', null, false, false)") is True
     assert ctx.eval("window.__alive") is True

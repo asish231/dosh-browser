@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from webresearch.session import Session
+from webresearch.engine.runtime import _host_eval
 
 BASE = "https://test.local"
 
@@ -78,7 +79,7 @@ async def test_disabled_property_reflects_and_sets_attribute():
 @pytest.mark.asyncio
 async def test_engine_click_on_disabled_button_is_refused():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#go', null, false, false)") is False
+    assert _host_eval(ctx, "__activateSelector('#go', null, false, false)") is False
     assert ctx.eval("window.__clicked") is False, "disabled click listener must not run"
 
 
@@ -92,27 +93,28 @@ async def test_programmatic_click_on_disabled_is_noop():
 @pytest.mark.asyncio
 async def test_engine_typing_into_disabled_field_is_refused():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#field','hello',false,false)") is False
+    assert _host_eval(ctx, "__activateSelector('#field','hello',false,false)") is False
     assert ctx.eval("document.getElementById('field').value") == ""
 
 
 @pytest.mark.asyncio
 async def test_engine_typing_into_disabled_select_is_refused():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#sel','b',false,false)") is False
+    assert _host_eval(ctx, "__activateSelector('#sel','b',false,false)") is False
     assert ctx.eval("document.getElementById('sel').value") == "a"
 
 
 @pytest.mark.asyncio
 async def test_engine_press_key_on_disabled_is_refused():
     _, _, ctx = await _live()
-    assert ctx.eval("__pressKey('#field','enter')") is False
+    # T12-D1: the key-press minter is host-lane only now.
+    assert _host_eval(ctx, "__pressKey('#field','enter')") is False
 
 
 @pytest.mark.asyncio
 async def test_enabled_controls_still_work():
     _, _, ctx = await _live()
-    assert ctx.eval("__activateSelector('#alive', null, false, false)")
+    assert _host_eval(ctx, "__activateSelector('#alive', null, false, false)")
     assert ctx.eval("window.__alive") is True
 
 

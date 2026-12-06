@@ -97,8 +97,11 @@ class SessionRegistry:
             client = httpx.AsyncClient(follow_redirects=True)
             session = Session(client, sid)
             entry = SessionEntry(sid, session, self._get_store())
-            self._sessions[sid] = entry
+            # S15b: reclaim BEFORE inserting — an eviction pass after the
+            # insert saw the fresh entry with attached_clients == 0 and
+            # could evict the session the caller is about to receive.
             self._evict_lru_locked()
+            self._sessions[sid] = entry
             return sid
 
     async def attach(self, session_id: str | None = None) -> dict[str, Any]:
@@ -128,9 +131,13 @@ class SessionRegistry:
             client = httpx.AsyncClient(follow_redirects=True)
             session = Session(client, sid)
             entry = SessionEntry(sid, session, self._get_store())
+            # S15b: the client count is minted BEFORE the eviction pass —
+            # the old order ran eviction while the new entry still counted
+            # as unattached, so the session being returned to its caller
+            # could be evicted mid-attach.
+            entry.attached_clients += 1
             self._sessions[sid] = entry
             self._evict_lru_locked()
-            entry.attached_clients += 1
             return {
                 "session_id": sid,
                 "url": "",
@@ -201,7 +208,13 @@ class SessionRegistry:
         except Exception:
             return None
         for row in rows:
-            if row.get("id", "").startswith(session_id) or row.get("id") == session_id:
+            pid = row.get("id", "")
+            # Checkpoints minted by _checkpoint_and_close_locked carry the
+            # "loom_{session_id}_{ts}" prefix; the bare session_id match covers
+            # any directly-named checkpoint rows. The prefix form is the one the
+            # daemon itself creates — without it reattach never found a
+            # checkpoint and silently produced a fresh empty session.
+            if pid == session_id or pid.startswith(f"loom_{session_id}_"):
                 # Found a checkpoint — restore
                 client = httpx.AsyncClient(follow_redirects=True)
                 session = Session(client, session_id)
@@ -229,18 +242,41 @@ class SessionRegistry:
         (epoch >= 1) are evicted FIRST — a hot session is the one burning
         process memory, so reclaiming it is the highest-value eviction;
         calm sessions outlive them. Within each class, LRU order holds.
+
+        S15b: a session with ATTACHED clients is never an eviction
+        candidate — evicting it would rip the socket out from under a live
+        caller. Attached entries stay resident even under pressure; if
+        every candidate is attached, eviction pauses (capacity overshoot
+        is honest and bounded, a live-session kill is not).
         """
         while len(self._sessions) > self._max_live:
             # Pressured-first: scan for any entry with a pressure mark.
+            # (An attached pressured session is skipped — live wins.)
             pressured = next(
-                (sid for sid, e in self._sessions.items() if e.pressure_mark >= 1),
+                (
+                    sid
+                    for sid, e in self._sessions.items()
+                    if e.pressure_mark >= 1 and not e.attached_clients
+                ),
                 None,
             )
             if pressured is not None:
                 entry = self._sessions.pop(pressured)
                 self._checkpoint_and_close_locked(entry)
                 continue
-            sid, entry = self._sessions.popitem(last=False)  # oldest (LRU)
+            # LRU among unattached entries only.
+            sid = next(
+                (
+                    s
+                    for s in self._sessions
+                    if not self._sessions[s].attached_clients
+                ),
+                None,
+            )
+            if sid is None:
+                # Everyone is attached: no eviction (see docstring).
+                return
+            entry = self._sessions.pop(sid)
             self._checkpoint_and_close_locked(entry)
 
     def mark_pressure(self, session_id: str, epoch: int) -> None:

@@ -2,7 +2,11 @@ import os
 import sqlite3
 from datetime import datetime
 
-DEFAULT_DB_PATH = os.path.expanduser('~/.dosh/loom.db')
+# S16: the journal MUST land in the daemon's own database
+# (`loom.py:_default_db_path` → ~/.dosh/loom.sqlite). The old default
+# (~/.dosh/loom.db) was a different file nobody reads — journaling
+# silently no-oped end-to-end. One database, two tables.
+DEFAULT_DB_PATH = os.path.expanduser('~/.dosh/loom.sqlite')
 
 def _get_db_path(db_path=None):
     """Resolve the DB path at call time (not import time)."""

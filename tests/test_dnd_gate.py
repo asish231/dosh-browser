@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from webresearch.session import Session
+from webresearch.engine.runtime import _host_eval
 
 BASE = "https://test.local"
 
@@ -43,11 +44,16 @@ def _client(page: str) -> httpx.AsyncClient:
     )
 
 
-async def _drag(page: str, dy: int = 200) -> str:
+async def _drag(page: str, dy: int = 130) -> str:
+    """dy is calibrated to the CSS-truth layout (Topic 03 M2 removed the
+    +8 shift; the M8 whitespace-collapse fix removed the phantom
+    inter-element text lines): the src center is y≈20 and the zone spans
+    y 90-190, so dy=130 lands the pointer at y≈150 — mid-zone. The old
+    dy=200 was calibrated to the whitespace-inflated layout."""
     session = Session(_client(page), "s_dnd")
     await session.goto(f"{BASE}/", max_chars=20_000)
     ctx = session.current_tab.ctx
-    assert ctx.eval("__dragSelector('#src', 0, %d, 3, null, false)" % dy)
+    assert _host_eval(ctx, "__dragSelector('#src', 0, %d, 3, null, false)" % dy)
     return ctx.eval("window.__ev.join(',')")
 
 

@@ -45,7 +45,10 @@ WS_FRAME_RECORD_MAX = 4096
 
 _REDACTED = "[REDACTED]"
 _SECRET = re.compile(r"authorization|cookie|token|password|passwd|secret|api.?key|credential|session|csrf", re.I)
-_RULE_SCOPE = "runtime host_fetch fetch/XHR only; no HTTPX/navigation interception"
+_RULE_SCOPE = (
+    "runtime host_fetch fetch/XHR (block/header/mock); header rules also attach "
+    "on the owned fetch lane; block/mock do not intercept navigation"
+)
 _COVERAGE = {
     "httpx": "attached client event hooks only; excludes curl impersonation and other clients",
     "failures": "pre-header failures/cancellation remain unresolved; consumed stream failures are recorded",
@@ -124,6 +127,53 @@ def _redact_header_value(name: str, value: str) -> str:
     if lname.endswith("authorization") and len(parts) == 2:
         return f"{parts[0]} [REDACTED]"
     return _REDACTED
+
+
+def rule_matches(rule: Any, url: str, method: str) -> bool:
+    """One rule's match predicate — the SAME semantics host_fetch uses:
+    enabled flag, method wildcard, literal-substring OR regex pattern
+    (even literal-looking patterns must be valid regexes; empty matches all).
+    """
+    if not isinstance(rule, dict) or not rule.get("enabled", True):
+        return False
+    rule_method = str(rule.get("method") or "*").upper()
+    if rule_method not in {"*", "ANY", str(method or "GET").upper()}:
+        return False
+    pat = str(rule.get("pattern") or "")
+    if not pat:
+        return True
+    if pat in url:
+        return True
+    try:
+        return re.search(pat, url) is not None
+    except re.error:
+        return False
+
+
+def apply_header_rules(client: Any, url: str, method: str, headers: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Additive header-rule application for the owned fetch lane.
+
+    ALL matching enabled ``header`` rules attach, in registration order
+    (a later rule overrides an earlier one on the same header name — no
+    first-match shadowing). ``block``/``mock`` rules are deliberately NOT
+    applied here: they intercept runtime fetch/XHR only (host_fetch), and
+    navigation interception by block/mock is refused by the pinned shell
+    contract. Returns (merged headers, applied rule ids).
+    """
+    rules = getattr(client, "_dosh_network_rules", None) or []
+    merged = dict(headers)
+    applied: list[str] = []
+    for rule in rules:
+        if not isinstance(rule, dict) or str(rule.get("action") or "").lower() != "header":
+            continue
+        if not rule_matches(rule, url, method):
+            continue
+        extra = rule.get("headers") or {}
+        if isinstance(extra, dict):
+            for hk, hv in extra.items():
+                merged[str(hk)] = str(hv)
+            applied.append(str(rule.get("id") or rule.get("pattern") or "header-rule"))
+    return merged, applied
 
 
 def _parse_sse_with_arrivals(body: str, arrivals: list[tuple[int, float]]) -> list[dict]:

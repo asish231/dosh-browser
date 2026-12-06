@@ -1,9 +1,10 @@
-"""QuickJS page runtime. Own DOM, not Chromium."""
+"""doshgentv8 (V8) page runtime. Own DOM, not Chromium. QuickJS is banned."""
 
 from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -11,9 +12,13 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from typing import TYPE_CHECKING
+
 from webresearch.telemetry import _sanitize_initiator_stack
-from quickjs import Context
 from webresearch.config import js_engine
+
+if TYPE_CHECKING:  # annotation-only; QuickJS is banned at runtime (config.js_engine)
+    from quickjs import Context
 
 
 def _arm_untrusted_limits(ctx):
@@ -83,6 +88,115 @@ from webresearch.fetch import (
 )
 
 MINIDOM_JS = Path(__file__).with_name("minidom.js").read_text(encoding="utf-8")
+
+
+# --- T12-D1: host-lane credentials registry ---------------------------------
+# The trusted-action entry points (click/clickPath/clickInFrame/
+# activateSelector/dragSelector/dragPath/typePath/submitPath and the
+# __nativeClick minter) live behind a per-context frozen dispatcher with a
+# boot-minted unguessable name and a closure-private secret. The host takes
+# the credentials via the self-destructing __hostLane() registration BEFORE
+# any page script runs. PyO3 context objects accept no attributes and no
+# weakrefs, so the credentials live in this id()-keyed registry; a per-boot
+# nonce guards against id() recycling (a stale record fails LOUDLY on the
+# nonce check — never silently wrong credentials, and the per-context
+# secret means a mismatched dispatch is refused by the engine itself).
+_CTX_HOST_LANES: dict[int, dict] = {}
+
+
+def _take_host_lane(ctx) -> None:
+    """Fetch the host-lane credentials from a freshly-booted context.
+
+    MUST be called immediately after ``ctx.eval(MINIDOM_JS)`` and BEFORE any
+    page script runs: __hostLane() self-destructs on first call, and the
+    first caller must be the host, not the page.
+    """
+    import secrets as _secrets
+
+    try:
+        lane = json.loads(ctx.eval("globalThis.__hostLane()") or "{}")
+    except Exception:
+        lane = {}
+    nonce = _secrets.token_hex(8)
+    try:
+        ctx.eval(f"globalThis.__hl_nonce = {json.dumps(nonce)}")
+    except Exception:
+        pass
+    _CTX_HOST_LANES[id(ctx)] = {"lane": lane, "nonce": nonce}
+
+
+def _unwrap_ctx(ctx):
+    """Resolve wrapper objects (test spies like EvalRecorder hold the real
+    context as `.real`; frame doubles expose `.ctx`) to the underlying
+    armed context so the host-lane registry lookup succeeds."""
+    seen = set()
+    while id(ctx) not in _CTX_HOST_LANES and hasattr(ctx, "eval"):
+        nxt = getattr(ctx, "real", None) or getattr(ctx, "ctx", None)
+        if nxt is None or not hasattr(nxt, "eval") or id(nxt) in seen:
+            break
+        seen.add(id(ctx))
+        ctx = nxt
+    return ctx
+
+
+def _host_call(ctx, fn: str, args: list):
+    """Dispatch ONE trusted-action call through the T12-D1 dispatcher.
+
+    The old direct evals (``__activateSelector(...)`` etc.) let any page
+    script mint isTrusted=true events by calling the same globals — the
+    audit's D1 finding. All host dispatch now goes through the frozen
+    dispatcher with the closure-private secret.
+    """
+    real = _unwrap_ctx(ctx)
+    rec = _CTX_HOST_LANES.get(id(real))
+    if rec is None:
+        raise RuntimeError("host lane not armed for this context (T12-D1)")
+    try:
+        if real.eval("globalThis.__hl_nonce") != rec["nonce"]:
+            raise RuntimeError("host lane nonce mismatch (context id recycled)")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+    lane = rec["lane"]
+    name, secret = lane.get("name", ""), lane.get("secret", "")
+    if not name or not secret:
+        raise RuntimeError("host lane not armed for this context (T12-D1)")
+    # Dispatch through the ORIGINAL handle: a test spy wrapping the context
+    # (EvalRecorder) must still see the dispatch — only the CREDENTIAL lookup
+    # needed the unwrap.
+    return ctx.eval(
+        f"globalThis[{json.dumps(name)}]({json.dumps(fn)}, "
+        f"{json.dumps(secret)}, {json.dumps(list(args))})"
+    )
+
+
+def _host_eval(ctx, expr: str):
+    """Route an old-style host-lane call through the T12-D1 dispatcher.
+
+    ``expr`` is written in the historical direct form, e.g.
+    ``__dragSelector('#src', 0, 190, 3, null, false)`` — the function name
+    and the JS argument expressions are extracted and dispatched through
+    the frozen dispatcher. Non-host-lane expressions eval unchanged. This
+    keeps the engine's regression corpus (which drove the host lanes by
+    name from the test side) working under the closed lane.
+    """
+    m = re.match(r"\s*__([a-zA-Z]+)\s*\((.*)\)\s*$", expr, re.S)
+    if not m:
+        return ctx.eval(expr)
+    fn, args_js = m.group(1), m.group(2)
+    ctx = _unwrap_ctx(ctx)
+    rec = _CTX_HOST_LANES.get(id(ctx))
+    if rec is None:
+        raise RuntimeError("host lane not armed for this context (T12-D1)")
+    lane = rec["lane"]
+    name, secret = lane.get("name", ""), lane.get("secret", "")
+    if not name or not secret:
+        raise RuntimeError("host lane not armed for this context (T12-D1)")
+    return ctx.eval(
+        f"globalThis[{json.dumps(name)}]({json.dumps(fn)}, "
+        f"{json.dumps(secret)}, [{args_js}])"
+    )
 
 
 MAX_SCRIPTS = 120
@@ -274,27 +388,64 @@ def _pump_jobs(ctx: Context) -> int:
 # run_scripts records in its info["post_messages"]; a pass removes the ones
 # it produced, so what remains is traffic from DIRECT evals (OTP fills,
 # history ops, probes) that used to vanish into a stale info dict.
-_CTX_POST_INBOX: dict[int, list[dict]] = {}
+_CTX_POST_INBOX: dict[str, list[dict]] = {}
 # Monotonic postMessage ids, per context. Uid-based dedup in the routing
 # layers needs ids unique across ALL passes on a context, not per pass.
-_CTX_POST_UID: dict[int, int] = {}
+_CTX_POST_UID: dict[str, int] = {}
+# Per-context nonce, captured in Python at injection time.
+
+# The postMessage bridge (host_post_message) is a JS host callable, and the
+# routing layers need the same queue key the bridge writes to. The nonce is
+# injected into JS by run_scripts(), so the bridge cannot ask JS for it
+# (re-entrant eval: doshgentv8 refuses "Already borrowed" when a host
+# callable evaluates its own context) and cannot be cached on the DoshContext
+# object (no __dict__, no weakref support).
+#
+# So run_scripts() records the nonce here, keyed by id(ctx). id()-keying is
+# normally unsafe (CPython reuses ids after GC) but the VALUE stored is the
+# nonce, and nonces are uuid4: a reused id can only ever map back to its own
+# stale nonce, never to another live context's queue, and producer and
+# consumer for that context both resolve through this same map so they still
+# agree. The fallback below covers contexts created outside run_scripts().
+_CTX_NONCE: dict[int, str] = {}
 
 
 def _post_queue_key(ctx) -> str:
     """Stable per-CONTEXT key for the durable postMessage queues.
 
     The context nonce (uuid4, injected once per JS context, kept across
-    passes) — NOT id(ctx): CPython reuses id()s after GC, and this process
-    creates hundreds of short-lived contexts. An id()-keyed durable queue
-    lets a fresh context inherit a dead context's pending posts (ghost
-    traffic delivered into a realm that never produced it) — the same
+    passes) — NOT id(ctx) as the queue key: CPython reuses id()s after GC, and
+    this process creates hundreds of short-lived contexts. An id()-keyed
+    durable queue lets a fresh context inherit a dead context's pending posts
+    (ghost traffic delivered into a realm that never produced it) — the same
     address-reuse bug class as the _ctx_nonce cache removed from frames.py.
+    """
+    nonce = _ctx_nonce_cached(ctx)
+    return nonce if nonce else f"id:{id(ctx)}"
+
+
+def _ctx_nonce_cached(ctx) -> str:
+    """The context nonce: LIVE read first, injection-time capture as fallback.
+
+    Live-first keeps the queue key following the live __WR_CTX_KEY (the
+    contract pinned by tests/test_ctx_identity_hygiene.py) and immune to
+    id(ctx) reuse: a fresh context always reads its OWN nonce, never a dead
+    context's captured one.
+
+    Host callables (the postMessage bridge) run while the context is already
+    executing, so ctx.eval() there is rejected by doshgentv8 as re-entrant
+    ("Already borrowed"). For exactly those reads we fall back to the nonce
+    run_scripts() captured at injection time (_CTX_NONCE). Every successful
+    live read refreshes the capture, so the fallback cannot drift stale.
     """
     try:
         nonce = str(ctx.eval("String(globalThis.__WR_CTX_KEY || '')") or "")
     except Exception:
         nonce = ""
-    return nonce if nonce else f"id:{id(ctx)}"
+    if nonce:
+        _CTX_NONCE[id(ctx)] = nonce
+        return nonce
+    return _CTX_NONCE.get(id(ctx), "")
 
 
 def take_pending_posts(ctx) -> list[dict]:
@@ -328,6 +479,50 @@ def _sync_resource_entries(ctx: Context, info: dict) -> None:
         ctx.eval(f"performance.__setResourceEntries({json.dumps(entries)}); true")
     except Exception:
         pass
+
+
+def _sniff_image_dims(data: bytes) -> tuple[int, int] | None:
+    """Decode the true pixel dimensions of fetched image bytes (Topic 11:
+    real dims, never placeholders — GA tracker pixels report (1,1) like
+    Chrome). Pillow first (PNG/JPEG/GIF/BMP/WebP/AVIF/TIFF); a hand-parse
+    fallback covers the formats Pillow cannot open in this build."""
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+
+        with Image.open(BytesIO(data)) as im:
+            w, h = im.size
+            return int(w), int(h)
+    except Exception:
+        pass
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            w, h = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+            if w and h:
+                return w, h
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+        if data[:2] == b"BM" and len(data) >= 26:
+            return int.from_bytes(data[18:22], "little"), int.from_bytes(data[22:26], "little")
+        if data[:2] == b"\xff\xd8":
+            # JPEG: scan segments for a SOF marker carrying the frame dims.
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = data[i + 1]
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    h, w = int.from_bytes(data[i + 5:i + 7], "big"), int.from_bytes(data[i + 7:i + 9], "big")
+                    return w, h
+                seg_len = int.from_bytes(data[i + 2:i + 4], "big")
+                if seg_len < 2:
+                    break
+                i += 2 + seg_len
+    except Exception:
+        pass
+    return None
 
 
 async def run_scripts(
@@ -380,6 +575,17 @@ async def run_scripts(
             ctx.eval(f"globalThis.__WR_ENGINE = {json.dumps(active_engine)}; true")
         except Exception:
             pass
+        # Topic 06 §9: the persona-keyed canvas-noise seed, injected
+        # PRE-minidom (the __WR_STORAGE_SEED precedent) — the SEED VALUE,
+        # not a seedId (the raster is JS-side; a seedId cannot dither).
+        # The operator's persona profile carries the seed; CI tests pin
+        # the fixture persona (webresearch.persona_noise.fixture_noise_seed).
+        _persona_noise = os.environ.get("WR_PERSONA_NOISE", "")
+        if _persona_noise:
+            try:
+                ctx.eval(f"globalThis.__WR_PERSONA_NOISE = {json.dumps(_persona_noise)}; true")
+            except Exception:
+                pass
         # Web storage seed must be set before MINIDOM_JS evaluates: the
         # storage closures read __WR_STORAGE_SEED at definition time. (json is
         # the module-level import; _json is function-local elsewhere.)
@@ -396,6 +602,9 @@ async def run_scripts(
             except Exception:
                 pass
         ctx.eval(MINIDOM_JS)
+        # T12-D1: take the host-lane credentials NOW — before any page
+        # script can call the self-destructing __hostLane() registration.
+        _take_host_lane(ctx)
         ctx.add_callable("host_parse_html", _host_parse_html)
     else:
         reusing_ctx = True
@@ -569,6 +778,16 @@ async def run_scripts(
         if op == "pbkdf2":
             parts = (extra_str or "1000:32").split(":")
             iters = max(1, int(parts[0]) if parts and parts[0].isdigit() else 1000)
+            # S10: page-controlled iteration count in a single-threaded
+            # runtime is a remote DoS vector. Refuse above the OWASP
+            # ceiling with an honest OperationError (silent clamping would
+            # derive wrong keys while reporting success).
+            _PBKDF2_MAX_ITERS = 600_000
+            if iters > _PBKDF2_MAX_ITERS:
+                raise ValueError(
+                    f"OperationError: PBKDF2 iterations {iters} exceed the "
+                    f"engine cap {_PBKDF2_MAX_ITERS}"
+                )
             out_len = max(1, min(512, int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 32))
             h_name = "sha256"
             if "384" in norm:
@@ -653,6 +872,13 @@ async def run_scripts(
     if isinstance(transport, httpx.MockTransport):
         sync_kwargs["transport"] = transport
     sync = httpx.Client(**sync_kwargs)
+    # Topic 11: the cross-origin image transport — cookieless by
+    # construction (the jar can never leak to a third-party origin).
+    _img_nocookie_kwargs = {"timeout": 12.0, "follow_redirects": True,
+                            "headers": dict(client.headers)}
+    if isinstance(transport, httpx.MockTransport):
+        _img_nocookie_kwargs["transport"] = transport
+    _img_nocookie_client = httpx.Client(**_img_nocookie_kwargs)
     curl_sync = None
     if _curl_requests is not None and _impersonation_allowed(client) and DEFAULT_IMPERSONATE:
         try:
@@ -668,8 +894,143 @@ async def run_scripts(
     def _drain_injected(ctx):
         """Convenience: drain injected scripts with the closure's context."""
         _drain_injected_scripts(ctx, url, client, info, curl_sync, sync, record_error)
+        _drain_images(ctx)
+
+
+    def _drain_images(ctx, *, budget_s: float = 2.0) -> None:
+        """Topic 11: transport the pending image queue through the gated
+        lane. Each dispatch: gate chain -> transport (same-origin cookies,
+        cross-origin cookieless) -> true dims -> the spec state + load/error
+        events -> one ledger record per image (on every arm)."""
+        try:
+            raw = ctx.eval("__takeImageQueue()")
+            batch = json.loads(str(raw)) if raw and str(raw) != "null" else {}
+        except Exception:
+            batch = {}
+        broken = batch.get("broken") or []
+        queue = batch.get("queue") or []
+
+        # Resume sweep: an eval-kill between dispatch and callback leaves
+        # inflight items; the ledger records the honest abort (the DOM state
+        # was finalized engine-side by the sweep).
+        for b in broken:
+            info["resource_requests"].append({
+                "url": urljoin(url, str(b.get("src") or ""))[:2000],
+                "status": 0,
+                "content_type": "image",
+                "method": "GET",
+                "initiatorType": "img",
+                "disposition": "aborted:eval-kill",
+                "bytes": 0,
+            })
+
+        page_host = urlparse(url).hostname or ""
+        t_start = time.time()
+        for idx, item in enumerate(queue):
+            src = str(item.get("src") or "").strip()
+            iid = int(item.get("id") or 0)
+            if not src:
+                continue
+            # The pass budget: stop dispatching when this pass's image
+            # window is spent; the not-yet-dispatched remainder goes BACK to
+            # pending (never transported, so never an abort).
+            if time.time() - t_start > budget_s:
+                for rest in queue[idx:]:
+                    rid = int(rest.get("id") or 0)
+                    try:
+                        ctx.eval(f"__imgRequeue({rid})")
+                    except Exception:
+                        pass
+                break
+            abs_url = urljoin(url, src)
+            gate_reason = _fetch_gate_failure(abs_url)
+            if gate_reason:
+                info["resource_requests"].append({
+                    "url": abs_url[:2000],
+                    "status": 0,
+                    "content_type": "image",
+                    "method": "GET",
+                    "initiatorType": "img",
+                    "disposition": f"blocked:{gate_reason.split(':', 1)[-1]}",
+                    "bytes": 0,
+                })
+                try:
+                    ctx.eval(f"__imgSetResult({iid}, false, 0, 0, '', 0)")
+                except Exception:
+                    pass
+                continue
+            try:
+                # Cookie posture: same-origin images carry the jar (like a
+                # real browser's no-cors image request); cross-origin images
+                # go cookieless (the third-party posture that cannot leak).
+                same_origin = (urlparse(abs_url).hostname or "") == page_host
+                transport_client = sync if same_origin else _img_nocookie_client
+                resp = transport_client.get(abs_url, headers={"Referer": url})
+                body = resp.content or b""
+                ctype = resp.headers.get("content-type", "")
+                ok = resp.status_code == 200 and bool(body)
+                dims = _sniff_image_dims(body) if ok else None
+                w, h = (dims or (0, 0))
+                info["resource_requests"].append({
+                    "url": abs_url[:2000],
+                    "status": resp.status_code,
+                    "content_type": ctype[:200],
+                    "method": "GET",
+                    "initiatorType": "img",
+                    "bytes": len(body),
+                    "dims": [w, h] if dims else None,
+                })
+                try:
+                    ctx.eval(
+                        f"__imgSetResult({iid}, {json.dumps(bool(ok))}, "
+                        f"{int(w)}, {int(h)}, {json.dumps(str(resp.url))}, "
+                        f"{int(resp.status_code)})"
+                    )
+                except Exception:
+                    pass
+            except Exception as exc:
+                info["resource_requests"].append({
+                    "url": abs_url[:2000],
+                    "status": 0,
+                    "content_type": "image",
+                    "method": "GET",
+                    "initiatorType": "img",
+                    "disposition": "error:transport",
+                    "bytes": 0,
+                })
+                try:
+                    ctx.eval(f"__imgSetResult({iid}, false, 0, 0, '', 0)")
+                except Exception:
+                    pass
+
+    # Phase 0 item 8: the engine fetch lane's gates. Scripts and stylesheets
+    # pass through SSRF/mixed-content/tracker gates; the JS fetch/XHR lane
+    # (do_request) historically did NOT — a page could read
+    # http://169.254.169.254/latest/meta-data/ through fetch() and exfiltrate
+    # it. The gate order mirrors webresearch/engine/styles.py (the honest
+    # pattern): SSRF -> mixed-content -> trackers.
+    from webresearch.engine.ip_filter import IpFilter, IpFilterError as _IFE
+    from webresearch.engine.security import mixed_content_blocked as _mcb
+    from webresearch.engine.trackers import GRAPH as _TRACKER_GRAPH
+
+    _ssrf_filter = IpFilter()
+
+    def _fetch_gate_failure(abs_url: str) -> str | None:
+        try:
+            _ssrf_filter.check_url(abs_url)
+        except _IFE as e:
+            return f"blocked:ssrf:{str(e)[:120]}"
+        if _mcb(url, abs_url):
+            return "blocked:mixed-content"
+        decision = _TRACKER_GRAPH.evaluate(abs_url, url)
+        if decision.status == "BLOCKED":
+            return f"blocked:tracker:{decision.entity}"
+        return None
 
     def do_request(method: str, abs_url: str, body: str, headers: dict, body_b64: str = "") -> tuple[int, str, str, str, dict, bytes]:
+        gate_reason = _fetch_gate_failure(abs_url)
+        if gate_reason:
+            raise RuntimeError(f"engine fetch refused: {gate_reason}")
         # Binary request bodies (multipart uploads with real file bytes) arrive
         # base64-encoded so arbitrary bytes survive the JS->Python boundary.
         content = base64.b64decode(body_b64) if body_b64 else (body or None)
@@ -995,6 +1356,12 @@ async def run_scripts(
         import uuid as _uuid
         _nonce = _uuid.uuid4().hex
         ctx_nonce_holder["v"] = _nonce
+        # Capture it in Python too: the host_post_message bridge is a JS host
+        # callable and cannot re-enter this context to read the nonce back
+        # (doshgentv8 rejects re-entrant eval as "Already borrowed"), and
+        # DoshContext has no __dict__ to stash it on. Producer and consumer
+        # both read _CTX_NONCE so they still agree on the queue.
+        _CTX_NONCE[id(ctx)] = _nonce
         ctx.eval(f"globalThis.__WR_CTX_KEY = {json.dumps(_nonce)};")
         try:
             from webresearch.engine.csp import trusted_types_config
@@ -1470,13 +1837,9 @@ async def run_scripts(
                     delays = generate_human_typing_delays(text) if stealth else False
                     nth = int((action or {}).get("occurrence", 1) or 1)
                     if selector:
-                        ok = ctx.eval(
-                            f"__activateSelector({_json.dumps(selector)}, {_json.dumps(text)}, {_json.dumps(delays)}, {str(stealth).lower()}, {nth})"
-                        )
+                        ok = _host_call(ctx, "activateSelector", [selector, text, delays, stealth, nth])
                     else:
-                        ok = ctx.eval(
-                            f"__typePath({_json.dumps(path)}, {_json.dumps(text)}, {_json.dumps(delays)}, {str(stealth).lower()})"
-                        )
+                        ok = _host_call(ctx, "typePath", [path, text, delays, stealth])
                 elif kind == "drag":
                     dx = (action or {}).get("dx", 220.0)
                     dy = (action or {}).get("dy", 0.0)
@@ -1484,19 +1847,19 @@ async def run_scripts(
                     nth = int((action or {}).get("occurrence", 1) or 1)
                     trajectory = generate_human_drag_steps(float(dx), float(dy)) if stealth else None
                     target = selector or path
-                    ok = ctx.eval(
-                        f"__dragSelector({_json.dumps(target)}, {dx}, {dy}, {steps}, {_json.dumps(trajectory)}, {str(stealth).lower()}, {nth})"
+                    ok = (
+                        _host_call(ctx, "dragSelector", [target, dx, dy, steps, trajectory, stealth, nth])
                         if isinstance(target, str)
-                        else f"__dragPath({_json.dumps(target)}, {dx}, {dy}, {steps}, {_json.dumps(trajectory)}, {str(stealth).lower()})"
+                        else _host_call(ctx, "dragPath", [target, dx, dy, steps, trajectory, stealth])
                     )
                 elif kind == "activate":
                     target = selector or path
                     nth = int((action or {}).get("occurrence", 1) or 1)
                     gate = bool((action or {}).get("occlusion_gate", False))
-                    ok = ctx.eval(
-                        f"__activateSelector({_json.dumps(target)}, null, false, {str(stealth).lower()}, {nth}, {str(gate).lower()})"
+                    ok = (
+                        _host_call(ctx, "activateSelector", [target, None, False, stealth, nth, gate])
                         if isinstance(target, str)
-                        else f"__clickPath({_json.dumps(target)}, {str(stealth).lower()}, {str(gate).lower()})"
+                        else _host_call(ctx, "clickPath", [target, stealth, gate])
                     )
                 elif kind == "click_frame":
                     # The fetched frame is its own realm. Clicking the parent
@@ -1508,13 +1871,9 @@ async def run_scripts(
                     fctx = (frame_contexts or {}).get(frame_ref)
                     if fctx is not None:
                         if frame_selector:
-                            ok = fctx.eval(
-                                f"__click({_json.dumps(frame_selector)})"
-                            )
+                            ok = _host_call(fctx, "click", [frame_selector])
                         else:
-                            ok = fctx.eval(
-                                f"__clickPath({_json.dumps(frame_path)}, {str(stealth).lower()})"
-                            )
+                            ok = _host_call(fctx, "clickPath", [frame_path, stealth])
                         # Jobs, then a short timer step. The anchor reports the click
                         # from a 20ms timer. Firing every queued timer here also
                         # runs the 5s abort and the checkbox leaves loading
@@ -1531,21 +1890,18 @@ async def run_scripts(
                         except Exception:
                             pass
                     else:
-                        ok = ctx.eval(
-                            f"__clickInFrame({_json.dumps(frame_ref)}, {_json.dumps(frame_path)}, {str(stealth).lower()})"
-                        )
+                        ok = _host_call(ctx, "clickInFrame", [frame_ref, frame_path, stealth])
                 elif kind == "submit":
-                    ok = ctx.eval(f"__submitPath({_json.dumps(path)})")
+                    ok = _host_call(ctx, "submitPath", [path])
                     info.setdefault("submit_outcome", str(ok))
                 elif kind == "set_form_fields":
                     index = int((action or {}).get("index", 0))
                     fields = (action or {}).get("fields") or {}
-                    ok = ctx.eval(
-                        f"__setFormFields({index}, {_json.dumps(_json.dumps(fields))})"
-                    )
+                    # T12-D1: the form-field lane is host-lane only.
+                    ok = _host_call(ctx, "setFormFields", [index, _json.dumps(fields)])
                 elif kind == "submit_form":
                     index = int((action or {}).get("index", 0))
-                    ok = ctx.eval(f"__submitFormByIndex({index})")
+                    ok = _host_call(ctx, "submitFormByIndex", [index])
                     info.setdefault("submit_outcome", str(ok))
                 elif kind in {"upload", "file"}:
                     target = selector or path
@@ -1563,28 +1919,35 @@ async def run_scripts(
                             f"upload payload {payload_chars} chars exceeds engine limit "
                             f"{MAX_UPLOAD_B64_CHARS} (approx {MAX_UPLOAD_B64_CHARS * 3 // 4} raw bytes)"
                         )
-                    ok = ctx.eval(
-                        f"__uploadFiles({_json.dumps(target)}, {_json.dumps(files)})"
-                    )
+                    # T12-D1: the upload lane is host-lane only (it mints
+                    # trusted input/change events and sets el.files).
+                    ok = _host_call(ctx, "uploadFiles", [target, files])
                 elif kind == "press":
                     target = selector or path
                     key_name = (action or {}).get("key") or "Enter"
-                    ok = ctx.eval(
-                        f"__pressKey({_json.dumps(target)}, {_json.dumps(key_name)}, {str(stealth).lower()})"
-                    )
+                    # T12-D1: the key lane mints trusted keydown/keypress; it
+                    # was a public global a page script could call directly.
+                    ok = _host_call(ctx, "pressKey", [target, key_name, bool(stealth)])
                 elif kind == "text_select":
                     # E2: drag-select text in a field or editable region
                     target = selector or path
                     start = (action or {}).get("start", 0)
                     end = (action or {}).get("end")
+                    # T12-D1: the selection-drag lane is host-lane only.
                     if end is not None:
-                        ok = ctx.eval(
-                            f"__selectText({_json.dumps(target)}, {start}, {end})"
-                        )
+                        ok = _host_call(ctx, "selectText", [target, start, end])
                     else:
-                        ok = ctx.eval(
-                            f"__selectText({_json.dumps(target)}, {start})"
-                        )
+                        ok = _host_call(ctx, "selectText", [target, start])
+                elif kind in {"dblclick", "double_click"}:
+                    # C5: the full double-click sequence (two presses,
+                    # detail 1 then 2, dblclick after the second click).
+                    ok = _host_call(ctx, "dblClick", [selector or path, bool(stealth)])
+                elif kind == "hover":
+                    # C5: pointer over/enter/move WITHOUT a press.
+                    ok = _host_call(ctx, "hover", [selector or path, bool(stealth)])
+                elif kind == "contextmenu":
+                    # C5: right-click lane (button 2 → contextmenu).
+                    ok = _host_call(ctx, "contextMenu", [selector or path, bool(stealth)])
                 elif kind == "scroll":
                     x = (action or {}).get("x", 0)
                     y = (action or {}).get("y", 800)
@@ -1602,7 +1965,7 @@ async def run_scripts(
                     else:
                         ok = ctx.eval(f"scrollBy({_json.dumps(x)}, {_json.dumps(y)}); true")
                 else:
-                    ok = ctx.eval(f"__clickPath({_json.dumps(path)}, {str(stealth).lower()})")
+                    ok = _host_call(ctx, "clickPath", [path, stealth])
                 applied_item = {
                     "kind": kind,
                     "path": path or selector,
@@ -1843,6 +2206,14 @@ async def run_scripts(
             inbox[:] = [m for m in inbox if id(m) not in produced_ids]
     except Exception:
         pass
+    # Pending-timer census post-run: the no-progress signal for challenge
+    # replays (a page parked in a retry loop leaves timers queued after the
+    # bounded drain; a page that finished cleanly drains to zero).
+    try:
+        left_raw = ctx.eval("typeof __drainTimers === 'function' ? __drainTimers() : 0")
+        info["timers_left"] = int(left_raw or 0)
+    except Exception:
+        info["timers_left"] = -1
     observer = getattr(client, "_dosh_runtime_observer", None)
     if observer is not None:
         try:

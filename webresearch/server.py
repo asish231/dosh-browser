@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
+from webresearch.config import js_engine
 from webresearch.dispatch import invoke as run_tool
 from webresearch.extract import extract as extract_fields
 from webresearch.fetch import client_kwargs
@@ -227,7 +228,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="webresearch",
         description=(
-            "LLM-native browser. HTTP + QuickJS mini-DOM (not Chromium). "
+            f"LLM-native browser. HTTP + {js_engine()} mini-DOM (not Chromium). "
             "GET /v1/tools then POST /v1/invoke."
         ),
         version="0.3.0",
@@ -318,7 +319,7 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     async def health():
-        return {"ok": True, "engine": "quickjs"}
+        return {"ok": True, "engine": "doshgentv8"}
 
     @app.get("/v1/device", tags=["agent"])
     async def api_device():

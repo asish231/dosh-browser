@@ -79,6 +79,9 @@ class FrameInfo(BaseModel):
     error: str = ""
     html_excerpt: str = ""
     post_messages: list[dict] = Field(default_factory=list)
+    # S20: the iframe sandbox state, agent-visible. "" = unsandboxed; the
+    # string "sandboxed" carries the honest enforcement note.
+    sandbox: str = ""
 
 
 class CaptchaFrame(FrameInfo):
@@ -261,6 +264,14 @@ class FetchResult(BaseModel):
     body: str = ""
     truncated: bool = False
     raw: bytes = b""
+    # Topic 01 §6.3: the transport-class marker rides every fetch —
+    # "impersonated" | "plain_httpx" — so the ledger can never mistake a
+    # plain fetch for a fingerprinted one (and vice versa).
+    transport: str = ""
+    # G7: when the configured persona could not be used, the REASON rides
+    # the result (e.g. "curl_cffi_missing") — a config-state degradation is
+    # visible on the ledger instead of silently proceeding plain.
+    transport_note: str = ""
 
 
 class ExtractResult(BaseModel):

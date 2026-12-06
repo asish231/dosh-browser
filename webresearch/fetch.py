@@ -12,12 +12,52 @@ from webresearch.types import FetchResult, Kind
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 )
 
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_MAX_BYTES = 8_000_000
-DEFAULT_IMPERSONATE = os.environ.get("WR_IMPERSONATE", "chrome124")
+# Topic 01 §6: the persona-146 default. curl_cffi 0.16.3 carries the profile;
+# measured twice against https://tls.peet.ws/api/all (2026-11-30), byte-equal
+# to the design's pins. WR_IMPERSONATE="" remains the explicit opt-out.
+DEFAULT_IMPERSONATE = os.environ.get("WR_IMPERSONATE", "chrome146")
+PERSONA_PROFILE = "chrome146"
+PERSONA_MAJOR = "146"
+# Measured pins (two independent firings, tls.peet.ws, 2026-11-30):
+PERSONA_146_JA4 = "t13d1516h2_8daaf6152771_d8a2da3f94cd"
+PERSONA_146_H2_FP = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
+# The identity label, binding every publication of these pins (topic 01 §1):
+# two-emulation-stack convergence; NOT a first-party capture.
+PERSONA_LABEL = (
+    "two-emulation-stack convergence (wreq-util/BoringSSL and curl_cffi "
+    "curl/BoringSSL, independent codebases, shared published-wire-shape "
+    "ancestry); NOT a first-party Chrome capture"
+)
+
+class TransportImpersonationError(RuntimeError):
+    """The impersonated transport failed after its retry budget.
+
+    Raised INSTEAD of silently degrading to plain httpx: a mid-session
+    fingerprint class-flip is a persona-coherence violation by construction
+    (the clearance HMAC binds the JA4), so the caller must see the failure
+    and decide — the ledger records a healthy fetch otherwise.
+    """
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    """Transient classes (timeout, connection reset/refused) earn ONE retry;
+    everything else (TLS/cert/profile errors) is fatal — retrying cannot
+    change the wire shape."""
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    if "timeout" in name.lower() or "timeout" in msg or "timed out" in msg:
+        return True
+    if "reset" in msg or "connection reset" in msg:
+        return True
+    if name in {"ConnectionError", "ConnectError", "ReadError", "WriteError", "RemoteProtocolError"}:
+        return True
+    return False
+
 
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
 XML_TYPES = {"text/xml", "application/xml", "application/rss+xml", "application/atom+xml"}
@@ -37,8 +77,8 @@ def _enforce_cookies(client, url, set_cookies):
 
 def browser_client_hints(ua: str = DEFAULT_UA, platform: str = "macOS") -> dict[str, str]:
     """Client hints consistent with a Chrome desktop User-Agent."""
-    version = "124"
-    full = "124.0.0.0"
+    version = PERSONA_MAJOR
+    full = PERSONA_MAJOR + ".0.0.0"
     for token in ua.split():
         if token.startswith("Chrome/"):
             full = token.split("/", 1)[1]
@@ -46,15 +86,15 @@ def browser_client_hints(ua: str = DEFAULT_UA, platform: str = "macOS") -> dict[
             break
     mobile = "?1" if "Mobile" in ua else "?0"
     arch = "arm" if "Mac" in ua else "x86"
+    # Real Chrome sends ONLY the low-entropy trio unrequested; the
+    # high-entropy hints (arch/bitness/model/platform-version/
+    # full-version-list) require the server's Accept-CH opt-in. Sending
+    # them unrequested is spec-impossible — a zero-support axis no real
+    # Chrome population exhibits (persona Slice 0).
     return {
-        "sec-ch-ua": f'"Chromium";v="{version}", "Not;A=Brand";v="24", "Google Chrome";v="{version}"',
+        "sec-ch-ua": f'"Chromium";v="{version}", "Not-A.Brand";v="24", "Google Chrome";v="{version}"',
         "sec-ch-ua-mobile": mobile,
         "sec-ch-ua-platform": f'"{platform}"',
-        "sec-ch-ua-arch": f'"{arch}"',
-        "sec-ch-ua-bitness": '"64"',
-        "sec-ch-ua-model": '""',
-        "sec-ch-ua-platform-version": '"14.0.0"',
-        "sec-ch-ua-full-version-list": f'"Chromium";v="{full}", "Not;A=Brand";v="24.0.0.0", "Google Chrome";v="{full}"',
         "upgrade-insecure-requests": "1",
     }
 
@@ -439,6 +479,15 @@ def _mark_upgraded(result: FetchResult, upgraded_from: str | None) -> FetchResul
     return result
 
 
+def _mark_header_rules(result: FetchResult, applied: list[str]) -> FetchResult:
+    """Observable evidence of which header rules attached to this request."""
+    if applied:
+        return result.model_copy(
+            update={"headers": {**result.headers, "x-dosh-header-rules": ",".join(applied)}}
+        )
+    return result
+
+
 def _after_fetch(
     result: FetchResult,
     method: str,
@@ -548,6 +597,13 @@ async def fetch(
         for k, v in entry.conditional_headers().items():
             use_headers.setdefault(k, v)
 
+    # Additive header-rule attachment (e.g. PST redemption records): ALL
+    # matching enabled header rules attach, in order. block/mock rules are
+    # runtime fetch/XHR-only (host_fetch) and never intercept navigation —
+    # that boundary is pinned by the shell contract tests.
+    from webresearch.telemetry import apply_header_rules
+    use_headers, _applied_rules = apply_header_rules(client, url, method, use_headers)
+
     # Normalize pair-list form data: unambiguous name->value pairs become a
     # plain dict (what httpx/curl_cffi expect), and repeated names — a
     # multiple select submits one pair per selected option — ride as a
@@ -567,27 +623,47 @@ async def fetch(
     choice = DEFAULT_IMPERSONATE if impersonate is None else impersonate
     try:
         if choice and _curl_requests is not None and _impersonation_allowed(client):
-            try:
-                result = await _fetch_impersonated(
-                    url,
-                    client=client,
-                    method=method,
-                    data=data,
-                    json_body=json_body,
-                    files=files,
-                    headers=use_headers or None,
-                    max_bytes=max_bytes,
-                    impersonate=choice,
-                    timeout=timeout,
-                    content=content,
-                )
-                from webresearch.engine.throttles import REGISTRY as _REG
+            # Topic 01 §6.3 — the silent fallback is CLOSED. A mid-session
+            # fingerprint class-flip (impersonated → plain httpx) is a persona-
+            # coherence violation by construction: the clearance HMAC binds the
+            # JA4, so a fallback-fired request's cookies die verification while
+            # the ledger recorded a healthy fetch. Contract: one retry on
+            # transient-class failures, then a TYPED error the caller can see —
+            # never a silent `pass`. Plain httpx is reached only when
+            # impersonation is not configured (the operator's explicit choice).
+            last_exc: Exception | None = None
+            for attempt in (1, 2):
+                try:
+                    result = await _fetch_impersonated(
+                        url,
+                        client=client,
+                        method=method,
+                        data=data,
+                        json_body=json_body,
+                        files=files,
+                        headers=use_headers or None,
+                        max_bytes=max_bytes,
+                        impersonate=choice,
+                        timeout=timeout,
+                        content=content,
+                    )
+                    result.transport = "impersonated"
+                    from webresearch.engine.throttles import REGISTRY as _REG
 
-                _REG.note_status(url, result.status)
-                return await _finalize(result, method, url, use_headers, entry, upgraded_from, client)
-            except Exception:
-                # Fall back to httpx rather than failing the whole navigation.
-                pass
+                    _REG.note_status(url, result.status)
+                    return _mark_header_rules(
+                        await _finalize(result, method, url, use_headers, entry, upgraded_from, client),
+                        _applied_rules,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    if not _is_transient_transport_error(exc):
+                        break  # fatal class: a retry cannot help
+            raise TransportImpersonationError(
+                f"impersonated transport ({choice}) failed after "
+                f"{'2 attempts' if last_exc is not None and _is_transient_transport_error(last_exc) else '1 attempt'}: "
+                f"{type(last_exc).__name__ if last_exc else 'unknown'}: {str(last_exc)[:180] if last_exc else ''}"
+            ) from last_exc
         result = await _fetch_httpx(
             url,
             client=client,
@@ -599,11 +675,29 @@ async def fetch(
             max_bytes=max_bytes,
             content=content,
         )
+        result.transport = "plain_httpx"
+        # G7: the persona was CONFIGURED but the impersonation library is
+        # absent — a config-state degradation. It is annotated on the
+        # result (and so on the ledger), never silent. (A genuine
+        # mid-session flip stays CLOSED — that path raises
+        # TransportImpersonationError above.)
+        if choice:
+            result.transport_note = "curl_cffi_missing"
         from webresearch.engine.throttles import REGISTRY as _REG2
 
         _REG2.note_status(url, result.status)
-        return await _finalize(result, method, url, use_headers, entry, upgraded_from, client)
+        return _mark_header_rules(
+            await _finalize(result, method, url, use_headers, entry, upgraded_from, client),
+            _applied_rules,
+        )
     except Exception as exc:
+        # Topic 01 §6.3: the typed impersonation failure is NOT a TLS-policy
+        # question — it must reach the caller, never become an interstitial
+        # (the interstitial path serves genuine wire-level TLS failures with
+        # an explicit decision policy; a transport-class failure is a
+        # configuration/health failure the caller must see).
+        if isinstance(exc, TransportImpersonationError):
+            raise
         from webresearch.engine.tls_policy import handle_tls_error
         interstitial = handle_tls_error(parsed.hostname or "", exc)
         if interstitial is None:
@@ -637,4 +731,7 @@ async def fetch(
         result = result.model_copy(
             update={"headers": {**result.headers, "x-webresearch-tls": f"proceeded-unverified:{interstitial.kind}"}}
         )
-        return await _finalize(result, method, url, use_headers, entry, upgraded_from, plain)
+        return _mark_header_rules(
+            await _finalize(result, method, url, use_headers, entry, upgraded_from, plain),
+            _applied_rules,
+        )
