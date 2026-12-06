@@ -1,0 +1,39 @@
+DOSH Browser — Third-Party Notices
+==================================
+
+This product includes software developed by third parties:
+
+wreq (https://github.com/4d-proxy/wreq) and wreq-util
+  Licensed under the Apache License, Version 2.0 or the MIT license,
+  at the user's option. Used behind the `tls-parity` cargo feature for the
+  Chrome-146 TLS/HTTP-2 parity transport lane (topic 01 H1a/H1b).
+  Copyright (c) wreq contributors.
+
+  Apache License 2.0, Section 4: "If the Work includes a 'NOTICE' file
+  distributed as part of its distribution, then any Derivative Works that
+  You distribute must include a readable copy of the copyright notices
+  within the NOTICE file..." — this file satisfies that requirement.
+
+ring (https://github.com/briansmith/ring)
+  Licensed under the Apache License, Version 2.0 or the ISC license.
+  Used for WebCrypto primitives (Ed25519, AES-256-GCM, HMAC, HKDF, PBKDF2,
+  ECDSA P-256), the skillion Ed25519 manifest signatures, PST issuer-key
+  verification, and secrets-at-rest sealing.
+
+QuickJS (https://bellard.org/quickjs/)
+  Licensed under the MIT license (QuickJS is BANNED as the JS engine on
+  this build — see AGENTS.md; it remains referenced only by legacy test
+  harnesses and the historical design docs).
+
+curl_cffi (https://github.com/lexiflex/curl_cffi) — Python companion lane
+  Licensed under the MIT license. Uses curl-impersonate for the
+  chrome146 TLS persona.
+
+httpx, FastAPI, Starlette — MIT licensed (Python companion HTTP surfaces).
+serde, tokio, axum, reqwest, kuchiki, html5ever, rusqlite, and other Rust
+crates — each under its own license (MIT/Apache-2.0 unless noted in
+Cargo.lock).
+
+This product links BoringSSL-derived TLS code through `wreq`/`ring`.
+BoringSSL is licensed under the OpenSSL license (ISC-style) — see the
+BoringSSL LICENSE for the full text.

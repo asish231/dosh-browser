@@ -257,24 +257,29 @@ def create_app() -> FastAPI:
         if auth.lower().startswith("bearer "):
             supplied = supplied or auth.split(" ", 1)[1].strip()
 
-        if (api_token or tenant_tokens) and request.url.path.startswith("/v1"):
-            authenticated = False
-            if tenant_tokens and supplied in tenant_tokens:
-                authenticated = True
-            elif api_token and supplied == api_token:
-                authenticated = True
-            if not authenticated:
-                return JSONResponse({"detail": "unauthorized"}, status_code=401)
-
         header_tenant = request.headers.get("x-tenant-id", "").strip()
-        if header_tenant:
-            tenant_id = header_tenant
-        elif supplied and supplied in tenant_tokens:
-            tenant_id = tenant_tokens[supplied]
-        elif supplied and api_token:
-            tenant_id = "default"
+
+        if (api_token or tenant_tokens) and request.url.path.startswith("/v1"):
+            # S8: the token binds the tenant. The header can CONFIRM the
+            # authenticated binding but can NEVER ESCAPE it — the old lane
+            # let an api_token caller claim any tenant via x-tenant-id.
+            authenticated_tenant = None
+            if tenant_tokens and supplied in tenant_tokens:
+                authenticated_tenant = tenant_tokens[supplied]
+            elif api_token and supplied == api_token:
+                authenticated_tenant = "default"
+            if authenticated_tenant is None:
+                return JSONResponse({"detail": "unauthorized"}, status_code=401)
+            if header_tenant and header_tenant != authenticated_tenant:
+                return JSONResponse(
+                    {"detail": "tenant header does not match the authenticated binding"},
+                    status_code=403,
+                )
+            tenant_id = authenticated_tenant
         else:
-            tenant_id = "default"
+            # No tokens configured (loopback single-user mode): the header
+            # names the tenant, as before.
+            tenant_id = header_tenant or "default"
 
         c_token = _current_tenant_id.set(tenant_id)
         try:

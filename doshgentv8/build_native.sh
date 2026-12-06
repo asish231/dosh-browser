@@ -17,6 +17,24 @@
 # This script is STAGED and guarded. It never deletes anything. The actual
 # compile needs ~15-25 GB free disk, network, and 30-90 min on 10 cores.
 #
+# VERIFIED WORKING (2026-12-06, Apple Silicon, CLT 27 — no full Xcode):
+#   GN_ARGS="v8_enable_temporal_support=false" \
+#   SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk \
+#   ./build_native.sh build
+# Fork patches that make a CLT-only machine work (all in vendor/v8):
+#   * build/config/apple/sdk_info.py — xcodebuild-free version lookup +
+#     CLT PlatformPath fallback + arm64e.x1 tbd fallback to the newest
+#     parseable SDK (lld<24 cannot read SDK 27.2 tbds).
+#   * build/mac/find_sdk.py — CLT SDKs dir + toolchain bin path.
+#   * third_party/icu/common/icudtl.dat — restored from the chromecast bundle
+#     (crates.io strips common/); v8_enable_temporal_support=false skips the
+#     stripped chromium_crates_io rust vendors.
+#   * SDKROOT pins the FINAL rust cdylib link to the same SDK — the macOS 27
+#     ld64 emits a mis-aligned LINKEDIT dyld rejects when linking against the
+#     27.2 tbds (SDK 26 links clean).
+# Result: the from-source fork BOOTS (DoshContext eval OK), bridge parity
+# GREEN vs the QuickJS oracle, doshgentv8-core 51/51 on the from-source V8.
+#
 # Usage:
 #   ./build_native.sh check     # verify prerequisites only (safe, no writes)
 #   ./build_native.sh vendor    # copy the crate into vendor/v8 (one-time)

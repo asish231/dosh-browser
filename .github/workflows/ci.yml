@@ -57,3 +57,28 @@ jobs:
       - name: Run Python Pytest Suite
         run: uv run pytest tests/
 
+
+  parity-matrix:
+    name: TLS Parity Build Matrix (default + tls-parity, macOS/Linux/Windows)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+        features: ["", "--features tls-parity"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: dosh-browser-core
+      - name: Build Core (${{ matrix.features }})
+        run: cargo build --manifest-path dosh-browser-core/Cargo.toml --lib ${{ matrix.features }}
+      - name: Parity gate contract (default build refuses loudly)
+        if: matrix.features == ''
+        run: cargo test --manifest-path dosh-browser-core/Cargo.toml --lib parity -q
+      - name: Parity suite (tls-parity build)
+        if: matrix.features != ''
+        run: cargo test --manifest-path dosh-browser-core/Cargo.toml --lib --features tls-parity -q

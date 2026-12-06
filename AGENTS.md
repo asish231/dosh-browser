@@ -38,15 +38,22 @@ Everything must work through:
 - **Our own DOM event model** — `dispatchEvent`, listeners, bubbling
 
 The JS execution layer is moving to our own forked V8 (`doshgentv8/`) as the
-SOLE engine (target: no QuickJS or stock-binary fallback). HONEST CURRENT
-STATE: `doshgentv8-core` today links the stock prebuilt `v8` crate (rusty_v8
-152.2.0 = V8 15.2). The fork source in `doshgentv8/base/` (V8 15.9) is
-hand-edited but NOT yet compiled, and the agentic features (fuel, clock, RNG,
-capability gates) currently run as Rust host-seam overlays + JS, not as native
-C++ patches. The native fork build is staged in `doshgentv8/build_native.sh`
-(`V8_FROM_SOURCE` over a vendored 15.2 tree + our edits, auto-generated
-bindings); it is pending disk headroom and Clang 21.1+. Both engines run the
-same `minidom.js` unchanged. See `doshgentv8/README.md` for the fork plan.
+SOLE engine (target: no QuickJS or stock-binary fallback). NATIVE FORK
+COMPILED (Branch B, 2026-12-06): `doshgentv8/build_native.sh build` compiles
+OUR patched V8 15.2 vendored tree FROM SOURCE (host-clock injection, seeded
+RNG, eval/wasm capability gates, isolate fuel — real C++ patches in the
+binary) and links `libdoshgentv8_rust.dylib`. VERIFIED: the fork BOOTS
+(DoshContext eval), bridge parity GREEN vs the QuickJS oracle,
+doshgentv8-core 51/51 on the from-source engine, boot 15.5ms vs QuickJS
+23.0ms. Working invocation:
+`GN_ARGS="v8_enable_temporal_support=false" SDKROOT=.../MacOSX26.sdk
+./build_native.sh build` (CLT-only machines work via three fork patches —
+see the build_native.sh header; they un-blocked xcodebuild-free version
+lookup, SDK 27.2 arm64e.x1 tbds that lld<24 cannot parse, and the macOS 27
+ld64 mis-aligned LINKEDIT). The 15.9 tree in `doshgentv8/base/` remains the
+next rebase target; the stock prebuilt crate is still the DEFAULT link until
+the from-source artifact is adopted as the shipped engine. Both engines run
+the same `minidom.js` unchanged. See `doshgentv8/README.md` for the fork plan.
 
 If a page cannot be handled this way, the answer is to *implement more of the
 engine*, not to reach for a browser binary. A capability gap is a bug report

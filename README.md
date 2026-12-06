@@ -4,7 +4,7 @@
 [![Release](https://github.com/asish231/dosh-browser/actions/workflows/release.yml/badge.svg)](https://github.com/asish231/dosh-browser/releases)
 [![Version](https://img.shields.io/github/v/release/asish231/dosh-browser)](https://github.com/asish231/dosh-browser/releases)
 [![License](https://img.shields.io/badge/license-research%20only-lightgrey.svg)](LICENSE)
-[![Engine](https://img.shields.io/badge/engine-doshgentv8%20(V8%2015.2%2C%20fork%2015.9%20pending%20compile)-orange.svg)](doshgentv8/)
+[![Engine](https://img.shields.io/badge/engine-doshgentv8%20(V8%2015.2%20fork%20FROM%20SOURCE%20compiled)-orange.svg)](doshgentv8/)
 [![Pure Rust](https://img.shields.io/badge/core-pure--rust%20(zero--python)-black.svg)](dosh-browser-core/)
 
 > **The browser built from scratch for autonomous AI agents, not human eyes.**  

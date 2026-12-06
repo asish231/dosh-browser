@@ -198,6 +198,13 @@ pub fn inspect_attestation(session: &mut Session) -> Value {
             "User-Agent claims Chrome but the transport TLS stack is rustls (reqwest): the ClientHello is NOT Chrome-parity, so JA4/H2 fingerprint mismatch is detectable by the server".to_string(),
         );
     }
+    // H4': compute the claim age BEFORE the report (json! takes no let).
+    let now_secs_i64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let claim_age_days = crate::persona::persona_claim_age_days(now_secs_i64);
+    let claim_stale = claim_age_days >= crate::persona::PERSONA_CLAIM_STALE_AFTER_DAYS;
     let layer1 = json!({
         "user_agent": ua,
         "tls_stack": "rustls via reqwest (rustls-tls feature)",
@@ -208,6 +215,17 @@ pub fn inspect_attestation(session: &mut Session) -> Value {
         "reference_chrome_124_ja4": CHROME_124_JA4,
         "reference_chrome_124_h2_fp": CHROME_124_H2_FP,
         "reference_note": "declared parity targets for comparison, NOT measurements of this transport",
+        // H4' (topics 01+06): the persona claim carries its AGE — the
+        // measurement date and the staleness verdict are report facts,
+        // never hidden.
+        "persona_pin": {
+            "persona": crate::persona::PERSONA_MAJOR,
+            "measured_on": crate::persona::PERSONA_146_MEASURED_ON,
+            "claim_age_days": claim_age_days,
+            "stale_after_days": crate::persona::PERSONA_CLAIM_STALE_AFTER_DAYS,
+            "stale": claim_stale,
+            "identity_label": crate::persona::PERSONA_LABEL,
+        },
         "contradictions": l1_contradictions.len(),
         "contradiction_details": l1_contradictions,
     });

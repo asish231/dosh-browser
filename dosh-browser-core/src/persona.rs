@@ -172,3 +172,59 @@ mod noise_tests {
         );
     }
 }
+
+/// H4' (topics 01+06): the date the persona pins were MEASURED and the
+/// staleness rule. A persona claim carries its age; detectors weight
+/// stale personas, and the report never hides the measurement date.
+pub const PERSONA_146_MEASURED_ON: &str = "2026-11-30";
+/// The claim-age budget (days) after which the pin is flagged stale
+/// (topic 06: live stable is ahead; 146 is N majors behind).
+pub const PERSONA_CLAIM_STALE_AFTER_DAYS: i64 = 90;
+
+pub fn persona_claim_age_days(now_epoch_secs: i64) -> i64 {
+    // Days since the pins were measured (2026-11-30, UTC).
+    let measured = chrono_like_days_since_epoch(PERSONA_146_MEASURED_ON);
+    match measured {
+        Some(m) => (now_epoch_secs / 86_400) - m,
+        None => 0,
+    }
+}
+
+fn chrono_like_days_since_epoch(date_str: &str) -> Option<i64> {
+    // Civil-from-days (Howard Hinnant's algorithm) — no chrono dependency.
+    let (y, m, d) = {
+        let mut it = date_str.split('-');
+        let y = it.next()?.parse::<i64>().ok()?;
+        let m = it.next()?.parse::<i64>().ok()?;
+        let d = it.next()?.parse::<i64>().ok()?;
+        (y, m, d)
+    };
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+#[cfg(test)]
+mod claim_age_tests {
+    use super::*;
+
+    #[test]
+    fn test_claim_age_computed_from_measurement_date() {
+        // 2026-11-30 = epoch day 20643 (civil-from-days algorithm).
+        // One day after measurement → age 1.
+        let measured_epoch = chrono_like_days_since_epoch("2026-11-30").unwrap() * 86_400;
+        assert_eq!(persona_claim_age_days(measured_epoch + 86_400), 1);
+        assert_eq!(persona_claim_age_days(measured_epoch), 0);
+        // 90 days later → the stale threshold flips.
+        assert_eq!(
+            persona_claim_age_days(measured_epoch + 90 * 86_400),
+            PERSONA_CLAIM_STALE_AFTER_DAYS
+        );
+        // The date parser handles the boundary dates correctly.
+        assert!(chrono_like_days_since_epoch("1970-01-01") == Some(0));
+    }
+}

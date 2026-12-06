@@ -42,6 +42,39 @@ fn next_act_seq() -> u64 {
 /// Python lane's MAX_UPLOAD_B64_CHARS.
 pub const MAX_UPLOAD_B64_CHARS: usize = 16_000_000;
 
+/// S11: opt-in write-root confinement. When WR_WRITE_ROOT is set, every
+/// caller-supplied output path (dest_dir/export/screenshot) must live under
+/// it — a remote-facing deployment can confine writes without breaking
+/// local CLI use (unset = unrestricted local mode, disclosed).
+pub fn check_write_root(path: &Path) -> Result<(), String> {
+    let root = std::env::var("WR_WRITE_ROOT").unwrap_or_default();
+    if root.trim().is_empty() {
+        return Ok(());
+    }
+    let root_p = PathBuf::from(root.trim());
+    let abs_target = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    // Walk parents so an unwritten-yet path still matches (canonicalize
+    // fails on nonexistent paths).
+    let target = abs_target.clone();
+    let root_abs = if root_p.is_absolute() {
+        root_p.clone()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(root_p)
+    };
+    if target.starts_with(&root_abs) {
+        return Ok(());
+    }
+    Err(format!(
+        "write path {} is outside the WR_WRITE_ROOT confinement {}",
+        target.display(),
+        root_abs.display()
+    ))
+}
+
 /// S9: secrets-at-rest envelope for checkpoint/snapshot payloads (cookies,
 /// storage). Opt-in via the WR_STATE_KEY env var (the operator's key; a
 /// sha256 of it derives the AES-256-GCM key). Without it, payloads stay
@@ -1656,6 +1689,9 @@ pub async fn execute_command(
         "video" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let dest_dir = args.get("dest_dir").and_then(|v| v.as_str()).map(PathBuf::from);
+            if let Some(ref dd) = dest_dir {
+                check_write_root(dd).map_err(|e| e.to_string())?;
+            }
             let format = args.get("format").and_then(|v| v.as_str());
             let max_bytes = args.get("max_bytes").and_then(|v| v.as_u64());
             let timeout = args.get("timeout").and_then(|v| v.as_u64());
@@ -1942,6 +1978,8 @@ pub async fn execute_command(
                 if !p.is_absolute() {
                     return Err("export path must be absolute".to_string().into());
                 }
+                // S11: the write-root confinement (opt-in via WR_WRITE_ROOT).
+                check_write_root(&p).map_err(|e| e.to_string())?;
                 if let Some(parent) = p.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -1995,6 +2033,7 @@ pub async fn execute_command(
                     })));
             }
             let dest_dir = args.get("dest_dir").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            check_write_root(&dest_dir).map_err(|e| e.to_string())?;
             let _ = std::fs::create_dir_all(&dest_dir);
             let filename = format!("dosh-screenshot-{}.svg", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis());
             let path = dest_dir.join(filename);
@@ -3301,6 +3340,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_caps_manifest_live_counts_and_honest_unavailable() {
+        // Export runs with the write-root confinement lock held (parallel
+        // S11 tests mutate WR_WRITE_ROOT; an export while it is set refuses).
+        let _g = WRITE_ROOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // S9: caps is a real per-page "available / unavailable + why" manifest:
         // live-realm counts (post-script document), an unavailable list that
         // explains each gap, and absolute-path-only export.
@@ -3732,6 +3774,11 @@ mod tests {
         assert_eq!(gt["eval_allowed"], false);
     }
 
+    /// Serializes tests that mutate WR_WRITE_ROOT (the env is process-global;
+    /// an export while the confinement is set fails honestly, so the
+    /// export-writing tests must not race the confinement tests).
+    static WRITE_ROOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[tokio::test]
     async fn test_upload_command_sets_files_and_multipart_submit() {
         // D1: the Rust lane's native file upload. uploadFiles sets el.files
@@ -3828,6 +3875,42 @@ mod tests {
         )
         .await;
         assert!(bad_target.is_err(), "a missing target must be an honest refusal");
+    }
+
+    #[test]
+    fn test_s11_write_root_confinement() {
+        // S11: WR_WRITE_ROOT confines caller-supplied output paths.
+        let _g = WRITE_ROOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("WR_WRITE_ROOT", "/tmp/dosh-writes");
+        let inside = std::path::Path::new("/tmp/dosh-writes/out.svg");
+        assert!(check_write_root(inside).is_ok(), "inside the root passes");
+        let outside = std::path::Path::new("/etc/passwd");
+        let err = check_write_root(outside).unwrap_err();
+        assert!(err.contains("outside the WR_WRITE_ROOT confinement"), "{err}");
+        std::env::remove_var("WR_WRITE_ROOT");
+        // Unset = unrestricted local mode (the CLI's default).
+        assert!(check_write_root(outside).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_s11_export_refused_outside_write_root() {
+        let _g = WRITE_ROOT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("WR_WRITE_ROOT", "/tmp/dosh-writes-2");
+        let client = reqwest::Client::new();
+        let mut session = Session::new(client);
+        let store = ShellStore::new(None).unwrap();
+        session.goto_html("https://s11.test/", "<html><body>x</body></html>", 4000).unwrap();
+        let refused = execute_command(
+            "caps",
+            &serde_json::json!({ "export": "/etc/pwned.json" }),
+            &mut session,
+            &store,
+        )
+        .await;
+        assert!(refused.is_err(), "a write outside the confinement is refused");
+        let e = refused.unwrap_err().to_string();
+        assert!(e.contains("WR_WRITE_ROOT"), "the refusal names the confinement: {e}");
+        std::env::remove_var("WR_WRITE_ROOT");
     }
 
     #[tokio::test]

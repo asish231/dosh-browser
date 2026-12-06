@@ -2215,7 +2215,12 @@ pub async fn video_transcript_with(
             "what_next": "the video may have no subtitles; try video_audio_only and transcribe externally",
         });
     }
-    let _ = tmp_dir.into_path(); // keep produced files on disk
+    // S19: the temp dir is TEMPORARY. The transcript and per-file sha256
+    // ride the result; the TempDir guard cleans up on drop — the old
+    // into_path() leaked a directory per subtitle call. Callers that need
+    // the raw files copy them out before this return (they are listed in
+    // `files` with their hashes).
+    drop(tmp_dir);
     serde_json::json!({
         "status": "ok",
         "url": url,
@@ -2223,6 +2228,7 @@ pub async fn video_transcript_with(
         "transcript": transcript,
         "transcript_truncated": truncated,
         "stderr_tail": stderr_tail,
+        "temp_cleanup": "subtitle scratch dir removed after extraction",
     })
 }
 

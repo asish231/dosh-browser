@@ -49,6 +49,11 @@ pub struct SkillionRunnerSpec {
     pub kind: String, // "js" | "wasm" | "proc"
     #[serde(default)]
     pub entry: String,
+    /// S1/topic-08: proc skillions exec DIRECT argv — no shell. The old
+    /// `sh -c <string>` lane is closed: a string entry for a proc runner
+    /// is refused (a shell behind a signature was the RCE class).
+    #[serde(default)]
+    pub argv: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +411,7 @@ pub fn builtin_design_harvest_manifest() -> SkillionManifest {
         runner: SkillionRunnerSpec {
             kind: "wasm".to_string(),
             entry: "harvest.wasm".to_string(),
+            argv: vec![],
         },
         inputs: json!({
             "type": "object",
@@ -1175,11 +1181,21 @@ pub fn run_skillion(
             // tokio::process + wall budget from manifest.cost.wall_ms. The old
             // std wait_with_output() blocked FOREVER on a hanging child.
             let wall_ms = manifest.cost.wall_ms.max(1);
-            let artifact_cmd = artifact.clone();
+            // S1: argv-exec ONLY. A proc skillion without a non-empty
+            // runner.argv is refused — no shell interpretation of any
+            // string, ever (the `sh -c` lane is dead).
+            if manifest.runner.argv.is_empty() {
+                let err = format!(
+                    "proc skillion '{}' declares no runner.argv: direct argv exec is the                      required condition (the shell lane is closed by S1/topic-08)",
+                    manifest.name
+                );
+                record_audit(store, &manifest.name, "proc", &cur_origin, &granted_caps, Some(0), 0, "denied_no_argv", &err);
+                return Err(err);
+            }
+            let artifact_argv = manifest.runner.argv.clone();
             let proc_fut = async move {
-                let mut child = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&artifact_cmd)
+                let mut child = tokio::process::Command::new(&artifact_argv[0])
+                    .args(&artifact_argv[1..])
                     .env_clear()
                     .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                     .stdin(Stdio::piped())
@@ -1405,7 +1421,7 @@ mod tests {
         assert_eq!(audit2[0]["fuel_measurement"], "unmeasured");
     }
 
-    fn proc_manifest(name: &str, artifact: &str, wall_ms: u64, seed_hex: &str) -> SkillionManifest {
+    fn proc_manifest(name: &str, artifact: &str, wall_ms: u64, seed_hex: &str, argv: Vec<&str>) -> SkillionManifest {
         let sha = hex::encode(Sha256::digest(artifact.as_bytes()));
         let sig = sign_skillion_ed25519(name, "1.0.0", &sha, seed_hex).unwrap();
         SkillionManifest {
@@ -1414,7 +1430,11 @@ mod tests {
             version: "1.0.0".to_string(),
             description: "test proc".to_string(),
             instructions: String::new(),
-            runner: SkillionRunnerSpec { kind: "proc".to_string(), entry: String::new() },
+            runner: SkillionRunnerSpec {
+                kind: "proc".to_string(),
+                entry: String::new(),
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+            },
             inputs: json!({}),
             outputs: json!({}),
             capabilities: vec![],
@@ -1440,8 +1460,8 @@ mod tests {
         let kp_a = ring::signature::Ed25519KeyPair::from_seed_unchecked(&hex::decode(SEED_A).unwrap()).unwrap();
         set_operator_pubkey(&store, &hex::encode(kp_a.public_key().as_ref())).unwrap();
         // sleep 30 with a 300ms budget: must be killed quickly, not block forever.
-        let m = proc_manifest("hang.test", "sleep 30", 300, SEED_A);
-        install_skillion(&store, m, "sleep 30", None).unwrap();
+        let m = proc_manifest("hang.test", "sleep-30", 300, SEED_A, vec!["/bin/sleep", "30"]);
+        install_skillion(&store, m, "sleep-30", None).unwrap();
         let t0 = std::time::Instant::now();
         let res = run_skillion(&mut session, &store, "hang.test", &json!({}), false);
         let elapsed = t0.elapsed();
@@ -1455,6 +1475,27 @@ mod tests {
     }
 
     #[test]
+    fn test_proc_skillion_without_argv_is_refused() {
+        // S1: the shell lane is DEAD. A proc skillion declaring only a
+        // string entry (no runner.argv) is refused loudly — never sh -c.
+        let store = ShellStore::new(None).unwrap();
+        let mut session = Session::new(Client::new());
+        session.gate_proc_allowed = true;
+        session.goto_html("https://proc.example.com/", "<html><body></body></html>", 2000).unwrap();
+        use ring::signature::KeyPair;
+        let kp_a = ring::signature::Ed25519KeyPair::from_seed_unchecked(&hex::decode(SEED_A).unwrap()).unwrap();
+        set_operator_pubkey(&store, &hex::encode(kp_a.public_key().as_ref())).unwrap();
+        let m = proc_manifest("shell.test", "echo pwned", 5000, SEED_A, vec![]);
+        install_skillion(&store, m, "echo pwned", None).unwrap();
+        let res = run_skillion(&mut session, &store, "shell.test", &json!({}), false);
+        let err = res.unwrap_err();
+        assert!(err.contains("runner.argv"), "the refusal names the condition: {err}");
+        assert!(err.contains("S1"), "the refusal names S1: {err}");
+        let audit = list_audit(&store, 5).unwrap();
+        assert!(audit.iter().any(|a| a["skillion"] == "shell.test" && a["verdict"] == "denied_no_argv"));
+    }
+
+    #[test]
     fn test_proc_runner_success_and_pin_policy() {
         let store = ShellStore::new(None).unwrap();
         let mut session = Session::new(Client::new());
@@ -1465,7 +1506,7 @@ mod tests {
         // REFUSED — integrity-only self-signed authenticity is never
         // sufficient for OS subprocess capability (fail-closed, topic 08 P0).
         let artifact = "printf '{\"done\":1}'";
-        let m = proc_manifest("ok.test", artifact, 5000, SEED_A);
+        let m = proc_manifest("ok.test", artifact, 5000, SEED_A, vec!["/usr/bin/printf", "{\"done\":1}"]);
         let inst = install_skillion(&store, m, artifact, None).unwrap();
         assert_eq!(inst["authenticity"], "integrity_only_self_signed");
         assert!(inst["signature_disclosure"].as_str().unwrap().contains("authenticity NOT verified"));
@@ -1483,13 +1524,13 @@ mod tests {
         assert_eq!(get_operator_pubkey(&store).unwrap().as_deref(), Some(pub_a.as_str()));
 
         let artifact_b = "printf '{\"b\":1}'";
-        let mb = proc_manifest("evil.test", artifact_b, 5000, SEED_B);
+        let mb = proc_manifest("evil.test", artifact_b, 5000, SEED_B, vec!["/usr/bin/printf", "{\"b\":1}"]);
         let err = install_skillion(&store, mb, artifact_b, None).unwrap_err();
         assert!(err.contains("pin_mismatch"), "got: {err}");
 
         // Key A signature passes the pin.
         let artifact_a2 = "printf '{\"a\":2}'";
-        let ma = proc_manifest("pinned.test", artifact_a2, 5000, SEED_A);
+        let ma = proc_manifest("pinned.test", artifact_a2, 5000, SEED_A, vec!["/usr/bin/printf", "{\"a\":2}"]);
         let inst_a = install_skillion(&store, ma, artifact_a2, None).unwrap();
         assert_eq!(inst_a["authenticity"], "pinned_verified");
         let res_a = run_skillion(&mut session, &store, "pinned.test", &json!({}), false).unwrap();
@@ -1572,7 +1613,7 @@ mod tests {
             version: "1.0.0".to_string(),
             description: "records page loads".to_string(),
             instructions: String::new(),
-            runner: SkillionRunnerSpec { kind: "js".to_string(), entry: String::new() },
+            runner: SkillionRunnerSpec { kind: "js".to_string(), entry: String::new(), argv: vec![] },
             inputs: json!({}),
             outputs: json!({}),
             capabilities: vec!["emit".to_string()],

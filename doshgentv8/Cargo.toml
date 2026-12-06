@@ -5,3 +5,10 @@ members = ["core", "py"]
 [profile.release]
 debug = false
 opt-level = 2
+
+# Branch B (build_native.sh): compile OUR patched V8 15.2 tree instead of
+# the prebuilt crate. The vendored tree at vendor/v8 carries
+# patches-15.2/0001-doshgentv8-agentic-fork.patch (host clock, seeded RNG,
+# eval/wasm capability gates, isolate fuel).
+[patch.crates-io]
+v8 = { path = "vendor/v8" }

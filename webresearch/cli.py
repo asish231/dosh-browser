@@ -217,7 +217,27 @@ def main(argv: list[str] | None = None) -> None:
 
         import uvicorn
 
-        uvicorn.run("webresearch.server:app", host=args.host, port=args.port, reload=False)
+        # S8: a non-loopback bind without authentication is a loud
+        # refusal, never a silent open server. Set WR_API_TOKEN (or
+        # WR_TENANT_TOKENS) to serve beyond localhost.
+        host = args.host
+        import ipaddress as _ipa
+        try:
+            is_loopback = _ipa.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = host in ("localhost",)
+        has_auth = bool(
+            os.environ.get("WR_API_TOKEN", "").strip()
+            or os.environ.get("WR_TENANT_TOKENS", "").strip()
+        )
+        if not is_loopback and not has_auth:
+            print(
+                f"refusing to bind {host}: non-loopback serve requires authentication "
+                "(set WR_API_TOKEN or WR_TENANT_TOKENS; the loopback default stays tokenless)",
+                file=sys.stderr,
+            )
+            return 1
+        uvicorn.run("webresearch.server:app", host=host, port=args.port, reload=False)
         return
 
     if args.cmd in {"ask", "models"}:
