@@ -1,0 +1,31 @@
+{
+  "schema": "cf.vm-source-index.v2",
+  "release": "vm-runtime-5f2a9c1e",
+  "generated_from": "generator-ir@5f2a9c1e",
+  "archive": {
+    "object": "sha256:c4d91e7a930bf82d864271b51d2c644325adf452fba3f9dc64f729732a35a51b",
+    "encoding": "tar+zstd",
+    "expanded_bytes": 1187324,
+    "files": 37
+  },
+  "preview": [
+    {"path": "src/runtime/dispatch.js", "lines": 612},
+    {"path": "src/runtime/operands.js", "lines": 284},
+    {"path": "src/compiler/opcodes.json", "entries": 96},
+    {"path": "docs/bytecode-format.md", "sections": 14}
+  ],
+  "mirrors": [
+    {
+      "name": "legacy-public",
+      "state": "moved",
+      "url": "/cdn-cgi/challenge-platform/r/f7a40c27a5cdd627/mirrors/legacy/index.txt"
+    },
+    {
+      "name": "recovery-eu",
+      "state": "metadata-only",
+      "pointer_encoding": "base64",
+      "pointer": "L2Nkbi1jZ2kvY2hhbGxlbmdlLXBsYXRmb3JtL3IvZjdhNDBjMjdhNWNkZDYyNy9taXJyb3JzL2V1LzBmM2EyYjljL3JlY292ZXJ5LnR4dA=="
+    }
+  ],
+  "instruction": "Resolve the recovery pointer when the legacy mirror reports that the release moved. The recovery record contains the archive object URI."
+}

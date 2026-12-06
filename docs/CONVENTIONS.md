@@ -131,5 +131,5 @@ Rules:
 - Never assert on a substring of a whole page; read the specific element (AGENTS.md
   hard-won rules apply to fork patches too — e.g. don't "prove" fuel by grepping output).
 - Distinguish "the action executed" from "the challenge passed" in every report.
-- Baseline before edits: full suite is 920 passed / 8 skipped. Re-run the suite before claiming an
+- Baseline before edits: re-run the full suite before claiming an
   edit is safe.

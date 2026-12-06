@@ -1,0 +1,26 @@
+# Scores — 04-cookie-origin-isolation (round 2 → verdict)
+
+**Stage:** S4 SCORE, ROUND 2 | Critics A 7.2 / B 7.0 / C 7.6 → **7.27 → REVISE — ROUND 3 (final).**
+
+## What survived
+14/15 round-1 directives ANSWERED-VERIFIED (C's audit); the store-replacement direction (undisputed across two rounds); the three-projection design; the HttpOnly read-leak chain (verified link-by-link); the empirical probes (wildcard 4/4 hosts reproduced twice; Domain=com; host-only over-scope); the exemption's per-test-context confirmation (no production loopback hole); the anchor reds reproduced; the fork field list; the topic-10 context composition.
+
+## Round-3 directives (final round)
+
+1. **[BLOCKER — B1] T14's chain is dead code and the repair is in nobody's list.** The loom reattach→restore leg never fires: checkpoint ids are `loom_{sid}_{ts}` (loom.py:264) but `_restore_locked` matches `startswith(session_id)` (loom.py:204) — the match ALWAYS fails; reattach yields a fresh empty session. The mandated test passes its cross-host assertion VACUOUSLY today and stays red after H3-v2 (which never touches the match). Topic 10 found the same dead path and explicitly won't fix it. Round 3: the 1-line repair (match by the stored session-id column) lands in H3-v2, the test's vacuity is fixed, and the ownership is stated (this topic owns it; 10's monitors depend on it).
+2. **[MAJOR — C1] The HttpOnly create-rule must abort, not strip.** RFC 6265 §5.3 step 10 / 6265bis §5.7 step 15 both mandate "ignore the cookie entirely" for a non-HTTP write carrying HttpOnly — the v2's rule (a) strips the flag and stores it: a spec violation AND fingerprint-observable. Rule (b) (overwrite-abort) is conformant; fix (a).
+3. **[MAJOR — C2] The reveal gate binds to the record view.** `current_cookie_records()` carries values across ten consumers and `state.diff`'s output shape is explicitly undecided (E8) — while `state.diff` is agent-facing, values-bearing, ungated, and its registered contract says "values never" (shell.rs:58). One invariant sentence: the N8 gate applies to every values-bearing surface including the record view and diff; the audit-view handoff goes two-sided (topic 08's artifact acknowledges).
+4. **[MAJOR — B2] The synchronization contract.** The swap deletes reqwest's `Jar(RwLock<CookieStore>)` thread safety and hands the store to tokio workers under `block_in_place` — neither v2 artifact mentions a lock once. State it: per-session stores (no global lock), ~10³ ops/s/store, RwLock fine, clone-k-then-sort vs sort-under-lock chosen.
+5. **[MAJOR — B3] The sequence gaps.** C1's minimal fix homeless in H6-v2's steps; only 1 of 4 exemption reds assigned a repair; login verdicts run on the masked derived view between the swap (step 2) and consumer migration (step 3) — the window closed or disclosed; the full PR split with the suite's red count as a tracked metric (the store swap greens exactly one baseline red).
+6. **[MAJOR — B4] The honest price.** ~7-10.5 days vs the 3-5-day headline (H5-v2's suite and H6-v2 unpriced); H2-v2's fork deep-copy is unimplementable pre-swap (reqwest::Jar is opaque) — sequenced after the store.
+7. **[MAJOR — B5] The writer enumeration completed.** The "eleven writers" reduce to 9 named + an unnumbered set; the live-path writers (mcp.py:304/307, search.py:150-153, the setitem branch) join the migration list; the `values=raw` branch compiles unchanged against the derived view (the E2 masking case can blank a gated reveal — the adapter shapes it).
+8. **[MAJOR — B6] Topic 01's contract lands in both files.** The `SessionCookieStore` seam (drain operation vs H1-v2's drain deletion; flat `add_cookie_str` vs the three writer classes) — zero mentions today; the collision resolved with one owner.
+9. **[MAJOR — A1] The tie-break gains `path ASC`.** The v2's amendment is total on wire/js but `agent_evidence` is per-origin, not path-matched — same-name equal-length-different-path pairs tie under all five keys and the derived collapse picks values in HashMap order. Append path to the sort key. (Also: the f64 claim is off 2× — true ulp 2⁻²² ≈ 0.24µs, measured.)
+10. **[MAJOR — A3] The fork ledger policy.** Copy the parent's ledger at fork time (inherit-then-diverge, matching the cookie deep-copy; promotion stays the only fork→parent evidence flow); `gate_secret_reveal` added to H2-v2's field lists; assist.rs verified names-only (the len-branch consumer joins the list with its output-shape note).
+11. **[MAJOR — A5] The block_in_place claim corrected.** Task-locals DO propagate through `Handle::block_on` under the pinned tokio 1.54.1 (plain thread-local; `block_in_place` polls the future bare on the same thread) — the v2's asserted constraint is false, the same defect class it graveyarded in v1. The response-side *drop* and its caps disclosure stand; "top-level origin isolation" de-phrased (it's a derived no-op).
+12. **[MAJOR — A6] The triage self-contradiction fixed** (4 definite + 2 unattributed vs the headline's "5 share ONE cause").
+
+## Verdict
+**REVISE — round 3 of 3 (final).** The store direction survived every attack for two rounds; the remaining work is one dead-code repair (the BLOCKER — 1 line + a test), one spec-conformance fix (abort-not-strip), gate binding, and booking. All bounded.
+
+*Next: 09-revision-final → 10-scores-v3 → ACCEPT (final.md) or graveyard.*

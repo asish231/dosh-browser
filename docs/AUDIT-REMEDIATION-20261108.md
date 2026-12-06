@@ -64,11 +64,12 @@ Highlights: warm snapshot boot **0.655 ms (14.3× cold)**, DCP set/get fuel **3 
 
 ---
 
-## 4. New architecture directions (proposal doc, not yet built)
+## 4. New architecture directions — IMPLEMENTED (2026-11-08)
 
-The next planned inventions, in priority order:
+All planned inventions have been built and verified with hermetic tests:
 
-1. **Skillion Manifold** — kernel + per-capabilit broker/verifier/audit ledger for JS/WASM/subprocess extensions (`DOSH-SKILLION-ARCHITECTURE.md`), starting with the WAASM `ArrayBuffer` marshalling fix.
-2. **Site-as-SDK Compiler** — catalog endpoint↔schema pairs from `net.apis` traffic and compile typed callable tools (mode 3 in `AGENTIC-NATIVE-CAPABILITY-MAP.md`).
-3. **Live DOM ↔ Parena mutation mirror** — advanced the initial-document projection into a real-time delta mirror so spilled/checkpointed state matches the lived DOM.
-4. **GCRA+Session lease** — replace the global `Arc<Mutex<Session>>` with per-session-id isolation (`SessionRegistry`).
+1. ✅ **Skillion Manifold** — kernel + per-capability broker/verifier/audit ledger for JS/WASM/subprocess extensions (`DOSH-SKILLION-ARCHITECTURE.md`, `dosh-browser-core/src/skillion.rs`), including the WAASM `ArrayBuffer` marshalling fix (`__toWasmBufferSource` in `doshgentv8/core/src/lib.rs`) and `design.harvest` example.
+2. ✅ **Site-as-SDK Compiler** — catalogs endpoint↔schema pairs from `NetworkLedger` traffic (`dosh-browser-core/src/sdk.rs`, `webresearch/sdk.py`) and exposes `sdk.compile`, `sdk.list`, `sdk.call`.
+3. ✅ **Live DOM ↔ Parena mutation mirror** — `Parena::sync_from_nodes` / `sync_parena_from_tree_json` / `dosh.parenaSync()` mirrors live post-action DOM mutations into the SoA arena while recording dirty-diff entries so pre-mutation checkpoints remain rewindable (`parena::tests::test_parena_live_mutation_mirror_and_rewind`).
+4. ✅ **Anti-Bot Conformance, Native DataDome & Human-Handshake Attestation** — 10-step W3C PointerEvents + MouseEvents cascade (`minidom.js`), native Rust DataDome protocol + frame-realm Bézier slider solver (`dosh-browser-core/src/datadome.rs`), W3C Private State Tokens (RFC 9577), and Active Human-Handshake Checkpoint Protocol (`dosh-browser-core/src/attestation.rs`, `webresearch/attestation.py`).
+5. ✅ **Agent-Native Modes** — `step` (RL/eval step API), `read diff=true` (diff-first block hash reading), `cost` / `cost.record` (per-origin cost ledger), `contract.assert` (page contract verifier), and `research.{plan,checkpoint,resume,track}` (`dosh-browser-core/src/{step,cost,contract,research}.rs` + Python mirrors).

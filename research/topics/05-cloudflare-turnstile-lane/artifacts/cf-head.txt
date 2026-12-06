@@ -1,0 +1,43 @@
+HTTP/2 302 
+date: Sun, 29 Nov 2026 12:11:11 GMT
+content-length: 0
+set-cookie: prov=bfc91f6d-f6ff-4625-b764-612d39e5da99; expires=Mon, 29 Nov 2027 12:11:11 GMT; domain=.stackoverflow.com; path=/; secure; samesite=none; httponly
+set-cookie: __cflb=02DiuFA7zZL3enAQJD3AX8ZzvyzLcaG7vronJgYZqUwgY; HttpOnly; SameSite=None; Secure; Path=/; Expires=Mon, 30 Nov 2026 11:11:11 GMT
+set-cookie: prov=bfc91f6d-f6ff-4625-b764-612d39e5da99; Path=/; HttpOnly; Domain=stackoverflow.com
+set-cookie: __cf_bm=xUZjoWDlFdpeVSHK5HJdchcY23nNLdLr17nIHJ0InCc-1795954271.15884-1.0.1.1-lq5C1KT7s3BzHp1jopfyHCOnlrJLDNBcFbTPm4xf1artmuT.UqmeyKI8lCZXx.Whu5L0FekknFpcgy_WOBxnLIzZztxZFhLOsAxzSz2YG4Hizx9fzV.dIw4Yr3kz1gIHtXPn8CEgxz1aWIxC9e6x.TI3b.lZJrv41tpQNVoG7bA; HttpOnly; SameSite=None; Partitioned; Secure; Path=/; Domain=stackoverflow.com; Expires=Sun, 29 Nov 2026 12:41:11 GMT
+location: /questions
+cf-ray: a6218372bff559e7-DEL
+cf-cache-status: DYNAMIC
+cache-control: private
+server: cloudflare
+x-worker-origin-response-time: 243000000
+strict-transport-security: max-age=31536000; includeSubDomains
+x-dns-prefetch-control: off
+content-security-policy: upgrade-insecure-requests; frame-ancestors 'self' https://stackexchange.com
+feature-policy: microphone 'none'; speaker 'none'
+x-clacks-overhead: GNU Terry Pratchett
+x-frame-options: SAMEORIGIN
+x-request-guid: c7afbe8a-4996-47a0-89e5-67f1840391f7
+
+HTTP/2 403 
+date: Sun, 29 Nov 2026 12:11:11 GMT
+content-type: text/html; charset=UTF-8
+content-length: 5774
+accept-ch: Sec-CH-UA-Bitness, Sec-CH-UA-Arch, Sec-CH-UA-Full-Version, Sec-CH-UA-Mobile, Sec-CH-UA-Model, Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform, Sec-CH-UA, UA-Bitness, UA-Arch, UA-Full-Version, UA-Mobile, UA-Model, UA-Platform-Version, UA-Platform, UA
+cf-mitigated: challenge
+content-security-policy: default-src 'none'; script-src 'nonce-ttQUDHoRzUTJIT8HCP11su' 'unsafe-eval' https://challenges.cloudflare.com; script-src-attr 'none'; style-src 'unsafe-inline'; img-src 'self' https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; frame-src 'self' https://challenges.cloudflare.com blob:; child-src 'self' https://challenges.cloudflare.com blob:; worker-src blob:; form-action http: https:; base-uri 'self'
+server: cloudflare
+critical-ch: Sec-CH-UA-Bitness, Sec-CH-UA-Arch, Sec-CH-UA-Full-Version, Sec-CH-UA-Mobile, Sec-CH-UA-Model, Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform, Sec-CH-UA, UA-Bitness, UA-Arch, UA-Full-Version, UA-Mobile, UA-Model, UA-Platform-Version, UA-Platform, UA
+cross-origin-embedder-policy: require-corp
+cross-origin-opener-policy: same-origin
+cross-origin-resource-policy: same-origin
+origin-agent-cluster: ?1
+permissions-policy: accelerometer=(),camera=(),clipboard-read=(),clipboard-write=(),geolocation=(),gyroscope=(),hid=(),magnetometer=(),microphone=(),payment=(),publickey-credentials-get=(),screen-wake-lock=(),serial=(),sync-xhr=(),usb=(),xr-spatial-tracking=*
+referrer-policy: same-origin
+server-timing: chlray;desc="a6218374691559e7"
+x-content-type-options: nosniff
+x-frame-options: SAMEORIGIN
+set-cookie: __cf_bm=ZAemfC.3hD8e3EA7y6yKk1GSmzGOzyrNY9xHgW0YUtg-1795954271.4218884-1.0.1.1-KwRbbazc23291Mkr9G_kuOmoNfbGVzOuRvsv4gwQfGW0iQgIbHJ8nFpVLQTRy44QXucFw9E.QAHvcHvq5OrBQKbmY7B8_h9Mf4fJ7pL416SsacX49MIEEzUv.dTiLyVtynSJFRT7Mp_EyXeM13z8PM7tYWPx_WHVupJQWoRDUxk; HttpOnly; SameSite=None; Partitioned; Secure; Path=/; Domain=stackoverflow.com; Expires=Sun, 29 Nov 2026 12:41:11 GMT
+x-dns-prefetch-control: off
+cf-ray: a6218374691559e7-DEL
+

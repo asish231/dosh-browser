@@ -2,7 +2,7 @@
 
 **A spec/plan for an agent-native execution substrate layered on standard WebAssembly.**
 
-Status: PROPOSAL / PLAN (not implemented)
+Status: IMPLEMENTED as a Rust/JS host-layer integration (`doshgentv8/core/src/lib.rs` `globalThis.waasm` + `dosh-browser-core/src/skillion.rs` over stock `v8` 152.2.0; C++ Liftoff compiler patches in `doshgentv8/base/` are uncompiled Branch B source patches)
 Owner: asish231
 Context: companion project to `dosh-browser` (an LLM-native browser, built from scratch)
 

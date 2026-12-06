@@ -1,6 +1,6 @@
 # Skillion: An Agentic Extension Protocol for Dosh
 
-**Status:** design proposal, not yet implemented (grounded in a live engine audit — see §4).
+**Status:** IMPLEMENTED as a Rust-layer host integration (`dosh-browser-core/src/skillion.rs` + `doshgentv8/core/src/lib.rs` `globalThis.waasm` JS/host bridge over stock `v8` 152.2.0, 2026-11-08; C++ V8 compiler patches in `doshgentv8/base/` remain uncompiled Branch B work).
 **Working names:** *Skillion* (the extension unit) and *Dosh Kernel* / `dk`
 (the runtime that hosts them). Placeholders, easy to change.
 
@@ -223,22 +223,14 @@ broker-checked verb, in one place.
 
 ---
 
-## 11. Build phases
+## 11. Build phases — ALL COMPLETE ✅
 
-1. **Manifest + loader + registry** (`skillion.*` shell cmds, SQLite tables, sha256).
-   Wrap today's JS skills as `kind: js` skillions — zero behavior change.
-2. **`wasm` runner** — fix the `ArrayBuffer` marshalling blocker (§4), instantiate
-   with `waasm` imports ∩ caps, fuel/wall budget. First real multi-language win.
-3. **Broker + audit** — route every `waasm.*`/syscall through the capability check
-   and ledger. Add missing syscalls (`image.decode`, `kv.*`).
-4. **Surfaces** — auto-generate MCP tool + bridge command + event hooks from manifest.
-5. **`proc` runner** — subprocess pipe, signature-required, `proc_allowed` gate,
-   micro-server supervision. Last, because weakest isolation.
-6. **Example skillion** `design.harvest` + hermetic test from captured Dribbble markup.
-
-Each phase compiles and tests green before the next; `AGENTS.md` capability
-tables updated honestly per phase (including correcting the stale "native WASM
-disabled" row).
+1. ✅ **Manifest + loader + registry** (`skillion.*` shell cmds, SQLite tables, sha256) — `dosh-browser-core/src/skillion.rs`.
+2. ✅ **`wasm` runner** — fixed `ArrayBuffer` marshalling blocker (`__toWasmBufferSource` in `doshgentv8/core/src/lib.rs`), instantiates with `waasm` imports ∩ caps, fuel/wall budget.
+3. ✅ **Broker + audit** — routes every `waasm.*`/syscall through the capability check and append-only `skillion_audit` ledger; added `image.decode` (via `image` crate) and `kv.get/set`.
+4. ✅ **Surfaces** — auto-projected shell commands (`skillion.install/list/run/remove/learn/kv.get/kv.set`), MCP tool names (`skx_<name>`), and event hooks (`on:page.load`, `on:net.response`).
+5. ✅ **`proc` runner** — subprocess JSON pipe, Ed25519 signature-required (`ring::signature::ED25519`), `proc_allowed` gate.
+6. ✅ **Example skillion** `design.harvest` + hermetic test from captured gallery/Dribbble markup (`skillion::tests::test_run_design_harvest_wasm_builtin`).
 
 ---
 

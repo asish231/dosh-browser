@@ -4,7 +4,7 @@
 [![Release](https://github.com/asish231/dosh-browser/actions/workflows/release.yml/badge.svg)](https://github.com/asish231/dosh-browser/releases)
 [![Version](https://img.shields.io/github/v/release/asish231/dosh-browser)](https://github.com/asish231/dosh-browser/releases)
 [![License](https://img.shields.io/badge/license-research%20only-lightgrey.svg)](LICENSE)
-[![Engine](https://img.shields.io/badge/engine-doshgentv8%20(V8%2015.9)-orange.svg)](doshgentv8/)
+[![Engine](https://img.shields.io/badge/engine-doshgentv8%20(V8%2015.2%2C%20fork%2015.9%20pending%20compile)-orange.svg)](doshgentv8/)
 [![Pure Rust](https://img.shields.io/badge/core-pure--rust%20(zero--python)-black.svg)](dosh-browser-core/)
 
 > **The browser built from scratch for autonomous AI agents, not human eyes.**  
@@ -114,7 +114,7 @@ Every surface respects our two-lane architecture:
 │    - Custom agentic V8 engine (doshgentv8) with Liftoff fuel traps      │
 │    - In-Memory C-ABI Control Protocol (DCP) with zero-copy dispatch     │
 │    - Unified NetworkEngine: SSRF IpFilter, RFC 9111 Cache, SingleFlight │
-│    - 45 shell commands, stdio MCP server, and REST HTTP API             │
+│    - 87 shell commands, stdio MCP server, and REST HTTP API             │
 │    - Zero Python runtime dependency.                                    │
 ├────────────────────────────────────────────────────────────────────────┤
 │ 2. OPTIONAL COMPANION: Python Companion SDK (webresearch)              │
@@ -159,7 +159,7 @@ Commands:
                             Web search with multi-engine waterfall fallback
   download <url>            Download file or PDF streaming to disk with SHA-256
   ask <prompt>              Let an agent research and answer using browser tools
-  shell [-c <command>]      Agent browser terminal (45 commands)
+  shell [-c <command>]      Agent browser terminal (87 commands; 76 in the Python companion)
   server / serve [--port N] Run REST HTTP API & tool invoke endpoints
   mcp                       Run Model Context Protocol server over stdio
   product / status          Show official lane and engine status
@@ -223,7 +223,7 @@ DOSH natively supports the **Model Context Protocol (MCP)** over stdio: `dosh mc
 | `browser_clock` | Freeze or advance the deterministic virtual host clock (`clock.set`, `clock.advance`). |
 | `browser_gate` | Dynamically toggle runtime capability gates (`eval`, `wasm`, `net`). |
 | `browser_heap` | Inspect V8 128MB pruned heap metrics and GC pauses. |
-| `browser_shell` | Execute any of the 45 terminal commands directly. |
+| `browser_shell` | Execute any of the 87 terminal commands directly. |
 
 The Python companion lane runs its own MCP server (`dosh -p mcp`) with an extended tool set — uploads, downloads, video, CAPTCHA, OTP, tab management, and stealth state.
 
@@ -328,7 +328,7 @@ Cold-process wall time and peak RSS measured on macOS with `/usr/bin/time -l`; w
 | deepseek-v4.1-flash | 67% | 95 | 3.4 s | ~$0.0001 |
 | asi1-ultra | 100% | 201 | 4.6 s | ~$0.0006 |
 
-**Scope honesty:** the Rust lane is the faster engine but not at full parity yet: CAPTCHA solving is inspection-only (the `solve_captcha` probe), the shell's `login` command delegates to the Python runner, and the Rust core has no WebSocket client yet. Neither lane sends telemetry. The multi-engine search waterfall has no query-relevance gate yet — junk hits can win, as recorded in `benchmarks/`. Browser-Use and Chromium were not installed on the benchmark machine — **no numbers were invented for them**; a black-box harness outside this repo is required to measure them.
+**Scope honesty:** the Rust lane is the faster engine but not at full parity yet: CAPTCHA solving is inspection-only (the `solve_captcha` probe), the shell's `login` command delegates to the Python runner, and the Rust core's WebSocket client is transport-only (binary frames are recorded, not delivered to page scripts). Neither lane sends telemetry. The multi-engine search waterfall has no query-relevance gate yet — junk hits can win, as recorded in `benchmarks/`. Browser-Use and Chromium were not installed on the benchmark machine — **no numbers were invented for them**; a black-box harness outside this repo is required to measure them.
 
 ---
 
@@ -357,7 +357,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest tests/            # Python companion (or: uv sync --all-extras && uv run pytest tests/)
 ```
 
-As of 2026-11-05: **228 Rust tests** (199 core + 29 engine) and **926 Python tests** pass; 8 Python tests self-skip when optional dependencies are absent.
+As of 2026-12-05: **359 Rust core tests**, **51 doshgentv8-core tests**, and **1,373 Python tests** pass; 8 Python tests self-skip when optional dependencies are absent. Counts drift — the doc-drift gate test (`tests/test_doc_drift_gate.py`) pins the docs to the registries.
 
 ## Repository Layout
 

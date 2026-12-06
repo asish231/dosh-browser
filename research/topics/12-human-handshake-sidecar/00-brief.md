@@ -1,0 +1,22 @@
+# Brief 12 — Human-Handshake Sidecar (Visible UI)
+
+## Problem
+The attestation protocol (`docs/DOSH-ANTI-BOT-PREVENTION-AND-ATTESTATION-SPEC.md` §6) designs the deadlock-breaker as: "Project Challenge to Mirrored Sidecar (`sidecar://device-hub/mirror`); User Solves Challenge Directly in Visible UI." The shell-level protocol EXISTS and is tested (`attestation inspect/handshake/resume` — freeze virtual clock, Parena + session checkpoint, epoch lock, yield `human_handshake_required`, resume with clearance verification; W3C PST store, clearance cookie vault). **But no visible UI was ever built** — the human half is missing, so hard challenges (interactive Turnstile, hCaptcha, WebAuthn prompts) still dead-lock the agent. The docs' own goal ("zero scraping deadlocks", "95%+ passive clear") is unreachable without it. Also related: no screencast/live session view exists (audit gap B6), so the operator can't see what the agent sees.
+
+## Evidence base
+- Rust `attestation.rs` (39.8KB): inspect/handshake/resume + PST (RFC 9577) + clearance vault; honest verdicts (`ok | human_handshake_required`, clearance probe).
+- Session freeze machinery: checkpoints (Parena rewind, `parena.rs` sync_from_nodes), epoch fencing, virtual-clock freeze — all exist and tested.
+- The attach bridge (`server.rs` `/v1/attach` WS) carries commands but not pixels.
+- Topic 03 (pixel raster) is the visual-feed dependency; topic 06 (persona) makes the challenge even reachable; topic 01 (TLS/proxy) reduces how often the handshake is needed.
+- No screenshots/pixels yet → the sidecar's FIRST version may need the SVG diagram + DOM/action-surface projection instead of pixels (design for both).
+
+## What the research must answer
+1. **The sidecar architecture:** what is it, concretely? Options to compare: (a) a local web UI served by the Rust server (`/v1/sidecar`) that connects over the same attach WS and renders the live session via the topic-03 raster stream (or SVG+ACD projection pre-raster); (b) a native terminal UI (ratatui-class) over stdio; (c) a plain "open this HTML file" mirror. Derive the security model: the sidecar can DRIVE the session (solve the challenge) — it needs the same auth as `/v1/attach` (topic 08's token model is a precondition) + an explicit per-handshake consent nonce so a compromised page can't just open the sidecar itself (derive the CSRF/Origin/nonce composition).
+2. **The handshake UX contract:** the exact state machine the operator sees: `challenge_detected → freeze confirmed → mirror rendered → human solves → clearance verified → resume` — every state with its honest display (what the agent was doing, what the challenge wants, time budget, what resume restores). Derive what the sidecar must NOT show (secrets — compose with the redaction chokepoint from topic 08).
+3. **Input path:** the human's solution (click coordinates on a canvas challenge, checkbox, drag) must enter through the OWNED trusted-event lanes (`minidom.js` `_dispatchClickSequence` with `isTrusted:true` — the engine's honest input model) — derive how a UI click maps to a trusted engine event without spoofing (it's a real human click through the owned input surface — prove this is exactly the spec's "legitimate human action" and not event forgery; cite where the engine's input seam accepts external trusted input today — `browser_act`/`act` dispatch lanes).
+4. **Timeout/abandon semantics:** the agent is frozen mid-task — what's the honest wake contract if the human never comes? (configurable wall budget from topic 07 → honest `human_abandoned` verdict; the session stays checkpointed for later resume — derive the state persistence).
+5. **The wait-for-human math:** model operator availability (response-time distribution) vs agent task economics — derive the expected cost of deadlock-with-sidecar vs deadlock-without (today: infinite hang or failed task) — state assumptions explicitly.
+6. **Test plan:** hermetic sidecar tests with a fake challenge page (click-the-checkbox fixture), consent-nonce security tests, freeze/resume roundtrip, screencast-bandwidth assertions (ties to topic 03's dirty-rect math).
+
+## Success looks like
+The architecture decision with security model and derivations, the UX state contract, the trusted-input composition proof (why this is the honest lane), the abandonment semantics, file/change list (server routes, WS message types, the UI artifact), and the test plan.

@@ -28,3 +28,7 @@ downloads/
 # Reference clones (read-only, not our code)
 research_repos/*/
 !research_repos/PROJECT_REVIEW.md
+
+# Staged for the native fork build (re-vendor with doshgentv8/build_native.sh)
+doshgentv8/vendor/
+doshgentv8/.perch/

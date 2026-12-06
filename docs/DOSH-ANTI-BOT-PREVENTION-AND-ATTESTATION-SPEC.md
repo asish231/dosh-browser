@@ -395,7 +395,7 @@ Every capability specified in this document maps to a verified source artifact i
 
 | Mechanism | Repository Source File | Evidence & Test Verification |
 | :--- | :--- | :--- |
-| **TLS JA4 & HTTP/2 Impersonation** | [`webresearch/fetch.py`](file:///Users/asishsharma/dosh-browser/webresearch/fetch.py#L218-L250) | `curl_cffi` session reuse; live JA4 probe: `t13d1516h2_8daaf6152771_b186095e22b6`. |
+| **TLS JA4 & HTTP/2 Impersonation** | [`webresearch/fetch.py`](file:///Users/asishsharma/dosh-browser/webresearch/fetch.py#L218-L250) | `curl_cffi` chrome146 session reuse (Python lane) + wreq/BoringSSL Chrome-146 lane behind `tls-parity` (Rust); measured JA4 pin `t13d1516h2_8daaf6152771_d8a2da3f94cd` — byte-equal to the design pin on BOTH stacks (tls.peet.ws, 2026-11-30, two independent firings; `PERSONA_146_JA4` in `webresearch/fetch.py:27` and `dosh-browser-core/src/persona.rs:38`, const-asserted in `persona.rs:86`). The identity label is honest: two-emulation-stack convergence, NOT a first-party capture. |
 | **Native Function Cloaking** | [`tests/test_stealth_cloaking.py`](file:///Users/asishsharma/dosh-browser/tests/test_stealth_cloaking.py) | 6 hermetic tests asserting `[native code]`, arity, name, and `TypeError` on invalid receivers. |
 | **Canvas 2D Software Raster** | [`tests/test_stealth_cloaking.py`](file:///Users/asishsharma/dosh-browser/tests/test_stealth_cloaking.py#L165) | Real software framebuffer with non-zero pixel bytes; passes hash entropy checks. |
 | **Bézier Kinematics & Easing** | [`webresearch/kinematics.py`](file:///Users/asishsharma/dosh-browser/webresearch/kinematics.py) | Mathematical cubic Bézier curve generator, Fitts's Law S-curve, and Gaussian micro-tremor. |
