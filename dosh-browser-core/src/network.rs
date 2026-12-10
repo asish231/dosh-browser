@@ -23,6 +23,8 @@ use crate::onion::onion_refusal;
 use crate::rate_limiter::RateLimiter;
 use crate::robots::RobotsStore;
 use crate::safebrowsing::is_blocked_host;
+// CookieStore brings Jar::cookies() into scope for the parity cookie fold.
+use reqwest::cookie::CookieStore as _;
 use crate::singleflight::SingleFlight;
 use crate::telemetry::{NetworkLedger, NetworkRecord, SealedRequest};
 use crate::trackers::TrackerGraph;
@@ -82,6 +84,13 @@ pub struct NetworkRequest {
     pub client_origin: Option<String>,
     pub caused_by: Option<String>,
     pub is_subresource: bool,
+    /// A document NAVIGATION (iframe document load, form submission). Real
+    /// browsers do not CORS-gate navigations — a cross-origin iframe loads
+    /// without Access-Control-Allow-Origin (every captcha/embed widget
+    /// depends on this), and a form POST to another origin is not a CORS
+    /// response check. CORS applies to fetch()/XHR subresources, not to
+    /// document loads. SSRF, mixed-content, and tracker gates still apply.
+    pub is_navigation: bool,
     /// Sanitized JS call-site hint for the launch point (N9).
     pub initiator_stack: Vec<String>,
 }
@@ -128,6 +137,7 @@ impl NetworkRequest {
             client_origin: None,
             caused_by: None,
             is_subresource: false,
+            is_navigation: false,
             initiator_stack: Vec::new(),
         }
     }
@@ -398,9 +408,32 @@ impl NetworkEngine {
 
     /// RFC 6265 §5.4 Cookie header for a URL from the ORDERED store:
     /// domain+path matched cookies, longest path first, oldest first.
+    ///
+    /// The reqwest jar is folded in as the existence authority (H1b §4
+    /// coherence): page-JS `document.cookie` writes land there through
+    /// the session drain, and JS deletions remove them. Ordered entries
+    /// whose name no longer exists there must not ride; reqwest-jar
+    /// cookies missing from the ordered store (page writes) append after
+    /// the §5.4-ordered ones so the parity lane never DROPS a cookie the
+    /// default lane would send (a challenge-minted aws-waf-token /
+    /// datadome cookie silently vanishing is exactly that class).
     pub async fn cookie_header_for(&self, url: &Url) -> Option<String> {
         let host = url.host_str().unwrap_or("").to_lowercase();
         let path = url.path().to_string();
+        let reqwest_pairs: Vec<(String, String)> = self
+            .cookie_jar
+            .cookies(url)
+            .and_then(|h| h.to_str().ok().map(|s| s.to_string()))
+            .map(|s| {
+                s.split(';')
+                    .filter_map(|p| {
+                        let t = p.trim();
+                        t.split_once('=')
+                            .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let jar = self.ordered_jar.lock().await;
         let mut matched: Vec<&OrderedCookie> = jar
             .iter()
@@ -408,18 +441,33 @@ impl NetworkEngine {
                 let d = c.domain.trim_start_matches('.').to_lowercase();
                 (d.is_empty() || host == d || host.ends_with(&format!(".{d}")))
                     && (path.starts_with(&c.path) || c.path == "/")
+                    // Existence authority: a cookie deleted by page JS
+                    // (or by a Max-Age=0 response) is gone from the reqwest
+                    // jar — the ordered copy must not resurrect it.
+                    && reqwest_pairs.iter().any(|(n, _)| n == &c.name)
             })
             .collect();
-        if matched.is_empty() {
+        if matched.is_empty() && reqwest_pairs.is_empty() {
             return None;
         }
         matched.sort_by(|a, b| {
             b.path.len().cmp(&a.path.len()).then(a.created_ms.cmp(&b.created_ms))
         });
+        let mut pairs: Vec<(String, String)> = matched
+            .iter()
+            .map(|c| (c.name.clone(), c.value.clone()))
+            .collect();
+        // Page-written cookies (document.cookie → drain → reqwest jar)
+        // ride after the server-set §5.4-ordered ones, deduped by name.
+        for (n, v) in &reqwest_pairs {
+            if !pairs.iter().any(|(pn, _)| pn == n) {
+                pairs.push((n.clone(), v.clone()));
+            }
+        }
         Some(
-            matched
+            pairs
                 .iter()
-                .map(|c| format!("{}={}", c.name, c.value))
+                .map(|(n, v)| format!("{}={}", n, v))
                 .collect::<Vec<_>>()
                 .join("; "),
         )
@@ -578,21 +626,26 @@ impl NetworkEngine {
             self.rate_limiter.acquire(host).await;
         }
 
-        // 7. W3C CORS Gate
+        // 7. W3C CORS Gate — fetch()/XHR subresources only. Document
+        // NAVIGATIONS (iframe loads, form submissions) are not CORS-gated
+        // in real browsers; the response check below is skipped the same
+        // way.
         if let Some(ref client_origin) = req.client_origin {
-            let decision = self
-                .cors
-                .evaluate_request(client_origin, &parsed_url, &req.method, &req.headers)
-                .await;
+            if !req.is_navigation {
+                let decision = self
+                    .cors
+                    .evaluate_request(client_origin, &parsed_url, &req.method, &req.headers)
+                    .await;
 
-            match decision {
-                CorsDecision::PreflightRequired { .. } => {
-                    // Execute preflight OPTIONS request
-                    self.execute_preflight(client_origin, &parsed_url).await?;
+                match decision {
+                    CorsDecision::PreflightRequired { .. } => {
+                        // Execute preflight OPTIONS request
+                        self.execute_preflight(client_origin, &parsed_url).await?;
+                    }
+                    CorsDecision::SameOrigin
+                    | CorsDecision::SimpleRequest { .. }
+                    | CorsDecision::PreflightCached { .. } => {}
                 }
-                CorsDecision::SameOrigin
-                | CorsDecision::SimpleRequest { .. }
-                | CorsDecision::PreflightCached { .. } => {}
             }
         }
 
@@ -714,31 +767,103 @@ impl NetworkEngine {
         #[cfg(feature = "tls-parity")]
         if self.parity_client.is_some() {
             let pclient = self.parity_client.as_ref().unwrap();
-            let parsed_p = Url::parse(&req.url).map_err(|e| e.to_string())?;
-            let mut parity_headers = req_headers.clone();
-            if let Some(ordered) = self.cookie_header_for(&parsed_p).await {
-                if let (Ok(ck), Ok(cv)) = (
-                    wreq::header::HeaderName::from_lowercase(b"cookie"),
-                    wreq::header::HeaderValue::from_str(&ordered),
-                ) {
-                    parity_headers.insert(ck, cv);
+            // Parity redirect loop: the emulation client is one-hop by
+            // default; the ENGINE follows redirects itself so that EVERY
+            // hop is re-vetted against the IpFilter (the same per-hop
+            // SSRF closure the reqwest lane's custom policy provides),
+            // every hop's Set-Cookies land in the jars, and the Cookie
+            // header is re-folded for the hop's own URL. Bounded at 10
+            // (the reqwest lane's limit). 301/302/303 rewrite POST→GET
+            // (browser behavior); 307/308 replay method+body verbatim.
+            let method_orig = wreq::Method::from_bytes(req.method.as_bytes())
+                .map_err(|e| format!("invalid method {}: {e}", req.method))?;
+            let mut current_url = req.url.clone();
+            let mut current_method = method_orig.clone();
+            let mut current_body = req.body.clone();
+            let mut redirect_hops = 0usize;
+            let t0_p = crate::telemetry::epoch_ms_f64();
+            let (wresp, status_p, final_url_p, hop_origin_url) = loop {
+                let parsed_cur = Url::parse(&current_url).map_err(|e| e.to_string())?;
+                let mut hop_headers = navigate_headers(&current_url);
+                hop_headers.insert(
+                    "user-agent",
+                    HeaderValue::from_str(&self.config.user_agent)
+                        .unwrap_or(HeaderValue::from_static("dosh-browser")),
+                );
+                for (k, v) in &req.headers {
+                    if let (Ok(kh), Ok(vh)) = (HeaderName::try_from(k.as_str()), HeaderValue::try_from(v.as_str())) {
+                        hop_headers.insert(kh, vh);
+                    }
+                }
+                if let Some(ordered) = self.cookie_header_for(&parsed_cur).await {
+                    if let (Ok(ck), Ok(cv)) = (
+                        wreq::header::HeaderName::from_lowercase(b"cookie"),
+                        wreq::header::HeaderValue::from_str(&ordered),
+                    ) {
+                        hop_headers.insert(ck, cv);
+                    }
+                }
+                let mut builder_p = pclient.request(current_method.clone(), current_url.clone());
+                for (hk, hv) in hop_headers.iter() {
+                    builder_p = builder_p.header(hk.clone(), hv.clone());
+                }
+                if let Some(ref b) = current_body {
+                    builder_p = builder_p.body(b.clone());
+                }
+                let wresp = builder_p.send().await.map_err(|e| format!("parity dispatch: {e}"))?;
+                let status_p = wresp.status().as_u16();
+                let cur_uri = wresp.uri().to_string();
+                let is_redirect = matches!(status_p, 301 | 302 | 303 | 307 | 308);
+                if is_redirect && redirect_hops < 10 {
+                    if let Some(loc) = wresp
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string())
+                    {
+                        // Per-hop SSRF vet: a redirect target the filter
+                        // refuses is an error, never silently followed.
+                        let next = Url::parse(&cur_uri)
+                            .and_then(|base| base.join(&loc))
+                            .map(|u| u.to_string())
+                            .unwrap_or(loc.clone());
+                        if let Err(e) = self.ip_filter.check_url(&Url::parse(&next).map_err(|e| e.to_string())?) {
+                            return Err(format!("SSRF: parity redirect hop blocked: {e}"));
+                        }
+                        // Browser redirect semantics: 303 always, and
+                        // 301/302 historically, rewrite POST→GET and drop
+                        // the body; 307/308 replay verbatim.
+                        if matches!(status_p, 301 | 302 | 303) && current_method == wreq::Method::POST {
+                            current_method = wreq::Method::GET;
+                            current_body = None;
+                        }
+                        current_url = next;
+                        redirect_hops += 1;
+                        continue;
+                    }
+                }
+                break (wresp, status_p, cur_uri, current_url.clone());
+            };
+            // wreq reports the final target as the URI; the engine's own
+            // loop followed the hops, so this is the LAST hop's response.
+            // Response Set-Cookie harvest: the parity client carries no
+            // cookie store, so the engine's jars are updated HERE — the
+            // same contract the reqwest lane gets from its cookie_provider
+            // (H1b §4: both jars, so §5.4 ordering and page-JS visibility
+            // both hold). get_all preserves duplicates the header map
+            // would collapse. The hop's origin URL scopes the cookies.
+            {
+                let parsed_hop = Url::parse(&hop_origin_url).map_err(|e| e.to_string())?;
+                let sc_all: Vec<String> = wresp
+                    .headers()
+                    .get_all("set-cookie")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                for sc in &sc_all {
+                    self.set_cookie(sc, &parsed_hop).await;
                 }
             }
-            let method_p = wreq::Method::from_bytes(req.method.as_bytes())
-                .map_err(|e| format!("invalid method {}: {e}", req.method))?;
-            let mut builder_p = pclient.request(method_p, req.url.clone());
-            for (hk, hv) in parity_headers.iter() {
-                builder_p = builder_p.header(hk.clone(), hv.clone());
-            }
-            if let Some(ref b) = req.body {
-                builder_p = builder_p.body(b.clone());
-            }
-            let t0_p = crate::telemetry::epoch_ms_f64();
-            let wresp = builder_p.send().await.map_err(|e| format!("parity dispatch: {e}"))?;
-            let status_p = wresp.status().as_u16();
-            // wreq reports the final target as the URI (no redirects by
-            // default in the parity lane — an honest one-hop contract).
-            let final_url_p = wresp.uri().to_string();
             let mut resp_headers_p: HashMap<String, String> = wresp
                 .headers()
                 .iter()
@@ -940,11 +1065,15 @@ impl NetworkEngine {
             });
         }
 
-        // Validate CORS headers on response if origin was provided
+        // Validate CORS headers on response if origin was provided —
+        // EXCEPT for document navigations (iframe loads, form submits):
+        // real browsers do not CORS-check navigation responses.
         if let Some(ref client_origin) = req.client_origin {
-            if !CorsGate::is_same_origin(client_origin, &Url::parse(&req.url).unwrap()) {
-                CorsGate::validate_response(client_origin, false, &resp_headers)
-                    .map_err(|e| e.to_string())?;
+            if !req.is_navigation {
+                if !CorsGate::is_same_origin(client_origin, &Url::parse(&req.url).unwrap()) {
+                    CorsGate::validate_response(client_origin, false, &resp_headers)
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
 
@@ -1089,6 +1218,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_h1b_cookie_fold_page_written_cookies_ride_parity() {
+        // The challenge-continuation coherence contract: a page-JS
+        // document.cookie write (aws-waf-token / datadome minted by a
+        // challenge script) reaches the reqwest jar through the session
+        // drain but never the ordered store — the parity fold must send
+        // it (dropping it silently loses the clearance cookie and the
+        // challenge loop never ends).
+        let engine = NetworkEngine::default();
+        let url = url::Url::parse("https://booking.test/search").unwrap();
+        // Server-set cookie: both jars (the set_cookie contract).
+        engine.set_cookie("srv=1; Path=/", &url).await;
+        // Page-written cookie: reqwest jar only (what the drain produces).
+        use reqwest::cookie::CookieStore as _;
+        engine.cookie_jar.add_cookie_str("aws-waf-token=tok123", &url);
+        let header = engine.cookie_header_for(&url).await.unwrap();
+        assert!(header.starts_with("srv=1"), "server cookie keeps §5.4 head: {header}");
+        assert!(header.contains("aws-waf-token=tok123"),
+            "page-written cookie must ride the parity lane: {header}");
+        // JS deletion: gone from the reqwest jar → the ordered copy must
+        // not resurrect it.
+        engine.cookie_jar.add_cookie_str("srv=; Path=/; Max-Age=0", &url);
+        let header2 = engine.cookie_header_for(&url).await.unwrap();
+        assert!(!header2.contains("srv=1"), "deleted cookie must not ride: {header2}");
+        assert!(header2.contains("aws-waf-token=tok123"), "undeleted page cookie stays: {header2}");
+    }
+
+    #[tokio::test]
     async fn test_h1b_parity_selection_gate() {
         // The feature-gate contract (topic 01 §7): with the feature ON,
         // WR_TLS=parity arms the wreq lane; without it the constructor
@@ -1123,9 +1279,11 @@ mod tests {
         assert!(engine.parity_client.is_some(),
             "WR_TLS=parity on a tls-parity build arms the wreq dispatch lane");
         // And the shared pipeline is the SAME the default lane uses: the
-        // ordered jar exists on both lanes (§5.4 evidence).
+        // ordered jar exists on both lanes (§5.4 evidence). set_cookie is
+        // the coherent contract (both jars — the reqwest jar is the
+        // existence authority for the parity cookie fold).
         let url = url::Url::parse("https://x.test/").unwrap();
-        engine.record_ordered_cookie("a=1; Path=/", &url).await;
+        engine.set_cookie("a=1; Path=/", &url).await;
         assert_eq!(engine.cookie_header_for(&url).await.unwrap(), "a=1");
     }
 

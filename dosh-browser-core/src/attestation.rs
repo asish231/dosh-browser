@@ -94,7 +94,11 @@ pub fn detect_wall(html: &str, url: &str) -> (bool, String, bool, Value) {
             json!({"provider": "cloudflare", "interstitial": true}),
         );
     }
-    if low.contains("_abck") || low.contains("akam/13/") || low.contains("akamai") && low.contains("reference #") {
+    if low.contains("_abck")
+        || low.contains("akam/13/")
+        || low.contains("errors.edgesuite.net")
+        || low.contains("akamai") && low.contains("reference #")
+    {
         return (
             true,
             "akamai:bot-manager".to_string(),

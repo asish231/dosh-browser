@@ -26,6 +26,18 @@ pub const MINIDOM_JS: &str = include_str!("../../webresearch/engine/minidom.js")
 const MAX_SCRIPTS: usize = 120;
 const MAX_TIMER_PASSES: usize = 25;
 
+/// Page loads fetch their own scripts. Set WR_FETCH_EXTERNAL_SCRIPTS=0
+/// (false/off/no) to keep a run hermetic. 1/true/on and an unset variable fetch.
+fn external_scripts_enabled() -> bool {
+    match std::env::var("WR_FETCH_EXTERNAL_SCRIPTS") {
+        Ok(v) => {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConsoleEntry {
     pub level: String,
@@ -1030,13 +1042,51 @@ impl Runtime {
             self.engine.pump_jobs();
             self.drain_injected_scripts()?;
         }
+        // Settling: a real browser keeps firing page timers while the
+        // document is open — challenge sensors schedule multi-second
+        // collection stages before their first POST (Akamai's bm.js arms
+        // 2s/10s waits; DataDome's interstitial samples over hundreds of
+        // ms). The timer clock is VIRTUAL here, so advancing costs no
+        // wall time — but the fired callbacks DO cost execution and heap
+        // (a rAF-driven React page re-renders every frame of the advanced
+        // window; 12s of virtual time = hundreds of re-renders = the
+        // OOM crash the batch run hit). So the settle is bounded THREE
+        // ways: quiescence, total virtual advance (12s), and — the
+        // binding one for heavy pages — real wall clock.
+        let settle_started = std::time::Instant::now();
+        let mut advanced_ms: u64 = 0;
+        for _ in 0..48 {
+            let pending = self
+                .engine
+                .eval("globalThis.__wrTimerDelays ? globalThis.__wrTimerDelays() : '[]'")
+                .unwrap_or_else(|_| "[]".to_string());
+            let delays: Vec<f64> = serde_json::from_str(&pending).unwrap_or_default();
+            if delays.is_empty() {
+                break;
+            }
+            advanced_ms += 250;
+            if advanced_ms > 12_000 {
+                break;
+            }
+            // Wall-clock bound: the virtual clock is free, the executed
+            // callbacks are not. A heavy page's re-render churn must not
+            // turn a settle into an allocation marathon (observed: V8
+            // Fatal OOM at 4GB on Booking's rAF-driven bundle).
+            if settle_started.elapsed() > std::time::Duration::from_millis(1_500) {
+                break;
+            }
+            let _ = self.engine.eval("__advanceTimerClock(250)");
+            self.engine.pump_jobs();
+            let _ = self.drain_images();
+            self.drain_injected_scripts()?;
+        }
         let _ = self.engine.eval("__notifyIntersections(); true");
         self.engine.pump_jobs();
         Ok(())
     }
 
     /// Fetch an external script or module source through the central NetworkEngine
-    /// rule table (mock/block) or opt-in external script transport.
+    /// rule table (mock/block) or the live script transport.
     fn fetch_script_source(&self, script_src: &str, base_url: &str, caused_by: &str) -> Option<(String, String)> {
         if !self.engine.is_network_allowed().unwrap_or(true) {
             return None;
@@ -1103,12 +1153,10 @@ impl Runtime {
             }
         }
 
-        // 2. Live external subresource script fetch (opt-in via WR_FETCH_EXTERNAL_SCRIPTS=1
-        // so synchronous page loads on single-threaded runtimes never block on CDN bundles)
-        if !std::env::var("WR_FETCH_EXTERNAL_SCRIPTS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
+        // 2. Live external subresource script fetch. A browser load fetches the
+        // page's own scripts. WR_FETCH_EXTERNAL_SCRIPTS=0 (or false/off) keeps
+        // a test or a caller hermetic. Unset means fetch.
+        if !external_scripts_enabled() {
             return None;
         }
         // Additive header rules (PST etc.) attach here too — same semantics
@@ -1121,27 +1169,71 @@ impl Runtime {
         }
         let rule_headers_json = serde_json::to_string(&rule_headers).unwrap_or_default();
         let target_url = abs_url.clone();
-        let res = std::thread::scope(|s| {
-            s.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                let fresh_client = Client::builder()
-                    .timeout(std::time::Duration::from_secs(3))
-                    .build()
-                    .ok()?;
-                rt.block_on(fetch::fetch(&fresh_client, &target_url, "GET", None, &rule_headers_json, 4_000_000))
-                    .ok()
-            })
-            .join()
-            .ok()
-            .flatten()
-        });
-        match res {
+        // The live script fetch goes through the CENTRAL NetworkEngine when
+        // one is attached: the parity lane (WR_TLS=parity), the persona
+        // headers, the cookie jars, and the ledger all apply — the script
+        // request is TLS-coherent with the document that referenced it
+        // (a challenge.js fetched over plain reqwest while the page went
+        // out on the Chrome-146 parity shape is a mismatch an edge can
+        // act on). The fresh-client path remains only for runtimes
+        // without an attached engine (tests, isolated realms).
+        let via_engine = async {
+            if let Some(net) = self.seam.0.network.clone() {
+                let mut req = crate::network::NetworkRequest::new(&target_url);
+                req.method = "GET".to_string();
+                req.is_subresource = true;
+                req.caused_by = Some(cause.clone());
+                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&rule_headers_json) {
+                    req.headers = map;
+                }
+                match net.fetch(req).await {
+                    Ok(r) => Some(r),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
+        let res_engine: Option<crate::fetch::FetchResult> =
+            // block_in_place is legal ONLY on multi-threaded runtime
+            // workers (a current-thread caller — tests, single-threaded
+            // hosts — would panic); those keep the fresh-client lane.
+            if tokio::runtime::Handle::try_current()
+                .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+                .unwrap_or(false)
+            {
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => tokio::task::block_in_place(|| handle.block_on(via_engine)),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+        let res = match res_engine {
             Some(r) if r.status >= 200 && r.status < 300 && !r.body.trim().is_empty() => {
                 Some((r.final_url, r.body))
             }
+            _ => std::thread::scope(|s| {
+                s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    let fresh_client = Client::builder()
+                        .timeout(std::time::Duration::from_secs(20))
+                        .build()
+                        .ok()?;
+                    rt.block_on(fetch::fetch(&fresh_client, &target_url, "GET", None, &rule_headers_json, 4_000_000))
+                        .ok()
+                })
+                .join()
+                .ok()
+                .flatten()
+            })
+            .map(|r| (r.final_url, r.body)),
+        };
+        match res {
+            Some(r) if !r.1.trim().is_empty() => Some(r),
             _ => None,
         }
     }
@@ -1394,12 +1486,35 @@ impl Runtime {
                     let _ = self.engine.eval(&code);
                 } else if !src.is_empty() {
                     if let Some((final_url, fetched_code)) = self.fetch_script_source(src, &base_url, "injected_script") {
-                        let code = if is_mod {
-                            crate::modules::translate_module(&fetched_code, &final_url, &empty_map)
+                        if is_mod {
+                            let code = crate::modules::translate_module(&fetched_code, &final_url, &empty_map);
+                            let _ = self.engine.eval(&code);
                         } else {
-                            fetched_code
-                        };
-                        let _ = self.engine.eval(&code);
+                            // currentScript for injected scripts: set in a
+                            // SEPARATE eval around the RAW code (an IIFE
+                            // wrapper alters the stack — anti-tamper scripts
+                            // bail on it; that is exactly how DataDome's
+                            // i.js stopped creating the interstitial).
+                            let src_json = serde_json::to_string(&final_url).unwrap_or_default();
+                            let _ = self.engine.eval(&format!(
+                                "(function(){{\
+                                   try {{ globalThis.__wrPrevCurrentScript = document._currentScript || null; }} catch (e) {{}}\
+                                   var __el = null;\
+                                   try {{\
+                                     var __all = document.querySelectorAll('script');\
+                                     for (var i = 0; i < __all.length; i++) {{\
+                                       if (__all[i].getAttribute('src') === {src_json} || __all[i].src === {src_json}) {{ __el = __all[i]; break; }}\
+                                     }}\
+                                   }} catch (e) {{}}\
+                                   try {{ document._currentScript = __el || {{ src: {src_json} }}; }} catch (e) {{}}\
+                                 }})();",
+                                src_json = src_json,
+                            ));
+                            let _ = self.engine.eval(&fetched_code);
+                            let _ = self.engine.eval(
+                                "(function(){ try { document._currentScript = globalThis.__wrPrevCurrentScript || null; delete globalThis.__wrPrevCurrentScript; } catch (e) {} })();",
+                            );
+                        }
                     }
                 }
             }
@@ -1468,7 +1583,40 @@ impl Runtime {
                 continue;
             };
 
+            // The currentScript contract (HTML spec): while a classic
+            // script executes, document.currentScript is ITS <script>
+            // element — the standard way a script finds its own URL
+            // (Akamai's sensor reads its endpoint from currentScript.src;
+            // without this the endpoint computed as "" and its telemetry
+            // POST went to the wrong URL). The element is resolved in a
+            // SEPARATE eval before/after the RAW code: wrapping the script
+            // in an extra IIFE altered its stack shape, and challenge
+            // scripts that introspect Error().stack as anti-tamper
+            // (DataDome's i.js) aborted before creating the interstitial
+            // iframe — the raw eval keeps the stack exactly as before.
+            if !is_module {
+                let src_json = serde_json::to_string(&script_url).unwrap_or_default();
+                let type_json = serde_json::to_string(&s.r#type).unwrap_or_default();
+                let _ = self.engine.eval(&format!(
+                    "(function(){{\
+                       var __prev = document._currentScript || null;\
+                       try {{ globalThis.__wrPrevCurrentScript = __prev; }} catch (e) {{}}\
+                       var __el = null;\
+                       try {{\
+                         var __all = document.querySelectorAll('script');\
+                         for (var i = 0; i < __all.length; i++) {{\
+                           if (__all[i].getAttribute('src') === {src_json} || __all[i].src === {src_json}) {{ __el = __all[i]; break; }}\
+                         }}\
+                       }} catch (e) {{}}\
+                       document._currentScript = __el || {{ src: {src_json}, type: {type_json} }};\
+                     }})();",
+                    src_json = src_json,
+                    type_json = type_json,
+                ));
+            }
             let exec_code = if is_module {
+                // Modules read import.meta.url (translated); currentScript
+                // is null in module scope per spec.
                 crate::modules::translate_module(&raw_code, &script_url, &import_map)
             } else {
                 raw_code
@@ -1505,6 +1653,13 @@ impl Runtime {
                         info.error_messages.push(e);
                     }
                 }
+            }
+            // currentScript is per-script: restore the previous value (a
+            // separate eval; the script's own execution stayed raw).
+            if !is_module {
+                let _ = self.engine.eval(
+                    "(function(){ try { document._currentScript = globalThis.__wrPrevCurrentScript || null; delete globalThis.__wrPrevCurrentScript; } catch (e) {} })();",
+                );
             }
         }
         info.scripts = ran_count;
@@ -2096,6 +2251,31 @@ mod tests {
         assert_eq!(res, "object");
         let res2 = rt.eval("document.querySelector('title').textContent").unwrap();
         assert_eq!(res2, "Test");
+    }
+
+    #[test]
+    fn test_element_closest_walks_to_matching_ancestor() {
+        let client = Client::new();
+        let mut rt = Runtime::new(client, "https://example.com").unwrap();
+        rt.load_document(
+            "<html><body><div class=\"exc-region\"><section><button id=\"go\">Draw</button></section></div></body></html>",
+            "https://example.com",
+        )
+        .unwrap();
+        let hit = rt
+            .eval("document.getElementById('go').closest('.exc-region').className")
+            .unwrap();
+        assert_eq!(hit, "exc-region");
+        let miss = rt.eval("String(document.getElementById('go').closest('.nope'))").unwrap();
+        assert_eq!(miss, "null");
+        let self_hit = rt
+            .eval("document.querySelector('.exc-region').matches('.exc-region')")
+            .unwrap();
+        assert_eq!(self_hit, "true");
+        let toggled = rt
+            .eval("var b=document.getElementById('go'); b.classList.toggle('is-open'); b.classList.contains('is-open') + ':' + b.classList.toggle('is-open', false)")
+            .unwrap();
+        assert_eq!(toggled, "true:false");
     }
 
     #[test]

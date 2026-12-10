@@ -353,12 +353,20 @@ pub async fn solve_slider_in_session(session: &mut Session, overshoot: f64) -> S
         };
     }
 
-    let pass_raw = frame_rt.eval(PASS_JS).unwrap_or_default();
-    let pass_signal = if pass_raw.is_empty() || pass_raw == "null" || pass_raw == "undefined" {
-        None
-    } else {
-        Some(pass_raw.trim_matches('"').to_string())
-    };
+    let mut pass_signal: Option<String> = None;
+    for _ in 0..3 {
+        let _ = frame_rt.drain_timers();
+        let pass_raw = frame_rt.eval(PASS_JS).unwrap_or_default();
+        let sig = if pass_raw.is_empty() || pass_raw == "null" || pass_raw == "undefined" {
+            None
+        } else {
+            Some(pass_raw.trim_matches('"').to_string())
+        };
+        if sig.is_some() {
+            pass_signal = sig;
+            break;
+        }
+    }
     let passed = pass_signal.as_deref() == Some("true");
     let cookie_set = session.current_cookies().contains_key("datadome");
 

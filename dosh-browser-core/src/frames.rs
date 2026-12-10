@@ -276,6 +276,11 @@ pub async fn load_frames_with_network(
         let mut req = crate::network::NetworkRequest::new(&resolved_url);
         req.caused_by = Some("iframe_load".to_string());
         req.is_subresource = true;
+        // An iframe document load is a NAVIGATION, not a CORS fetch: real
+        // browsers load cross-origin frame documents (every captcha/embed
+        // widget) without Access-Control-Allow-Origin. The CORS gate is
+        // skipped for navigations; SSRF/mixed-content/trackers still apply.
+        req.is_navigation = true;
         if !seed.parent_url.is_empty() {
             req.client_origin = Some(extract_origin(&seed.parent_url));
         }

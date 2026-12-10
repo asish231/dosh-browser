@@ -235,6 +235,28 @@ pub struct Session {
     pub frame_docs: Vec<crate::frames::FrameDocument>,
     /// Active human-handshake checkpoint (DOSH-ANTI-BOT-PREVENTION-AND-ATTESTATION-SPEC §6).
     pub active_handshake: Option<crate::attestation::HandshakeCheckpoint>,
+    /// Load-time JS navigation harvested from the load script pass
+    /// (`__WR_NAVIGATED` — a page script assigned location.href, e.g. a
+    /// challenge wrapper minting a clearance cookie then reloading).
+    /// `dispatch_action_effects` already consumes this signal for actions;
+    /// the goto chain consumes it for document loads.
+    pub pending_load_navigation: Option<String>,
+    /// Load-time navigation hops consumed in the current chain (challenge
+    /// redirect loops are bounded, never silently followed forever).
+    pub load_nav_hops: u32,
+    /// The last challenge-wall verdict (DataDome solve result): the
+    /// honest "what happened and what is needed" record — surfaced on the
+    /// page errors and `status`, never silently discarded.
+    pub last_challenge: Option<serde_json::Value>,
+    /// One challenge-token retry per agent navigation: when a load-nav
+    /// chain consumed hops (a challenge minted a clearance cookie) yet the
+    /// chain still ends on a challenge page, retry the ORIGIN URL once
+    /// with the minted token — exactly what a real user's refresh does.
+    pub load_nav_retried: bool,
+    /// The agent-initiated origin URL of the current navigation chain
+    /// (page-initiated hops re-enter goto_induced; the origin is what the
+    /// retry targets).
+    pub chain_origin_url: Option<String>,
     /// W3C Private State Token (RFC 9577) Redemption Records per origin.
     pub pst_tokens: HashMap<String, crate::attestation::PrivateStateTokenRecord>,
     /// Optional Skillion store: when attached, page-load and network-response
@@ -288,6 +310,11 @@ impl Session {
             frame_runtimes: HashMap::new(),
             frame_docs: Vec::new(),
             active_handshake: None,
+            pending_load_navigation: None,
+            load_nav_hops: 0,
+            last_challenge: None,
+            load_nav_retried: false,
+            chain_origin_url: None,
             pst_tokens: HashMap::new(),
             skillion_store: None,
         }
@@ -314,10 +341,32 @@ impl Session {
     pub fn get_or_create_runtime(&mut self, url: &str) -> Result<crate::runtime::Runtime, String> {
         let tab_id = self.current_tab().id.clone();
         if let Some(rt) = self.runtimes.get(&tab_id) {
-            if let Ok(mut u) = rt.seam.0.url.lock() {
-                *u = url.to_string();
+            // Cross-origin navigation destroys the old realm — the
+            // browser origin-isolation contract. A fresh document at a
+            // different origin must NOT inherit the previous origin's
+            // global JS namespace: a stale challenge SDK or widget global
+            // from origin A intercepting origin B's flow is a real
+            // cross-origin leak (observed live: Booking's AwsWafIntegration
+            // survived into IMDb's document and minted IMDb's clearance
+            // tokens against BOOKING's awswaf endpoint). Same-origin
+            // navigations keep the resident realm (the SPA/bfcache design).
+            let resident_url = rt
+                .seam
+                .0
+                .url
+                .lock()
+                .map(|u| u.clone())
+                .unwrap_or_default();
+            let resident_origin = crate::shell::get_origin(&resident_url);
+            let target_origin = crate::shell::get_origin(url);
+            if resident_origin == target_origin || resident_url.is_empty() {
+                if let Ok(mut u) = rt.seam.0.url.lock() {
+                    *u = url.to_string();
+                }
+                return Ok(rt.clone());
             }
-            return Ok(rt.clone());
+            self.runtimes.remove(&tab_id);
+            self.loaded_runtimes.remove(&tab_id);
         }
 
         let rt = crate::runtime::Runtime::new_with_network(
@@ -376,6 +425,18 @@ impl Session {
     /// Drain console logs, dialogs, popups, and web storage from a runtime into
     /// the session's authoritative state (Audit P1-07 / P1-09).
     pub fn drain_runtime_telemetry(&mut self, rt: &crate::runtime::Runtime) {
+        let tab_url = self.current_tab().url.clone();
+        self.drain_runtime_telemetry_at(rt, &tab_url);
+    }
+
+    /// The drain with an explicit document URL. During
+    /// `process_fetch_result` the tab's url is still the PREVIOUS page's
+    /// (tab.push happens later), so a load-pass cookie mint — exactly the
+    /// challenge-clearance shape (aws-waf-token / datadome minted by the
+    /// load script, needed by the IMMEDIATE follow-up navigation) — would
+    /// be synced against the wrong origin and vanish from the next
+    /// request. The document's own URL is the truth here.
+    pub fn drain_runtime_telemetry_at(&mut self, rt: &crate::runtime::Runtime, doc_url: &str) {
         if let Ok(mut cons) = rt.seam.0.console.lock() {
             for entry in cons.drain(..) {
                 let mut obj = serde_json::json!({
@@ -416,7 +477,7 @@ impl Session {
         // (document.cookie). Attributes (Path/Domain/Secure/HttpOnly/expiry)
         // survive the round trip; JS deletions and expired cookies are REMOVED
         // from both jars, never resurrected as bare `n=v` re-adds.
-        let tab_url = self.current_tab().url.clone();
+        let tab_url = doc_url.to_string();
         if let Ok(url) = url::Url::parse(&tab_url) {
             let now = epoch_secs_f64();
             let seam_cookies: Vec<(String, String)> = rt
@@ -676,6 +737,33 @@ impl Session {
         self.goto_tiered(url, max_chars, "goto_agent", crate::nav_ledger::nav_budget_ms_from_env()).await
     }
 
+    /// Maximum load-time JS navigation hops followed per agent goto
+    /// (challenge continuations chain: 202 → challenge.js → token →
+    /// location.href → real page is 1 hop; the bound refuses longer
+    /// redirect loops honestly instead of following them forever).
+    pub const MAX_LOAD_NAVIGATION_HOPS: u32 = 3;
+
+    /// Take the next pending load-time JS navigation: the load pass's
+    /// harvested `__WR_NAVIGATED`, or — after the frame lifecycle and
+    /// challenge solver ran — a navigation a delivered message handler
+    /// set on the live parent realm (the DataDome success contract:
+    /// write the cookie, reload).
+    pub fn take_pending_load_navigation(&mut self) -> Option<String> {
+        if let Some(nav) = self.pending_load_navigation.take() {
+            return Some(nav);
+        }
+        let tab = self.current_tab();
+        let tab_id = tab.id.clone();
+        if let Some(rt) = self.runtimes.get_mut(&tab_id) {
+            let nav = rt.eval("globalThis.__WR_NAVIGATED || ''").unwrap_or_default();
+            if !nav.is_empty() {
+                let _ = rt.eval("globalThis.__WR_NAVIGATED = ''; true");
+                return Some(nav);
+            }
+        }
+        None
+    }
+
     /// Topic 07 two-tier mint: page-initiated navigations (link clicks,
     /// form submits, __WR_NAVIGATED) get a smaller budget (B_ind=10s) so
     /// a pagination loop cannot hand the session lock back to the page
@@ -697,6 +785,13 @@ impl Session {
         mint_site: &'static str,
         budget_ms: f64,
     ) -> Result<Page, Box<dyn std::error::Error + Send + Sync>> {
+        // An agent-initiated navigation starts a fresh load-navigation hop
+        // budget; page-initiated hops in the chain accumulate against it.
+        if mint_site == "goto_agent" {
+            self.load_nav_hops = 0;
+            self.load_nav_retried = false;
+            self.chain_origin_url = Some(url.to_string());
+        }
         // Topic 07 futility: after MAX_CONSECUTIVE_EXHAUSTIONS, refuse
         // new navigations for the cooldown period with an honest verdict.
         let now_ms = std::time::SystemTime::now()
@@ -762,7 +857,7 @@ impl Session {
             }
         }
 
-        let page_result = self.process_fetch_result(result, max_chars);
+        let mut page_result = self.process_fetch_result(result, max_chars);
 
         // Topic 07 futility tracking: count consecutive exhaustions and
         // refuse after the threshold (the retry-bait defense — a page
@@ -782,6 +877,177 @@ impl Session {
                 } else {
                     // A non-exhausted navigation resets the counter.
                     self.consecutive_budget_exhaustions = 0;
+                }
+            }
+        }
+
+        // Frame lifecycle: a real browser executes iframe documents on
+        // load — hydrate live frame realms, follow frame self-navigations
+        // (a challenge interstitial navigates itself to the captcha view),
+        // and shuttle postMessage traffic between frames and the parent.
+        // Then, when the loaded page is a DataDome wall, run the NATIVE
+        // slider solver against the live challenge frame (the honest
+        // interactive path; hard blocks stay reported, never faked).
+        let (page_is_html, page_url) = match &page_result {
+            Ok(p) => (p.kind == "html", p.url.clone()),
+            Err(_) => (false, String::new()),
+        };
+        if page_is_html && !page_url.is_empty() {
+            // Challenge continuation: a challenge wrapper's collection is
+            // TIMER-driven (AWS WAF's challenge.js posts telemetry on a
+            // schedule before issuing the reload) and can outlast one
+            // wall-capped settle. Challenge documents are light — the rAF
+            // storms that forced the settle's wall bound live on the REAL
+            // pages — so bounded extra settle rounds are cheap. Stop when
+            // the realm goes quiet or a navigation fires (the chain below
+            // consumes it).
+            {
+                let is_challenge_status = matches!(
+                    page_result.as_ref().map(|p| p.status).unwrap_or(0),
+                    202 | 403
+                );
+                if is_challenge_status {
+                    let tab_html_probe = self.current_tab().html.clone();
+                    let low = tab_html_probe.to_lowercase();
+                    let has_challenge_marker = low.contains("awswaf")
+                        || low.contains("__challenge")
+                        || low.contains("datadome")
+                        || low.contains("captcha-delivery")
+                        || low.contains("edgesuite")
+                        || low.contains("client challenge");
+                    if has_challenge_marker {
+                        let tab = self.current_tab();
+                        let tab_id = tab.id.clone();
+                        if let Some(mut rt) = self.runtimes.get(&tab_id).cloned() {
+                            for _ in 0..4 {
+                                let _ = rt.drain_timers();
+                                let nav =
+                                    rt.eval("globalThis.__WR_NAVIGATED || ''").unwrap_or_default();
+                                let pending = rt
+                                    .eval("globalThis.__wrTimerDelays ? globalThis.__wrTimerDelays() : '[]'")
+                                    .unwrap_or_default();
+                                if !nav.is_empty() || pending == "[]" || pending == "null" {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.run_frame_lifecycle().await;
+            let tab_html = self.current_tab().html.clone();
+            let detection = crate::datadome::detect(&tab_html, &page_url);
+            if detection.present && detection.solvable {
+                let verdict = crate::datadome::solve(self, 2).await;
+                self.last_challenge = Some(verdict.clone());
+                if verdict.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    // The honest wall record rides the page errors so an
+                    // agent sees WHAT blocked and WHAT is needed — never
+                    // a silent empty challenge page.
+                    let verdict_kind = verdict.get("verdict").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    let reason = verdict.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                    let what_next = verdict.get("what_next").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Ok(mut page) = page_result {
+                        page.errors.push(format!(
+                            "challenge: datadome {verdict_kind} — {reason} | {what_next}"
+                        ));
+                        page_result = Ok(page);
+                    }
+                }
+                // The solver's success lands as frame→parent message
+                // traffic; deliver + pump so the parent's listener
+                // writes the clearance cookie and reloads.
+                self.run_frame_lifecycle().await;
+            } else if detection.present {
+                self.last_challenge = Some(serde_json::json!({
+                    "ok": false,
+                    "verdict": "needs_new_ip",
+                    "wall": format!("datadome:{}", detection.kind),
+                    "reason": "DataDome served a non-interactive block variant",
+                    "what_next": "rotate egress IP or residential proxy",
+                }));
+                if let Ok(mut page) = page_result {
+                    page.errors.push(
+                        "challenge: datadome hard-block — no interactive widget is present; rotate egress IP".to_string(),
+                    );
+                    page_result = Ok(page);
+                }
+            } else {
+                // Other walls (akamai / cloudflare / perimeterx): the
+                // attestation classifier names the wall; a
+                // non-interactive block is recorded honestly — the
+                // human-handshake protocol (attestation.handshake →
+                // attestation.resume) is the designed escalation.
+                let (wall_present, wall_kind, _wall_solvable, _detail) =
+                    crate::attestation::detect_wall(&tab_html, &page_url);
+                if wall_present {
+                    self.last_challenge = Some(serde_json::json!({
+                        "ok": false,
+                        "verdict": "needs_human",
+                        "wall": wall_kind,
+                        "reason": "the edge served a non-interactive block; no challenge is offered to this client",
+                        "what_next": "attestation handshake (human solve + attestation.resume with clearance cookies), or rotate egress IP",
+                    }));
+                    if let Ok(mut page) = page_result {
+                        page.errors.push(format!(
+                            "challenge: {wall_kind} hard block — the edge refused the client; no interactive challenge is offered (attestation handshake or egress IP rotation)"
+                        ));
+                        page_result = Ok(page);
+                    }
+                }
+            }
+        }
+
+        // Load-time JS navigation (the challenge-continuation contract):
+        // a page script assigned location.href during the load pass —
+        // typically a challenge wrapper that minted a clearance cookie
+        // (aws-waf-token, datadome) and now reloads to use it. Follow it
+        // as a page-initiated navigation with the induced budget; the
+        // chain is bounded by MAX_LOAD_NAVIGATION_HOPS so a challenge
+        // redirect loop is refused honestly, never followed forever.
+        if let Some(nav) = self.take_pending_load_navigation() {
+            self.load_nav_hops += 1;
+            if self.load_nav_hops <= Self::MAX_LOAD_NAVIGATION_HOPS {
+                let page = page_result?;
+                let target = match url::Url::parse(&page.url) {
+                    Ok(base) => base.join(&nav).map(|u| u.to_string()).unwrap_or(nav),
+                    Err(_) => nav,
+                };
+                return Box::pin(self.goto_induced(&target, max_chars)).await;
+            }
+            // Over the hop cap: fall through and return the page we have.
+            self.load_nav_hops = 0;
+        } else {
+            // Chain end without a pending navigation. The challenge-token
+            // retry: the chain consumed hops — a challenge MINTED a
+            // clearance cookie (aws-waf-token) — yet the page is still a
+            // challenge (AWS WAF's extended mode re-challenges the reload
+            // and the force-refresh round may not complete). A real user
+            // refreshes; do exactly that: ONE retry of the chain's ORIGIN
+            // URL, now carrying the minted token.
+            let chain_hopped = self.load_nav_hops > 0;
+            self.load_nav_hops = 0;
+            if chain_hopped && !self.load_nav_retried {
+                let still_challenge = matches!(&page_result, Ok(p) if p.status == 202);
+                if still_challenge {
+                    let origin = self.chain_origin_url.clone();
+                    let origin_ok = origin
+                        .as_deref()
+                        .map(|u| url::Url::parse(u).ok())
+                        .unwrap_or(None);
+                    if let Some(origin_url) = origin_ok {
+                        let has_token = self
+                            .network
+                            .cookie_header_for(&origin_url)
+                            .await
+                            .map(|h| h.contains("aws-waf-token"))
+                            .unwrap_or(false);
+                        if has_token {
+                            self.load_nav_retried = true;
+                            let target = origin.unwrap_or_default();
+                            return Box::pin(self.goto_induced(&target, max_chars)).await;
+                        }
+                    }
                 }
             }
         }
@@ -807,6 +1073,13 @@ impl Session {
             }
             if let Ok(mut rt) = self.get_or_create_runtime(&result.final_url) {
                 self.configure_runtime(&rt);
+                // Response cookies are visible to the page BEFORE its
+                // scripts run — a real browser applies Set-Cookie at
+                // response time. Challenge sensors read _abck/bm_sz from
+                // document.cookie while building telemetry; the old
+                // order (sync only AFTER the load pass) showed scripts
+                // an empty cookie string and the sensor declined to POST.
+                self.drain_runtime_telemetry_at(&rt, &result.final_url);
                 if let Ok((mutated, info)) = rt.run_scripts(&html, &result.final_url) {
                     html = mutated;
                     js_errors = info.error_messages;
@@ -815,8 +1088,17 @@ impl Session {
                             runtime_title = t;
                         }
                     }
+                    // A load-time location.href/assign navigation (the
+                    // challenge-continuation contract: mint a clearance
+                    // cookie, then reload). Consume the realm flag here so
+                    // the goto chain follows it once — and so a later
+                    // dispatch_action_effects cannot re-fire a stale nav.
+                    if let Some(nav) = info.navigated {
+                        let _ = rt.eval("globalThis.__WR_NAVIGATED = ''; true");
+                        self.pending_load_navigation = Some(nav);
+                    }
                 }
-                self.drain_runtime_telemetry(&rt);
+                self.drain_runtime_telemetry_at(&rt, &result.final_url);
             }
             self.mark_runtime_loaded(&result.final_url);
         }
@@ -1040,6 +1322,10 @@ impl Session {
                     if let Ok(parsed) = url::Url::parse(current_url) {
                         req.client_origin = Some(parsed.origin().ascii_serialization());
                     }
+                    // A form submission is a document NAVIGATION: real
+                    // browsers do not CORS-gate form posts (cross-origin
+                    // form submits are the pre-CORS web contract).
+                    req.is_navigation = true;
                     let result = self.network.fetch(req).await.map_err(|e| e.to_string())?;
                     let page = self.process_fetch_result(result, 8000).map_err(|e| e.to_string())?;
                     return Ok(Some(page));
@@ -1778,6 +2064,244 @@ impl Session {
         }
         self.frame_runtimes.insert(matched.ref_id.clone(), rt.clone());
         Ok((matched.ref_id, matched.url, rt))
+    }
+
+    /// Follow a hydrated frame realm's self-navigation (`__WR_NAVIGATED`):
+    /// fetch the new frame document through the navigation contract (no
+    /// CORS gate, SSRF/mixed-content still enforced) and run it in the
+    /// SAME realm — bounded, because a challenge interstitial navigates
+    /// itself to the captcha view and a broken widget could loop.
+    pub async fn advance_frame_realm(&mut self, ref_id: &str, max_hops: u32) -> Result<usize, String> {
+        let mut hops = 0usize;
+        loop {
+            let Some(mut rt) = self.frame_runtimes.get(ref_id).cloned() else {
+                return Err(format!("frame realm '{ref_id}' not loaded"));
+            };
+            let nav = rt.eval("globalThis.__WR_NAVIGATED || ''").unwrap_or_default();
+            if nav.is_empty() {
+                break;
+            }
+            if hops >= max_hops as usize {
+                return Err(format!("frame '{ref_id}' self-navigation exceeded {max_hops} hops"));
+            }
+            let _ = rt.eval("globalThis.__WR_NAVIGATED = ''; true");
+            let frame_url = rt
+                .eval("String((document.location && document.location.href) || '')")
+                .unwrap_or_default();
+            let target = match url::Url::parse(&frame_url) {
+                Ok(base) => base.join(&nav).map(|u| u.to_string()).unwrap_or(nav.clone()),
+                Err(_) => nav.clone(),
+            };
+            // The frame document fetch: same navigation contract the
+            // initial iframe load uses.
+            let mut req = crate::network::NetworkRequest::new(&target);
+            req.caused_by = Some("iframe_load".to_string());
+            req.is_subresource = true;
+            req.is_navigation = true;
+            let parent_origin = crate::shell::get_origin(&self.current_tab().url);
+            if !parent_origin.is_empty() {
+                req.client_origin = Some(parent_origin);
+            }
+            let res = self.network.fetch(req).await.map_err(|e| e.to_string())?;
+            let body = res.body.clone();
+            let final_url = res.final_url.clone();
+            let status = res.status;
+            // Run the new document in the SAME frame realm (frame
+            // navigation: the realm persists, the document changes).
+            // The Runtime shares its engine state (Arc), so the clone
+            // mutates the same realm the map holds.
+            if let Some(mut rt) = self.frame_runtimes.get(ref_id).cloned() {
+                rt.run_scripts(&body, &final_url).map_err(|e| e.to_string())?;
+                self.drain_runtime_telemetry_at(&rt, &final_url);
+            }
+            // The cached frame doc reports the truth for later views.
+            if let Some(fd) = self.frame_docs.iter_mut().find(|d| d.ref_id == ref_id) {
+                fd.url = final_url;
+                fd.html = body;
+                fd.status = status;
+            }
+            hops += 1;
+        }
+        Ok(hops)
+    }
+
+    /// Deliver pending postMessage traffic between hydrated child frame
+    /// realms and the live parent realm (the window lane). The parent→
+    /// frame direction uses the parent's own posts (target "*" or the
+    /// frame's URL); frame→parent entries are lifted into the parent via
+    /// `window.__receiveMessage` — the same trusted host-lane delivery
+    /// contract the Python lane drives, with the sender-source hint so
+    /// `event.source` resolves to the iframe's contentWindow.
+    pub fn deliver_frame_messages(&mut self) -> usize {
+        let tab = self.current_tab();
+        let tab_id = tab.id.clone();
+        let parent_url = tab.url.clone();
+        let Some(mut parent) = self.runtimes.get(&tab_id).cloned() else {
+            return 0;
+        };
+        let mut delivered = 0usize;
+        // Frame → parent (the challenge success contract: the captcha
+        // frame posts the cleared verdict; the parent listener writes the
+        // cookie and reloads).
+        let ref_ids: Vec<String> = self.frame_runtimes.keys().cloned().collect();
+        for ref_id in ref_ids {
+            let Some(fr) = self.frame_runtimes.get(&ref_id) else { continue };
+            let frame_loc = self
+                .frame_docs
+                .iter()
+                .find(|d| d.ref_id == ref_id)
+                .map(|d| if d.seed_src.is_empty() { d.url.clone() } else { d.seed_src.clone() })
+                .unwrap_or_default();
+            let entries: Vec<crate::runtime::PostMessageEntry> = {
+                match fr.seam.0.post_messages.lock() {
+                    Ok(mut posts) => std::mem::take(&mut *posts),
+                    Err(_) => Vec::new(),
+                }
+            };
+            for e in entries {
+                if e.target != "parent" && e.target != "top" && e.target != "reply" && e.target != "*" && !e.target.is_empty() {
+                    continue;
+                }
+                let data_json = serde_json::to_string(&e.data).unwrap_or_else(|_| "\"\"".to_string());
+                let origin_json = serde_json::to_string(&e.origin).unwrap_or_else(|_| "\"\"".to_string());
+                let target_origin_json =
+                    serde_json::to_string(&e.target_origin).unwrap_or_else(|_| "\"*\"".to_string());
+                let source_hint = serde_json::json!({"window": "frame", "src": frame_loc});
+                let source_json = serde_json::to_string(&source_hint).unwrap_or_else(|_| "null".to_string());
+                let ports_json = match &e.ports {
+                    Some(p) => serde_json::to_string(p).unwrap_or_else(|_| "[]".to_string()),
+                    None => "[]".to_string(),
+                };
+                let js = format!(
+                    "if (typeof window.__receiveMessage === 'function') \
+                     window.__receiveMessage({data}, {origin}, {torigin}, {source}, {ports});",
+                    data = data_json,
+                    origin = origin_json,
+                    torigin = target_origin_json,
+                    source = source_json,
+                    ports = ports_json,
+                );
+                let _ = parent.eval(&js);
+                delivered += 1;
+            }
+        }
+        // Parent → frames (a widget the parent must answer: the parent's
+        // posts name the target frame URL, or broadcast with "*").
+        let parent_entries: Vec<crate::runtime::PostMessageEntry> = {
+            match parent.seam.0.post_messages.lock() {
+                Ok(mut posts) => std::mem::take(&mut *posts),
+                Err(_) => Vec::new(),
+            }
+        };
+        for e in parent_entries {
+            let parent_origin = crate::shell::get_origin(&parent_url);
+            let frame_ref_ids: Vec<String> = self.frame_runtimes.keys().cloned().collect();
+            for ref_id in frame_ref_ids {
+                let frame_url = self
+                    .frame_docs
+                    .iter()
+                    .find(|d| d.ref_id == ref_id)
+                    .map(|d| d.url.clone())
+                    .unwrap_or_default();
+                let seed_src = self
+                    .frame_docs
+                    .iter()
+                    .find(|d| d.ref_id == ref_id)
+                    .map(|d| d.seed_src.clone())
+                    .unwrap_or_default();
+                let target_ok = e.target == "*"
+                    || (!e.target.is_empty()
+                        && !frame_url.is_empty()
+                        && (frame_url.contains(&e.target) || e.target.contains(&frame_url)))
+                    || (!e.target.is_empty()
+                        && !seed_src.is_empty()
+                        && seed_src.contains(&e.target));
+                if !target_ok {
+                    continue;
+                }
+                let _ = parent_origin.clone();
+                let data_json = serde_json::to_string(&e.data).unwrap_or_else(|_| "\"\"".to_string());
+                let origin_json = serde_json::to_string(&e.origin).unwrap_or_else(|_| "\"\"".to_string());
+                let target_origin_json =
+                    serde_json::to_string(&e.target_origin).unwrap_or_else(|_| "\"*\"".to_string());
+                let source_hint = serde_json::json!({"window": "parent"});
+                let source_json = serde_json::to_string(&source_hint).unwrap_or_else(|_| "null".to_string());
+                let ports_json = match &e.ports {
+                    Some(p) => serde_json::to_string(p).unwrap_or_else(|_| "[]".to_string()),
+                    None => "[]".to_string(),
+                };
+                let js = format!(
+                    "if (typeof window.__receiveMessage === 'function') \
+                     window.__receiveMessage({data}, {origin}, {torigin}, {source}, {ports});",
+                    data = data_json,
+                    origin = origin_json,
+                    torigin = target_origin_json,
+                    source = source_json,
+                    ports = ports_json,
+                );
+                if let Some(mut frr) = self.frame_runtimes.get_mut(&ref_id) {
+                    let _ = frr.eval(&js);
+                }
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// The frame lifecycle of a page load: hydrate live frame realms (a
+    /// real browser executes iframe documents on load), follow frame
+    /// self-navigations, pump pending async work, and shuttle postMessage
+    /// traffic — bounded rounds, because widget handshakes ping-pong a
+    /// few times before settling (the Python lane's frame_message_roundtrip
+    /// uses max_rounds=5 for exactly this reason).
+    pub async fn run_frame_lifecycle(&mut self) {
+        const MAX_FRAMES_TO_HYDRATE: usize = 8;
+        const MAX_ROUNDS: usize = 5;
+        let docs = self.ensure_frame_docs().await;
+        let mut hydrated: Vec<String> = Vec::new();
+        for doc in docs.iter().take(MAX_FRAMES_TO_HYDRATE) {
+            if doc.html.is_empty() {
+                continue;
+            }
+            if let Ok((ref_id, _url, _rt)) = self.get_or_create_frame_runtime(&doc.ref_id).await {
+                hydrated.push(ref_id);
+            }
+        }
+        if hydrated.is_empty() {
+            return;
+        }
+        for _round in 0..MAX_ROUNDS {
+            let mut progressed = false;
+            for ref_id in &hydrated {
+                if let Ok(n) = self.advance_frame_realm(ref_id, 3).await {
+                    if n > 0 {
+                        progressed = true;
+                    }
+                }
+                // Pump pending async work in the frame realm (the
+                // challenge's device-check fetch resolves into promise
+                // continuations that must run before verdict handling).
+                if let Some(rt) = self.frame_runtimes.get_mut(ref_id) {
+                    let _ = rt.drain_timers();
+                }
+            }
+            // Deliver the window-lane traffic both directions.
+            if self.deliver_frame_messages() > 0 {
+                progressed = true;
+            }
+            // Pump the parent (a delivered message listener is a
+            // microtask continuation) and drain its state.
+            let tab = self.current_tab();
+            let tab_id = tab.id.clone();
+            let tab_url = tab.url.clone();
+            if let Some(mut rt) = self.runtimes.get(&tab_id).cloned() {
+                let _ = rt.drain_timers();
+                self.drain_runtime_telemetry_at(&rt, &tab_url);
+            }
+            if !progressed {
+                break;
+            }
+        }
     }
 
     /// Native memory-only login flow (Audit P0-07 fix: never writes credentials
@@ -2892,6 +3416,129 @@ mod tests {
         // document.cookie agrees.
         let doc_cookie = rt.seam.call("host_get_cookie", &[]).unwrap().unwrap_or_default();
         assert!(!doc_cookie.contains("track="));
+    }
+
+    // ---- Load-time JS navigation (the challenge-continuation contract) --
+
+    #[tokio::test]
+    async fn test_goto_follows_load_time_js_navigation_chain() {
+        // A load-time location.href assignment — the shape a challenge
+        // wrapper produces (mint a clearance cookie, then reload) — must
+        // be FOLLOWED by the goto chain, and the page-JS cookie minted on
+        // the challenge hop must survive into the session state.
+        let mut session = Session::new(Client::new());
+        {
+            let mut ledger = session.network_ledger.lock().await;
+            ledger.add_rule(
+                "challenge.test/challenge",
+                "mock",
+                202,
+                "<html><body><script>document.cookie='aws-waf-token=tok123'; window.location.href='/real.html';</script></body></html>",
+                "text/html",
+                "",
+            );
+            ledger.add_rule(
+                "challenge.test/real.html",
+                "mock",
+                200,
+                "<html><body><h1>Real Page</h1></body></html>",
+                "text/html",
+                "",
+            );
+        }
+        let page = session.goto("https://challenge.test/challenge", 2000).await.unwrap();
+        assert_eq!(page.url, "https://challenge.test/real.html",
+            "the load-time navigation must be followed");
+        assert!(page.view.contains("Real Page"), "the follow-up page must be the loaded document");
+        assert_eq!(session.load_nav_hops, 0, "hops reset after a completed chain");
+        assert!(session.pending_load_navigation.is_none(), "no stale pending navigation");
+        // The minted clearance cookie survives the chain (drain → jar).
+        assert!(session.current_cookies().contains_key("aws-waf-token"),
+            "challenge-minted cookie must persist: {:?}", session.current_cookies().keys());
+    }
+
+    #[tokio::test]
+    async fn test_cross_origin_navigation_resets_realm() {
+        // The browser origin-isolation contract: a CROSS-ORIGIN navigation
+        // creates a fresh realm — the previous origin's global JS namespace
+        // (a stale challenge SDK, widget globals) must NOT survive (the
+        // live bug: Booking's AwsWafIntegration minted IMDb's tokens
+        // against Booking's awswaf endpoint). Same-origin navigations keep
+        // the resident realm (the SPA/eval persistence design).
+        let mut session = Session::new(Client::new());
+        {
+            let mut ledger = session.network_ledger.lock().await;
+            ledger.add_rule(
+                "a.test/one",
+                "mock",
+                200,
+                "<html><body><script>window.MARKER='A';</script></body></html>",
+                "text/html",
+                "",
+            );
+            ledger.add_rule(
+                "a.test/two",
+                "mock",
+                200,
+                "<html><body><h1>A two</h1></body></html>",
+                "text/html",
+                "",
+            );
+            ledger.add_rule(
+                "b.test/one",
+                "mock",
+                200,
+                "<html><body><h1>B page</h1><script>window.BORN_HERE=1;</script></body></html>",
+                "text/html",
+                "",
+            );
+        }
+        session.goto("https://a.test/one", 2000).await.unwrap();
+        let mut rt = session.get_or_create_runtime("https://a.test/one").unwrap();
+        assert_eq!(rt.eval("String(window.MARKER || 'none')").unwrap(), "A");
+
+        // Same-origin navigation: the resident realm persists.
+        session.goto("https://a.test/two", 2000).await.unwrap();
+        let mut rt2 = session.get_or_create_runtime("https://a.test/two").unwrap();
+        assert_eq!(
+            rt2.eval("String(window.MARKER || 'none')").unwrap(),
+            "A",
+            "same-origin navigation keeps the resident realm"
+        );
+
+        // Cross-origin navigation: a FRESH realm — no inherited globals.
+        session.goto("https://b.test/one", 2000).await.unwrap();
+        let mut rt_b = session.get_or_create_runtime("https://b.test/one").unwrap();
+        assert_eq!(
+            rt_b.eval("String(window.MARKER || 'none')").unwrap(),
+            "none",
+            "cross-origin navigation must not inherit the previous realm's globals"
+        );
+        assert_eq!(rt_b.eval("String(window.BORN_HERE || 0)").unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn test_goto_load_time_navigation_chain_is_bounded() {
+        // A page that navigates to itself on every load (a broken
+        // challenge loop) must NOT spin the goto chain forever: after
+        // MAX_LOAD_NAVIGATION_HOPS the engine returns the last page it
+        // has (honest refusal, no hang, no unbounded recursion).
+        let mut session = Session::new(Client::new());
+        {
+            let mut ledger = session.network_ledger.lock().await;
+            ledger.add_rule(
+                "loopy.test/loop",
+                "mock",
+                200,
+                "<html><body><script>window.location.href='/loop?n=1';</script></body></html>",
+                "text/html",
+                "",
+            );
+        }
+        let page = session.goto("https://loopy.test/loop", 2000).await.unwrap();
+        assert!(page.url.starts_with("https://loopy.test/loop"),
+            "the bounded chain stays on the site: {}", page.url);
+        assert_eq!(session.load_nav_hops, 0, "hops reset after the cap refusal");
     }
 
     #[tokio::test]

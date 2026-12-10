@@ -746,7 +746,8 @@ pub async fn execute_command(
                     "wasm": session.gate_wasm,
                     "network": session.gate_network,
                     "secret_reveal": session.gate_secret_reveal,
-                }
+                },
+                "last_challenge": session.last_challenge.clone(),
             }))
         }
         "open" => {

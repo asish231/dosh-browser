@@ -1195,6 +1195,22 @@
     var all = this.querySelectorAll(sel);
     return all[0] || null;
   };
+  Element.prototype.matches = function (sel) {
+    if (this.nodeType !== 1) return false;
+    var parts = String(sel == null ? "" : sel).split(",");
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].trim() && __matchesSel(this, parts[i])) return true;
+    }
+    return false;
+  };
+  Element.prototype.closest = function (sel) {
+    var n = this;
+    while (n) {
+      if (n.nodeType === 1 && typeof n.matches === "function" && n.matches(sel)) return n;
+      n = n.parentNode || null;
+    }
+    return null;
+  };
   /* Phase 0 event-model upgrade: listener records carry capture/once/
      passive; the same fn + same capture registers exactly once (spec
      dedupe); `true` is the legacy capture shorthand. */
@@ -4160,19 +4176,53 @@ var pos = (st.position || "").toLowerCase();
   Object.defineProperty(Element.prototype, "classList", {
     get: function () {
       var el = this;
+      function tokens() {
+        return (el.className || "").split(/\s+/).filter(Boolean);
+      }
+      function write(p) {
+        /* The className setter routes through setAttribute, which records
+           the mutation: no extra queueMutation here. */
+        el.className = p.join(" ");
+      }
       return {
-        add: function (c) {
-          var p = (el.className || "").split(/\s+/).filter(Boolean);
-          if (p.indexOf(c) < 0) p.push(c);
-          /* The className setter routes through setAttribute, which records
-             the mutation: no extra queueMutation here. */
-          el.className = p.join(" ");
+        add: function () {
+          var p = tokens();
+          for (var i = 0; i < arguments.length; i++) {
+            var c = String(arguments[i]);
+            if (c && p.indexOf(c) < 0) p.push(c);
+          }
+          write(p);
         },
-        remove: function (c) {
-          var p = (el.className || "").split(/\s+/).filter(function (x) { return x && x !== c; });
-          el.className = p.join(" ");
+        remove: function () {
+          var drop = Object.create(null);
+          for (var i = 0; i < arguments.length; i++) drop[String(arguments[i])] = 1;
+          write(tokens().filter(function (x) { return !drop[x]; }));
         },
-        contains: function (c) { return (el.className || "").split(/\s+/).indexOf(c) >= 0; }
+        contains: function (c) { return tokens().indexOf(String(c)) >= 0; },
+        toggle: function (c, force) {
+          c = String(c);
+          var has = tokens().indexOf(c) >= 0;
+          var on = arguments.length < 2 ? !has : !!force;
+          if (on && !has) this.add(c);
+          else if (!on && has) this.remove(c);
+          return on;
+        },
+        replace: function (oldToken, newToken) {
+          oldToken = String(oldToken);
+          newToken = String(newToken);
+          var p = tokens();
+          var i = p.indexOf(oldToken);
+          if (i < 0 || !newToken) return false;
+          p[i] = newToken;
+          write(p);
+          return true;
+        },
+        item: function (i) {
+          var p = tokens();
+          return i >= 0 && i < p.length ? p[i] : null;
+        },
+        get length() { return tokens().length; },
+        toString: function () { return el.className || ""; }
       };
     }
   });
@@ -4209,6 +4259,17 @@ var pos = (st.position || "").toLowerCase();
   Object.defineProperty(Document.prototype, "currentScript", {
     get: function () { return this._currentScript || null; },
     set: function (v) { this._currentScript = v; },
+    configurable: true
+  });
+  /* document.referrer: the empty string when the document was reached
+     directly (the spec default). Without this property the value read
+     as JS `undefined`, and challenge wrappers that build URLs from it
+     emitted literal "undefined" into query strings (observed live on
+     Booking's AWS WAF wrapper: force_referer=undefined). The host may
+     set _referrer for navigations with a known initiator. */
+  Object.defineProperty(Document.prototype, "referrer", {
+    get: function () { return this._referrer || ""; },
+    set: function (v) { this._referrer = String(v == null ? "" : v); },
     configurable: true
   });
   /* document.baseURI / document.domain. reCAPTCHA builds the anchor URL with
