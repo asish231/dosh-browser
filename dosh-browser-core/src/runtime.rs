@@ -835,6 +835,29 @@ pub struct Runtime {
     pub host_lane: Option<(String, String)>,
 }
 
+/// The host's real IANA timezone (coherence: a real browser reports the
+/// LOCAL zone — a UTC-reporting client in a non-UTC geography is a
+/// mismatch tell the device checks score). Reads the TZ env var, then
+/// /etc/localtime's zoneinfo symlink. None when undeterminable (the
+/// realm then falls back to UTC honestly).
+fn local_time_zone() -> Option<String> {
+    if let Ok(tz) = std::env::var("TZ") {
+        let t = tz.trim().trim_start_matches(':');
+        if t.contains('/') && !t.starts_with('/') {
+            return Some(t.to_string());
+        }
+    }
+    let link = std::fs::read_link("/etc/localtime").ok()?;
+    let path = link.to_string_lossy().to_string();
+    if let Some(idx) = path.find("zoneinfo/") {
+        let tz = path[idx + "zoneinfo/".len()..].trim().to_string();
+        if !tz.is_empty() {
+            return Some(tz);
+        }
+    }
+    None
+}
+
 impl Runtime {
     /// Create a fresh runtime context, register host callables, and boot minidom.js.
     pub fn new(client: Client, url: &str) -> Result<Self, String> {
@@ -926,6 +949,9 @@ impl Runtime {
 
         let ua = crate::persona::PERSONA_UA;
         engine.eval(&format!("globalThis.__WR_UA = {}; true", json!(ua)))?;
+        // Coherence: the host's REAL local timezone (see local_time_zone).
+        let tz = local_time_zone().unwrap_or_else(|| "UTC".to_string());
+        engine.eval(&format!("globalThis.__wrLocalTimeZone = {}; true", json!(tz)))?;
         engine.eval(&format!("globalThis.__WR_CTX_KEY = {}; true", json!(ctx_key)))?;
 
         let dev_prof = crate::device::detect_device_profile();

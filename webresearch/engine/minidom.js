@@ -1953,6 +1953,15 @@
         return __OrigFunction.apply(this, args);
       };
       global.Function.prototype = __OrigFunction.prototype;
+      /* Fingerprint conformance: real Chrome's eval/Function report
+         [native code] via toString; the Trusted-Types wrappers above
+         exposed their JS source (a live DataDome device-check probe
+         axis — eval.toString() must be `function eval() { [native
+         code] }`, never the wrapper body). */
+      try {
+        __makeNative(global.eval, "eval", 1);
+        __makeNative(global.Function, "Function", 1);
+      } catch (eCloak) {}
     } catch (e) {}
   })();
   Object.defineProperty(Element.prototype, "innerHTML", {
@@ -7013,6 +7022,11 @@ var decl = new CSSStyleDeclaration(el);
   }
 
   function DateTimeFormat(locale, options) {
+    /* Spec: the ES Intl built-ins are constructor-callable without
+       `new` (real Chrome: Intl.DateTimeFormat().resolvedOptions()
+       works bare — challenge/device scripts call exactly that, and
+       a plain-function call used to return undefined). */
+    if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locale, options);
     options = options || {};
     this._locale = _normLocale(locale);
     this._ldata = _localeData(this._locale);
@@ -7078,7 +7092,12 @@ var decl = new CSSStyleDeclaration(el);
       locale: this._locale === "en" ? "en-US" : this._locale,
       calendar: "gregory",
       numberingSystem: "latn",
-      timeZone: "UTC",
+      /* Coherence: a real browser reports the LOCAL timezone — matching
+         the egress IP's geography (a UTC timezone from a non-UTC geo is
+         a classic mismatch tell the device checks score). The host
+         injects the real IANA name at boot; UTC is the honest fallback
+         when it could not be determined. */
+      timeZone: (typeof globalThis.__wrLocalTimeZone === "string" && globalThis.__wrLocalTimeZone) || "UTC",
       /* J4: honest disclosure — which locale pack actually applied. */
       localePack: this._ldata ? "native-data" : "en-US-fallback"
     };
@@ -7101,6 +7120,11 @@ var decl = new CSSStyleDeclaration(el);
     return (neg ? "-" : "") + parts.join(".");
   }
   function NumberFormat(locale, options) {
+    /* Spec: the ES Intl built-ins are constructor-callable without
+       `new` (real Chrome: Intl.DateTimeFormat().resolvedOptions()
+       works bare — challenge/device scripts call exactly that, and
+       a plain-function call used to return undefined). */
+    if (!(this instanceof NumberFormat)) return new NumberFormat(locale, options);
     options = options || {};
     this._locale = _normLocale(locale);
     this._ldata = _localeData(this._locale);
@@ -7163,6 +7187,11 @@ var decl = new CSSStyleDeclaration(el);
   IntlShim.NumberFormat = NumberFormat;
 
   function PluralRules(locale, options) {
+    /* Spec: the ES Intl built-ins are constructor-callable without
+       `new` (real Chrome: Intl.DateTimeFormat().resolvedOptions()
+       works bare — challenge/device scripts call exactly that, and
+       a plain-function call used to return undefined). */
+    if (!(this instanceof PluralRules)) return new PluralRules(locale, options);
     this._locale = _normLocale(locale);
     this._ldata = _localeData(this._locale);
     this._type = (options && options.type) || "cardinal";
@@ -7206,6 +7235,11 @@ var decl = new CSSStyleDeclaration(el);
   IntlShim.PluralRules = PluralRules;
 
   function ListFormat(locale, options) {
+    /* Spec: the ES Intl built-ins are constructor-callable without
+       `new` (real Chrome: Intl.DateTimeFormat().resolvedOptions()
+       works bare — challenge/device scripts call exactly that, and
+       a plain-function call used to return undefined). */
+    if (!(this instanceof ListFormat)) return new ListFormat(locale, options);
     this._locale = _normLocale(locale);
     this._ldata = _localeData(this._locale);
     this._type = (options && options.type) || "conjunction";
@@ -7235,6 +7269,11 @@ var decl = new CSSStyleDeclaration(el);
   IntlShim.ListFormat = ListFormat;
 
   function RelativeTimeFormat(locale, options) {
+    /* Spec: the ES Intl built-ins are constructor-callable without
+       `new` (real Chrome: Intl.DateTimeFormat().resolvedOptions()
+       works bare — challenge/device scripts call exactly that, and
+       a plain-function call used to return undefined). */
+    if (!(this instanceof RelativeTimeFormat)) return new RelativeTimeFormat(locale, options);
     this._locale = _normLocale(locale);
     this._numeric = (options && options.numeric) || "always";
   }
@@ -7255,6 +7294,11 @@ var decl = new CSSStyleDeclaration(el);
   IntlShim.RelativeTimeFormat = RelativeTimeFormat;
 
   function Collator(locale, options) {
+    /* Spec: the ES Intl built-ins are constructor-callable without
+       `new` (real Chrome: Intl.DateTimeFormat().resolvedOptions()
+       works bare — challenge/device scripts call exactly that, and
+       a plain-function call used to return undefined). */
+    if (!(this instanceof Collator)) return new Collator(locale, options);
     this._locale = _normLocale(locale);
     this._sens = (options && options.sensitivity) || "variant";
   }
@@ -12972,29 +13016,47 @@ var decl = new CSSStyleDeclaration(el);
     } catch (e) {}
     doc.defaultView = global;
     global.window = global;
-    var pdfPlugin = {
-      name: "PDF Viewer",
-      description: "Portable Document Format",
-      filename: "internal-pdf-viewer",
-      length: 1,
-      item: function (i) { return i === 0 ? this[0] : null; },
-      namedItem: function (n) { return n === "application/pdf" ? this[0] : null; }
-    };
-    var pdfMime = {
-      type: "application/pdf",
-      suffixes: "pdf",
-      description: "Portable Document Format",
-      enabledPlugin: pdfPlugin
-    };
-    pdfPlugin[0] = pdfMime;
-
-    var pluginList = [pdfPlugin];
+    /* Chrome 146 persona (fingerprint conformance): real Chrome ships
+       FIVE plugin entries (all the internal PDF viewer) and TWO mime
+       types (application/pdf + text/pdf). A single-entry plugin list is
+       a probe tell — the live DataDome device check scores this axis. */
+    var pdfMimes = ["application/pdf", "text/pdf"].map(function (t) {
+      return {
+        type: t,
+        suffixes: "pdf",
+        description: "Portable Document Format"
+      };
+    });
+    var pluginList = ["PDF Viewer", "Chrome PDF Viewer", "Chromium PDF Viewer",
+                      "Microsoft Edge PDF Viewer", "WebKit built-in PDF"].map(function (n) {
+      var p = {
+        name: n,
+        description: "Portable Document Format",
+        filename: "internal-pdf-viewer",
+        length: 2,
+        item: function (i) { return (i === 0 || i === 1) ? this[i] : null; },
+        namedItem: function (t) { return (t === "application/pdf" || t === "text/pdf") ? this[0] : null; }
+      };
+      p[0] = pdfMimes[0];
+      p[1] = pdfMimes[1];
+      return p;
+    });
     pluginList.item = function (i) { return pluginList[i] || null; };
-    pluginList.namedItem = function (n) { return n === "PDF Viewer" ? pdfPlugin : null; };
+    pluginList.namedItem = function (n) {
+      for (var i = 0; i < 5; i++) { if (pluginList[i] && pluginList[i].name === n) return pluginList[i]; }
+      return null;
+    };
+    var pdfPlugin = pluginList[0];
 
-    var mimeList = [pdfMime];
+    var mimeList = pdfMimes.map(function (m) {
+      var copy = { type: m.type, suffixes: m.suffixes, description: m.description, enabledPlugin: pdfPlugin };
+      return copy;
+    });
     mimeList.item = function (i) { return mimeList[i] || null; };
-    mimeList.namedItem = function (n) { return n === "application/pdf" ? pdfMime : null; };
+    mimeList.namedItem = function (t) {
+      for (var i = 0; i < mimeList.length; i++) { if (mimeList[i] && mimeList[i].type === t) return mimeList[i]; }
+      return null;
+    };
 
     /* Persona Slice 0: the no-seam fallback UA must claim the SAME Chrome
        major as the transport persona (124) — the old /128 fallback was a
@@ -13410,8 +13472,8 @@ var decl = new CSSStyleDeclaration(el);
       height: 1080,
       availWidth: 1920,
       availHeight: 1040,
-      colorDepth: 24,
-      pixelDepth: 24,
+      colorDepth: 30,
+      pixelDepth: 30,
       orientation: {
         angle: 0,
         type: "landscape-primary",
