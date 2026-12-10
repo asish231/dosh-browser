@@ -6436,16 +6436,27 @@ var decl = new CSSStyleDeclaration(el);
 
   /* Deterministic canvas fingerprint: hash of canvas state + real device seed. */
   function _canvasDataURL(canvas) {
-    var dev = (typeof global.__WR_DEVICE === "object" && global.__WR_DEVICE) ? global.__WR_DEVICE : {};
-    var devSeed = (dev.platform || "") + "|" + (dev.cpu_brand || "") + "|" +
-      (dev.machine_model || "") + "|" + (dev.gpu_renderer || "");
-    var seed = (canvas.width || 300) + "x" + (canvas.height || 150) + "|" +
-      String(canvas.__ops || 0) + "|" + (canvas.getAttribute ? (canvas.getAttribute("id") || "") : "") + "|" + devSeed;
-    var h = 5381;
-    for (var i = 0; i < seed.length; i++) h = (((h << 5) + h) ^ seed.charCodeAt(i)) >>> 0;
-    var hex = ("00000000" + h.toString(16)).slice(-8);
-    return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN" +
-      hex.slice(0, 2) + hex.slice(2, 4) + hex.slice(4, 6) + "AAAAD4CAYAAABS3QAAAAABJRU5ErkJggg==";
+    /* Spec: toDataURL serializes the canvas's REAL pixels (the 2D raster)
+       as a PNG data URL — the "one dithered truth across
+       getImageData/toDataURL" contract. The pre-R3 stub returned a fixed
+       fake 1x1 PNG with a seed-derived checksum: getImageData showed
+       1,972 drawn pixels while toDataURL returned a ~90-byte blank image
+       — exactly the mismatch anti-bot canvas probes look for. A canvas
+       with no 2D context is blank BY SPEC: serialize a canvas-sized
+       blank PNG, never a fabricated 1x1. */
+    var raster = canvas.__raster || null;
+    if (!raster && canvas.__contexts && canvas.__contexts["2d"] && canvas.__contexts["2d"].__raster) {
+      raster = canvas.__contexts["2d"].__raster;
+    }
+    if (!raster) {
+      var bw = Math.max(1, Math.floor(Number(canvas.width) || 300));
+      var bh = Math.max(1, Math.floor(Number(canvas.height) || 150));
+      raster = { w: bw, h: bh, pix: new Uint8ClampedArray(bw * bh * 4) };
+    }
+    var url = __rasterToPngDataURL(raster);
+    if (url) return url;
+    /* Encoder failure: the honest empty PNG — never fabricated content. */
+    return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/qxb4AAAAAElFTkSuQmCC";
   }
 
   function makeWebGLContext(canvas) {

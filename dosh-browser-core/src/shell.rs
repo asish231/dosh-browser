@@ -1035,6 +1035,16 @@ pub async fn execute_command(
                 .into());
             };
             let (body_len, method, url) = (s.body.len(), s.method.clone(), s.url.clone());
+            // The sealed REQUEST body, audited: only with the reveal gate
+            // armed AND the caller explicitly asking. The evidence tool for
+            // device-check analysis (what the engine's fingerprint told
+            // the server) — the reveal is logged by the gate's audit.
+            let want_body = args.get("body").and_then(|v| v.as_bool()).unwrap_or(false);
+            let body_out = if want_body && session.gate_secret_reveal {
+                Some(String::from_utf8_lossy(&s.body[..body_len.min(48 * 1024)]).to_string())
+            } else {
+                None
+            };
             let headers_out: serde_json::Map<String, serde_json::Value> = if include_headers {
                 s.headers
                     .iter()
@@ -1048,14 +1058,21 @@ pub async fn execute_command(
             } else {
                 Default::default()
             };
-            Ok(serde_json::json!({
+            let mut out = serde_json::json!({
                 "record_id": id,
                 "method": method,
                 "url": url,
                 "body_len": body_len,
                 "headers": headers_out,
                 "note": "replay contract built from sealed transport evidence; secrets redacted unless the reveal gate is on",
-            }))
+            });
+            if let Some(b) = body_out {
+                out["body"] = serde_json::Value::String(b);
+                out["body_note"] = serde_json::Value::String(
+                    "sealed request body revealed (reveal gate armed; audited); truncated at 48 KiB".to_string(),
+                );
+            }
+            Ok(out)
         }
         "net.decode" => {
             // N6: gzip/deflate/brotli + structural protobuf decode over a
