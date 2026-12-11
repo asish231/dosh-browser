@@ -1214,6 +1214,34 @@ impl Session {
         Ok(pushed)
     }
 
+    /// Auto-checkpoint running tasks: a safety net that snapshots the
+    /// session after every TASK_AUTO_CHECKPOINT_INTERVAL navigations when
+    /// a task is in the running state. This prevents work loss when a
+    /// model crashes without checkpointing — the task resumes from the
+    /// last auto-checkpoint instead of losing everything.
+    pub const TASK_AUTO_CHECKPOINT_INTERVAL: u64 = 8;
+
+    pub async fn auto_checkpoint_running_tasks(&mut self, store: &crate::shell::ShellStore) {
+        let running = match store.list_tasks(Some("running")) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        if running.is_empty() {
+            return;
+        }
+        if self.document_epoch % Self::TASK_AUTO_CHECKPOINT_INTERVAL != 0 {
+            return;
+        }
+        for task in &running {
+            let id = match task["id"].as_str() {
+                Some(i) => i.to_string(),
+                None => continue,
+            };
+            let note = format!("auto-checkpoint at epoch {}", self.document_epoch);
+            let _ = crate::task::checkpoint(store, self, &id, &note, None).await;
+        }
+    }
+
     /// Check and dispatch any navigation or form submission effects triggered by an action.
     pub async fn dispatch_action_effects(
         &mut self,

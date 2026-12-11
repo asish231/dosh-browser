@@ -647,6 +647,40 @@ impl ShellStore {
 
     /// Task framework store: save (upsert) a task row. The whole task
     /// object travels as JSON columns — lineage, notes, lease, fencing.
+    /// Atomic lease grant for the task framework: a single conditional
+    /// UPDATE that bumps the fencing epoch and assigns the lease ONLY IF
+    /// the lease is free or expired. Returns the new fencing epoch on
+    /// success; None means the lease is held by a live other holder.
+    /// This closes the cross-process check-then-write race: SQLite
+    /// serializes the UPDATE and the WHERE clause is the gate.
+    pub fn task_lease_acquire(
+        &self,
+        task_id: &str,
+        holder: &str,
+        ttl_ms: f64,
+        now_ms: f64,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE tasks SET \
+                lease_holder = ?2, \
+                lease_expires = ?3, \
+                fencing_epoch = fencing_epoch + 1, \
+                updated = ?4 \
+             WHERE id = ?1 AND (lease_expires <= ?4 OR lease_holder = '' OR lease_holder = ?2)",
+            params![task_id, holder, now_ms + ttl_ms, now_ms],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let epoch: i64 = conn.query_row(
+            "SELECT fencing_epoch FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )?;
+        Ok(Some(epoch))
+    }
+
     pub fn save_task(&self, task: &serde_json::Value) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1049,6 +1083,7 @@ pub async fn execute_command(
         "open" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let page = session.goto(url, 8000).await?;
+            session.auto_checkpoint_running_tasks(store).await;
             Ok(serde_json::to_value(page)?)
         }
         "actions" => {
@@ -1150,6 +1185,7 @@ pub async fn execute_command(
             Ok(result)
         }
         "act" | "action.start" => {
+            let _pre_epoch = session.document_epoch;
             // State Weave §8 + Audit P1-04: ActionGateway with expected_epoch
             // fencing and idempotency_key replay protection.
             if let Some(idem_key) = args.get("idempotency_key").and_then(|v| v.as_str()) {
@@ -1208,6 +1244,9 @@ pub async fn execute_command(
                     }
                     session.action_idempotency_cache.insert(idem_key.to_string(), val.clone());
                 }
+            }
+            if session.document_epoch != _pre_epoch {
+                session.auto_checkpoint_running_tasks(store).await;
             }
             Ok(val)
         }
@@ -3249,6 +3288,9 @@ pub async fn execute_command(
             // The REAL page-realm console: evaluate an expression in the
             // live document's V8 context and return the deep JSON-safe
             // inspection of the result (the DevTools console formatter).
+            // If the result is a Promise, the async path pumps jobs until
+            // it settles and inspects the RESOLVED value (or the rejection
+            // reason) — the console's await behavior.
             let expr = args.get("expr").and_then(|v| v.as_str()).ok_or("expr is required")?;
             let tab_id = session.current_tab().id.clone();
             let mut rt = session
@@ -3257,14 +3299,39 @@ pub async fn execute_command(
                 .ok_or("no live page realm — open a URL first")?
                 .clone();
             let quoted = serde_json::to_string(expr).unwrap_or_default();
-            let wrapped = format!(
-                "(function(){{ try {{ var __v = eval({}); var __s = (typeof __wrInspect === 'function') ? __wrInspect(__v) : {{ __type: 'raw', value: String(__v) }}; return JSON.stringify({{ ok: true, result: __s }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e), stack: String(e && e.stack ? e.stack : '') }}); }} }})()",
+
+            // Step 1: evaluate the expression. If the result is a promise,
+            // set up the async resolution path.
+            let wrapped_eval = format!(
+                "(function(){{ try {{ var __v = eval({}); var __isPromise = (__v instanceof Promise); if (!__isPromise) {{ var __s = (typeof __wrInspect === 'function') ? __wrInspect(__v) : {{ __type: 'raw', value: String(__v) }}; return JSON.stringify({{ ok: true, async: false, result: __s }}); }} else {{ globalThis.__wrPendingEval = __v; return JSON.stringify({{ ok: true, async: true, result: {{ __type: 'promise' }} }}); }} }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e), stack: String(e && e.stack ? e.stack : '') }}); }} }})()",
                 quoted
             );
-            let raw = rt.eval(&wrapped)?;
-            let parsed = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_else(|_| {
-                serde_json::json!({ "ok": false, "error": "inspector serialization failed", "raw": raw })
-            });
+            let raw = rt.eval(&wrapped_eval)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)
+                .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "serialization failed", "raw": raw }));
+
+            // Step 2: if async, pump until the promise resolves and inspect.
+            if parsed.get("async") == Some(&json!(true)) {
+                // Set up the resolution handler: the resolved value lands in
+                // globalThis.__wrAsyncResult.
+                let _ = rt.eval(
+                    "globalThis.__wrAsyncResult = null; globalThis.__wrAsyncDone = false; Promise.resolve(globalThis.__wrPendingEval).then(function(v) { globalThis.__wrAsyncResult = { resolved: true, value: v }; globalThis.__wrAsyncDone = true; }, function(e) { globalThis.__wrAsyncResult = { resolved: false, error: String(e) }; globalThis.__wrAsyncDone = true; }); true"
+                );
+                // Pump jobs + timers until the promise settles (bounded).
+                for _ in 0..100 {
+                    if let Ok(done) = rt.eval("globalThis.__wrAsyncDone === true") {
+                        if done == "true" { break; }
+                    }
+                    let _ = rt.drain_timers();
+                }
+                // Inspect the result
+                let resolved_raw = rt.eval(
+                    "(function(){ try { var __r = globalThis.__wrAsyncResult; if (!__r) return JSON.stringify({ ok: false, error: 'promise did not settle in time' }); if (__r.resolved) { var __s = (typeof __wrInspect === 'function') ? __wrInspect(__r.value) : { __type: 'raw', value: String(__r.value) }; return JSON.stringify({ ok: true, result: __s }); } else { return JSON.stringify({ ok: false, error: __r.error, stack: '' }); } } catch (e) { return JSON.stringify({ ok: false, error: String(e) }); } })()"
+                ).unwrap_or_default();
+                let resolved: serde_json::Value = serde_json::from_str(&resolved_raw)
+                    .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "async serialization failed" }));
+                return Ok(json!({ "page_eval": resolved, "url": session.current_tab().url }));
+            }
             Ok(json!({ "page_eval": parsed, "url": session.current_tab().url }))
         }
         "sources.list" => {

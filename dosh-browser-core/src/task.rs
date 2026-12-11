@@ -213,16 +213,20 @@ pub async fn attach(
         ));
     }
     let now = now_ms();
-    if lease_live(&task, now) {
-        let cur = task["lease_holder"].as_str().unwrap_or("");
-        if cur != holder {
+    // Atomic grant: a conditional UPDATE inside SQLite closes the
+    // cross-process race (two processes checking the same task in the
+    // same millisecond cannot both win).
+    let epoch = store
+        .task_lease_acquire(id, holder, DEFAULT_LEASE_MS, now)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            let cur = task["lease_holder"].as_str().unwrap_or("");
             let left = (task["lease_expires"].as_f64().unwrap_or(0.0) - now) / 1000.0;
-            return Err(format!(
+            format!(
                 "task {id} is leased by '{cur}' ({left:.0}s left); task.lease renew with that holder or wait for expiry"
-            ));
-        }
-    }
-    task["fencing_epoch"] = json!(task["fencing_epoch"].as_i64().unwrap_or(0) + 1);
+            )
+        })?;
+    task["fencing_epoch"] = json!(epoch);
     task["lease_holder"] = json!(holder);
     task["lease_expires"] = json!(now + DEFAULT_LEASE_MS);
     task["status"] = json!("running");
@@ -365,13 +369,20 @@ pub fn lease(
     let cur_holder = task["lease_holder"].as_str().unwrap_or("").to_string();
     match action {
         "acquire" => {
-            if lease_live(&task, now) && cur_holder != holder {
-                let left = (task["lease_expires"].as_f64().unwrap_or(0.0) - now) / 1000.0;
-                return Err(format!("lease held by '{cur_holder}' ({left:.0}s left)"));
+            match store
+                .task_lease_acquire(id, holder, ttl, now)
+                .map_err(|e| e.to_string())?
+            {
+                Some(epoch) => {
+                    task["fencing_epoch"] = json!(epoch);
+                    task["lease_holder"] = json!(holder);
+                    task["lease_expires"] = json!(now + ttl);
+                }
+                None => {
+                    let left = (task["lease_expires"].as_f64().unwrap_or(0.0) - now) / 1000.0;
+                    return Err(format!("lease held by '{cur_holder}' ({left:.0}s left)"));
+                }
             }
-            task["fencing_epoch"] = json!(task["fencing_epoch"].as_i64().unwrap_or(0) + 1);
-            task["lease_holder"] = json!(holder);
-            task["lease_expires"] = json!(now + ttl);
         }
         "renew" => {
             fence_ok(&task, fencing)?;
