@@ -159,12 +159,27 @@ Commands:
                             Web search with multi-engine waterfall fallback
   download <url>            Download file or PDF streaming to disk with SHA-256
   ask <prompt>              Let an agent research and answer using browser tools
-  shell [-c <command>]      Agent browser terminal (87 commands; 76 in the Python companion)
+  shell [-c <command>]      Agent browser terminal (117 commands: DevTools parity + task framework + engine)
   server / serve [--port N] Run REST HTTP API & tool invoke endpoints
   mcp                       Run Model Context Protocol server over stdio
+  task <sub>               Durable task CLI (ls/new/attach/pause/checkpoint/status/complete/gc)
   product / status          Show official lane and engine status
   version / --version / -v  Show binary and engine version
 ```
+
+### DevTools Parity + Task Framework
+
+The Rust lane ships a full DevTools-equivalent command surface:
+
+- **Console**: `page.eval` — real page-realm V8 console with deep object inspection and async/await support
+- **Elements**: `dom.tree`, `dom.styles`, `dom.set` — inspect, computed styles, live editing
+- **Sources**: `sources.list`, `sources.get`, `js.beautify` — read and beautify loaded scripts (native Rust pretty-printer)
+- **Network**: `net.export` (HAR 1.2), `net.search` (full-text filter), `net.throttle` (slow-network emulation)
+- **Application**: `idb` (IndexedDB view), `storage.clear`
+- **Security**: `security.overview` (transport, HSTS, cookie flags, mixed content)
+- **Tasks**: 17 `task.*` commands — durable tmux-like sessions with checkpoint lineage, lease+fencing for concurrent models, revert/merge/flow-recorder
+- **CLI**: `dosh task ls/new/attach/...` — tasks persist across invocations via `~/.dosh/shell.db`
+- **Server**: `dosh serve` + WebSocket bridge — all 117 commands work over `/v1/attach`
 
 ### Examples
 

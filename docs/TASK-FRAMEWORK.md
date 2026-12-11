@@ -77,11 +77,27 @@ restore core as the `restore` command), the cleared `aws-waf-token` /
 session cookies from the earlier pass are live in the new process — the
 task continues as if the browser never closed.
 
-## Command surface (13)
+## Command surface (17)
 
 `task.create`, `task.attach`, `task.resume` (alias), `task.checkpoint`,
 `task.pause`, `task.note`, `task.log`, `task.list`, `task.status`,
-`task.complete`, `task.fail`, `task.lease`, `task.gc`
+`task.complete`, `task.fail`, `task.lease`, `task.gc`,
+`task.edit`, `task.revert`, `task.merge`, `task.record`
+
+### New since the first release
+
+- **task.edit**: edit goal/name on open tasks (closed tasks are immutable)
+- **task.revert**: restore an EARLIER lineage checkpoint (1-based index or
+  checkpoint id; default: previous = undo the latest state)
+- **task.merge**: absorb a finished/failed subtask — result + tail notes
+  land as attributed entries, latest checkpoint adopted, source closed
+- **task.record**: flow recorder — start/stop capturing shell commands,
+  save the flow as a replayable skill (the DevTools Recorder equivalent)
+- **Auto-checkpointing**: running tasks get a safety-net checkpoint every
+  8 navigations
+- **Atomic lease**: a conditional SQL UPDATE closes the cross-process race
+- **Live resource status**: task.status reports V8 heap (used/total/limit),
+  DOM bytes, document epoch, tabs, frames, timers, net records, wasm fuel
 
 ## Implementation map
 

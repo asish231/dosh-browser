@@ -166,6 +166,84 @@ A website is successfully converted only when its agent projection can answer:
 - Where does each action go?
 - What is still unavailable, and why?
 
+## DevTools parity layer (2026-12-11: 117 commands, all live-verified)
+
+The Rust lane (`dosh-browser-core`) now carries a full DevTools-parity
+command surface on top of the engine:
+
+### Console
+| Command | What it does |
+|---|---|
+| `page.eval {expr}` | The REAL page-realm console: evaluates in the live V8 context, deep JSON-safe result inspection (objects to depth 4, DOM nodes as element summaries, Maps/Sets/typed arrays). **Async support**: promise-returning expressions auto-resolve via timer pumping — the DevTools await behavior. |
+
+### Elements panel
+| Command | What it does |
+|---|---|
+| `dom.tree {selector?}` | Depth-bounded DOM outline from the live realm (tag#id.class + text; 400-node bound). |
+| `dom.styles {selector\|ref}` | Computed styles for an element (display, flex, color, font, spacing, z-index). |
+| `dom.set {selector\|ref, attr?/value?, text?, html?}` | Live DOM editing with honest untrusted input+change events on form elements. |
+
+### Sources panel
+| Command | What it does |
+|---|---|
+| `sources.list` | Every script/stylesheet the page loaded, from the sealed network ledger. |
+| `sources.get {id, beautify?, max_bytes?}` | Read a source's body; beautify=true runs the native formatter. |
+| `js.beautify {source=\|id=}` | Native Rust structural pretty-printer (tokenizer: strings, template literals with `${}`, regex-vs-division heuristic; else/finally/while chaining; tokens never renamed/reordered). |
+
+### Network panel
+| Command | What it does |
+|---|---|
+| `net.export {path, include_bodies?}` | Export the ledger as standard HAR 1.2 (absolute path required; bodies opt-in with secret redaction). |
+| `net.search {pattern, in?}` | The Network tab's filter box: full-text across URLs/headers/captured bodies with excerpts. |
+| `net.throttle {enabled, delay_ms}` | DevTools network throttling: per-request delay injected into every dispatch. |
+
+### Application panel
+| Command | What it does |
+|---|---|
+| `idb {max_entries?}` | IndexedDB databases/stores/keys/values from the live realm's in-memory subsystem. |
+| `storage.clear {origin?}` | Clear localStorage + sessionStorage for the origin. |
+
+### Security panel
+| Command | What it does |
+|---|---|
+| `security.overview` | Transport fingerprint, HSTS, mixed-content count, cookie security flags (Secure/HttpOnly/SameSite). |
+
+### Task-session framework (tmux for browser work)
+| Command | What it does |
+|---|---|
+| `task.create {goal, name?, url?}` | Durable task binding a goal to a live session (tmux new-session). |
+| `task.attach {id, holder?}` | tmux attach: restores the latest lineage checkpoint into this session (works from ANY process), acquires lease + fresh fencing token. |
+| `task.checkpoint {id, note?}` | Save a lineage checkpoint (tmux-resurrect). |
+| `task.pause {id, note?}` | Checkpoint + pause (tmux detach). |
+| `task.resume {id}` | Alias of task.attach. |
+| `task.note {id, text}` | Append to the progress timeline. |
+| `task.log {id}` | The task timeline (notes + lineage + result). |
+| `task.list {status?}` | List tasks. |
+| `task.status {id}` | Full detail + live resources (V8 heap, DOM bytes, timers, net records, wasm fuel). |
+| `task.complete {id, result?}` | Mark completed with result. |
+| `task.fail {id, reason?}` | Mark failed. |
+| `task.lease {id, action, holder?}` | Lease management for model stability (acquire/renew/release with fencing). |
+| `task.gc {status?, older_than_hours?}` | Retention cleanup. |
+| `task.edit {id, goal?, name?}` | Edit mutable fields. |
+| `task.revert {id, to?}` | Restore an EARLIER lineage checkpoint (tmux-resurrect to a chosen point). |
+| `task.merge {id, from}` | Absorb a subtask: result+notes attributed, checkpoint adopted, source closed. |
+| `task.record {id, action}` | Flow recorder: capture shell commands, save as replayable skill. |
+
+Auto-checkpointing: running tasks get a safety-net checkpoint every 8
+navigations (open/act commands check the epoch delta).
+
+### CLI: `dosh task <sub>`
+`dosh task ls | new <goal> | attach <id> | pause <id> | checkpoint <id> |
+note <id> <text> | status <id> | log <id> | complete <id> | fail <id> | gc`
+Default store: `$DOSH_DB` or `~/.dosh/shell.db` — tasks persist across
+invocations.
+
+### Server bridge (dosh serve)
+`/v1/attach` WebSocket: every shell command (all 117) works over the
+bridge. Live-tested: task.*, page.eval, open, net.rule all verified
+end-to-end over WS. The session registry + lease/fencing provide the
+tmux-server model for concurrent model workers.
+
 ## Current capabilities and known gaps
 
 Be honest about these rather than working around them silently.
@@ -218,7 +296,7 @@ Say "this needs a real browser" plainly when it is true. Do not paper over it.
 | Bounded control-realm `eval` | `shell.py:run_script` | In shell tests | ✅ Run JS with action/reading projection, strict limits |
 | Skills registry | `shell.py:ShellStore` + SQLite | In shell tests | ✅ Save/run/delete skills with SHA-256 pinning |
 | Snapshot & diff | `shell.py:snapshot/diff` | In shell tests | ✅ Evidence snapshot of controls, not VM checkpoint |
-| `open`, `actions`, `act`, `net.*`, `console`, `eval`, `skill.*`, `db`, `storage`, `snapshot`/`diff`, `layers`, `frames`, `tabs`, `video`, `read`, `history`, `cookies`, `wait`, `caps`, `screenshot`, `frame.eval`, `ref`, `trace`, `watch` | `shell.py` | All commands tested | ✅ Shell commands fully connected — 87 in the Rust registry (`shell.rs` asserts `COMMANDS.len() == 87`), 76 in the Python companion (`webresearch/shell.py` `COMMANDS`; completeness asserted by `tests/test_phase5_commands.py::test_every_advertised_command_is_dispatchable`). The historical "55/45" counts and their cited count-assertion test were stale/phantom (the doc-drift gate now pins this). |
+| `open`, `actions`, `act`, `net.*`, `console`, `eval`, `skill.*`, `db`, `storage`, `snapshot`/`diff`, `layers`, `frames`, `tabs`, `video`, `read`, `history`, `cookies`, `wait`, `caps`, `screenshot`, `frame.eval`, `ref`, `trace`, `watch` | `shell.py` | All commands tested | ✅ Shell commands fully connected — 117 in the Rust registry (`shell.rs` asserts `COMMANDS.len() == 117`), the Python companion (task.* and DevTools-parity commands are Rust-only — the documented asymmetry) (`webresearch/shell.py` `COMMANDS`; completeness asserted by `tests/test_phase5_commands.py::test_every_advertised_command_is_dispatchable`). The historical "55/45" counts and their cited count-assertion test were stale/phantom (the doc-drift gate now pins this). |
 | Binary WebSockets (count & skip) | `engine/ws.py` | Disclosed | ❌ Implementation exists, flagged as unimplemented |
 | Scoped WASM Interpreter & In-DOM Engine | `minidom.js` (in-JS interpreter, both engines) | `tests/test_wasm_minidom.py` (13 tests), `tests/test_w3_wasm_float.py` | ✅ Implemented, fuel-metered anti-tarpit, linear memory, stack/table ops, causal export telemetry. The parallel `webresearch/engine/wasm.py` interpreter was RETIRED (2026-12-05): it was imported by nothing (only its own test) and its drift against the live in-JS lane was unowned risk. |
 | Native Function Cloaking | `minidom.js` (`__makeNative`, `Function.prototype.toString`) | `tests/test_stealth_cloaking.py` (6 tests) | ✅ Implemented, `[native code]` cloaking, spec-compliant name/length, CreepJS/Turnstile defense |
