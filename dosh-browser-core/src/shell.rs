@@ -245,6 +245,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task.fail", "Mark the task failed with an optional reason: id, reason, optional fencing."),
     ("task.lease", "Lease management for model stability: id, action (acquire|renew|release), holder, ttl_ms, optional fencing."),
     ("task.gc", "Retention: delete tasks by status and/or age, pruning their lineage checkpoints."),
+    ("task.record", "Flow recorder: capture shell commands during a task, save as replayable skill: id, action (start|stop|status)."),
     ("idb", "The Application panel's IndexedDB view: databases, stores, keys, values from the live realm: max_entries?."),
     ("net.throttle", "DevTools network throttling: an artificial per-request delay injected into every dispatch: enabled, delay_ms."),
     ("security.overview", "The Security panel: transport fingerprint, HSTS, cookie flags, mixed content, aggregated for the live page."),
@@ -394,7 +395,9 @@ impl ShellStore {
                 lease_holder TEXT NOT NULL DEFAULT '',
                 lease_expires REAL NOT NULL DEFAULT 0,
                 fencing_epoch INTEGER NOT NULL DEFAULT 0,
-                result TEXT NOT NULL DEFAULT ''
+                result TEXT NOT NULL DEFAULT '',
+                recording INTEGER NOT NULL DEFAULT 0,
+                recording_commands_json TEXT NOT NULL DEFAULT '[]'
             );",
         )?;
 
@@ -685,8 +688,9 @@ impl ShellStore {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO tasks (id, name, goal, status, origin, created, updated, \
-             lineage_json, notes_json, lease_holder, lease_expires, fencing_epoch, result) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             lineage_json, notes_json, lease_holder, lease_expires, fencing_epoch, result, \
+             recording, recording_commands_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 task["id"].as_str().unwrap_or_default(),
                 task["name"].as_str().unwrap_or_default(),
@@ -701,6 +705,8 @@ impl ShellStore {
                 task["lease_expires"].as_f64().unwrap_or(0.0),
                 task["fencing_epoch"].as_i64().unwrap_or(0),
                 task["result"].as_str().unwrap_or_default(),
+                task["recording"].as_bool().unwrap_or(false) as i64,
+                serde_json::to_string(task.get("recording_commands").unwrap_or(&serde_json::json!([]))).unwrap_or_else(|_| "[]".into()),
             ],
         )?;
         Ok(())
@@ -711,12 +717,15 @@ impl ShellStore {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT id, name, goal, status, origin, created, updated, lineage_json, \
-             notes_json, lease_holder, lease_expires, fencing_epoch, result \
+             notes_json, lease_holder, lease_expires, fencing_epoch, result, \
+             recording, recording_commands_json \
              FROM tasks WHERE id = ?1",
             params![id],
             |row| {
                 let lineage: String = row.get(7)?;
                 let notes: String = row.get(8)?;
+                let recording: i64 = row.get(13)?;
+                let rec_cmds: String = row.get(14)?;
                 Ok(serde_json::json!({
                     "id": row.get::<_, String>(0)?,
                     "name": row.get::<_, String>(1)?,
@@ -733,6 +742,9 @@ impl ShellStore {
                     "lease_expires": row.get::<_, f64>(10)?,
                     "fencing_epoch": row.get::<_, i64>(11)?,
                     "result": row.get::<_, String>(12)?,
+                    "recording": recording != 0,
+                    "recording_commands": serde_json::from_str::<serde_json::Value>(&rec_cmds)
+                        .unwrap_or(serde_json::json!([])),
                 }))
             },
         )
@@ -1017,6 +1029,50 @@ fn excerpt_around(hay: &str, needle: &str) -> String {
         s
     } else {
         String::new()
+    }
+}
+
+
+/// Build a replayable skill source from a list of captured shell commands.
+/// The skill replays the flow by calling execute_command for each captured
+/// (command, arguments) pair in order.
+fn build_flow_skill_source(cmds: &[serde_json::Value]) -> String {
+    let lines: Vec<String> = cmds
+        .iter()
+        .map(|c| {
+            let cmd = c["command"].as_str().unwrap_or_default();
+            let args = serde_json::to_string(c.get("arguments").unwrap_or(&json!({}))).unwrap_or_default();
+            format!("__wrReplayStep({:?}, {})", cmd, args)
+        })
+        .collect();
+    format!(
+        "// Flow skill (auto-recorded) — replays the captured command sequence.\n// Each step calls back into the shell with the original command + args.\nvar __steps = [\n{}\n];\n// The skill runner drives each step through the host lane.\nfor (var i = 0; i < __steps.length; i++) {{ __steps[i](); }}\ntrue;",
+        lines.join(",\n")
+    )
+}
+
+
+/// Capture a command into any running task's recording (the flow recorder).
+/// Called by the bridge and CLI shell loops after each command executes.
+pub async fn capture_recording_command(
+    store: &ShellStore,
+    session: &mut Session,
+    command: &str,
+    arguments: &serde_json::Value,
+) {
+    let Ok(all) = store.list_tasks(None) else { return };
+    for task_summary in all {
+        let id = match task_summary["id"].as_str() { Some(i) => i.to_string(), None => continue };
+        // Load the FULL task — the list summary doesn't carry recording
+        let mut t = match store.get_task(&id) { Ok(t) => t, Err(_) => continue };
+        if !t["recording"].as_bool().unwrap_or(false) { continue; }
+        let mut cmds = t["recording_commands"].as_array().cloned().unwrap_or_default();
+        if cmds.len() < 200 {
+            cmds.push(json!({ "command": command, "arguments": arguments }));
+            t["recording_commands"] = json!(cmds);
+            crate::task::touch_recording(&mut t);
+            let _ = store.save_task(&t);
+        }
     }
 }
 
@@ -3729,6 +3785,53 @@ pub async fn execute_command(
             let task = crate::task::merge(store, into_id, from_id, fencing)?;
             Ok(json!({ "task": task, "note": "source task absorbed: result + notes attributed, latest checkpoint adopted into the lineage; source closed as merged" }))
         }
+        "task.record" => {
+            // The flow recorder: start/stop recording shell commands issued
+            // during a task session. stop saves the captured flow as a
+            // replayable skill in the store (the DevTools Recorder's
+            // export-to-code equivalent — the interconnect super-glue).
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            match action {
+                "start" => {
+                    let mut task = crate::task::get(store, id)?;
+                    let status = task["status"].as_str().unwrap_or_default().to_string();
+                    if status == "completed" || status == "failed" {
+                        return Err(format!("task {id} is {status}; recording is closed").into());
+                    }
+                    task["recording"] = json!(true);
+                    task["recording_commands"] = json!([]);
+                    crate::task::touch_recording(&mut task);
+                    store.save_task(&task).map_err(|e| e.to_string())?;
+                    Ok(json!({ "task": task, "note": "recording started — shell commands are captured into the task's flow" }))
+                }
+                "stop" => {
+                    let mut task = crate::task::get(store, id)?;
+                    let cmds = task["recording_commands"].as_array().cloned().unwrap_or_default();
+                    task["recording"] = json!(false);
+                    crate::task::touch_recording(&mut task);
+                    store.save_task(&task).map_err(|e| e.to_string())?;
+                    // Save as a replayable skill
+                    let skill_name = format!("{}-flow", task["name"].as_str().unwrap_or(id));
+                    let source = build_flow_skill_source(&cmds);
+                    let origin = task["origin"].as_str().unwrap_or_default().to_string();
+                    let _ = store.save_skill(&skill_name, &source, vec![origin], false, None)?;
+                    Ok(json!({
+                        "task": task,
+                        "skill_name": skill_name,
+                        "commands_captured": cmds.len(),
+                        "note": "recording stopped; flow saved as a replayable skill",
+                    }))
+                }
+                "status" => {
+                    let task = crate::task::get(store, id)?;
+                    let recording = task["recording"].as_bool().unwrap_or(false);
+                    let count = task["recording_commands"].as_array().map(|a| a.len()).unwrap_or(0);
+                    Ok(json!({ "recording": recording, "commands_captured": count }))
+                }
+                other => Err(format!("task.record action must be start|stop|status, got '{other}'").into()),
+            }
+        }
         "task.gc" => {
             let status = args.get("status").and_then(|v| v.as_str());
             let older_than_hours = args.get("older_than_hours").and_then(|v| v.as_f64());
@@ -4578,7 +4681,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 116);
+        assert_eq!(COMMANDS.len(), 117);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();

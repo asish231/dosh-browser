@@ -304,7 +304,11 @@ async fn main() {
                 for cmd_str in c_commands {
                     let (exec_cmd, shell_args) = parse_shell_line(&cmd_str);
                     match dosh_browser_core::shell::execute_command(exec_cmd, &shell_args, &mut session, &store).await {
-                        Ok(val) => println!("{}", serde_json::to_string(&val).unwrap_or_default()),
+                        Ok(val) => {
+                            println!("{}", serde_json::to_string(&val).unwrap_or_default());
+                            // Flow recorder: capture into any recording task
+                            dosh_browser_core::shell::capture_recording_command(&store, &mut session, exec_cmd, &shell_args).await;
+                        }
                         Err(e) => eprintln!("Error: {}", e),
                     }
                 }
@@ -325,7 +329,11 @@ async fn main() {
                     }
                     let (exec_cmd, shell_args) = parse_shell_line(trimmed);
                     match dosh_browser_core::shell::execute_command(exec_cmd, &shell_args, &mut session, &store).await {
-                        Ok(val) => println!("{}", serde_json::to_string(&val).unwrap_or_default()),
+                        Ok(val) => {
+                            println!("{}", serde_json::to_string(&val).unwrap_or_default());
+                            // Flow recorder: capture into any recording task
+                            dosh_browser_core::shell::capture_recording_command(&store, &mut session, exec_cmd, &shell_args).await;
+                        }
                         Err(e) => eprintln!("Error: {}", e),
                     }
                 }

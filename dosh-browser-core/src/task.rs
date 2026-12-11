@@ -35,6 +35,10 @@ pub const LINEAGE_CAP: usize = 5;
 /// this long loses the lease (another worker may steal it).
 pub const DEFAULT_LEASE_MS: f64 = 10.0 * 60_000.0;
 
+pub fn touch_recording(task: &mut serde_json::Value) {
+    task["updated"] = json!(now_ms());
+}
+
 pub fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
