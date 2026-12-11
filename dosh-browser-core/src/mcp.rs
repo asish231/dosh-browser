@@ -204,6 +204,187 @@ pub fn get_tools_list() -> Value {
             }
         },
         {
+            "name": "browser_page_eval",
+            "description": "Evaluate a JavaScript expression in the live page's V8 context (the DevTools console). Returns a deep JSON-safe inspection of the result: objects, arrays, DOM nodes, Maps/Sets/typed arrays. Async: promise-returning expressions auto-resolve.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expr": { "type": "string", "description": "JavaScript expression to evaluate in the page realm" }
+                },
+                "required": ["expr"]
+            }
+        },
+        {
+            "name": "browser_dom_tree",
+            "description": "The Elements panel: a depth-bounded DOM outline from the live page (tag#id.class + text content, 400-node bound).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "CSS selector to root the tree at a subtree (optional)" }
+                }
+            }
+        },
+        {
+            "name": "browser_dom_styles",
+            "description": "Computed styles for an element (the Elements panel sidebar): display, flex, color, font, spacing, z-index.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "CSS selector for the element" }
+                },
+                "required": ["selector"]
+            }
+        },
+        {
+            "name": "browser_sources_list",
+            "description": "The Sources panel: list every script and stylesheet the page loaded, from the sealed network ledger.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "browser_sources_get",
+            "description": "Read a loaded source file's body by sealed record id. Optionally beautify JavaScript with the native formatter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Record id from sources_list" },
+                    "beautify": { "type": "boolean", "default": false, "description": "Pretty-print the source" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "browser_js_beautify",
+            "description": "Structural JavaScript pretty-printer (tokens never renamed or reordered). Beautify inline source or a sealed record.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Inline JavaScript source to beautify" },
+                    "id": { "type": "integer", "description": "Or: sealed record id to beautify" }
+                }
+            }
+        },
+        {
+            "name": "browser_net_search",
+            "description": "The Network tab's filter box: full-text search across URLs, headers, and captured response bodies with excerpts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Search pattern" },
+                    "in": { "type": "string", "enum": ["all", "url", "headers", "bodies"], "default": "all" }
+                },
+                "required": ["pattern"]
+            }
+        },
+        {
+            "name": "browser_net_export",
+            "description": "Export the network ledger as a standard HAR 1.2 file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute output path" },
+                    "include_bodies": { "type": "boolean", "default": false }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "browser_security_overview",
+            "description": "The Security panel: transport fingerprint, HSTS, mixed-content count, cookie security flags for the live page.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "browser_idb",
+            "description": "The Application panel's IndexedDB view: databases, stores, keys, and values from the live realm.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_entries": { "type": "integer", "default": 200 }
+                }
+            }
+        },
+        {
+            "name": "browser_task_create",
+            "description": "Create a durable task (tmux new-session): binds a goal to a live browser session with checkpoint lineage.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "What the task should accomplish" },
+                    "name": { "type": "string", "description": "Human-readable task name" },
+                    "url": { "type": "string", "description": "URL to open first (optional)" }
+                },
+                "required": ["goal"]
+            }
+        },
+        {
+            "name": "browser_task_attach",
+            "description": "Attach to a task (tmux attach): restores the latest lineage checkpoint into this session and acquires the lease with a fresh fencing token. Works from any process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task ID" },
+                    "holder": { "type": "string", "description": "Name of the attaching worker/model" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "browser_task_list",
+            "description": "List all tasks with their status. Optionally filter by status (created/running/paused/completed/failed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["created", "running", "paused", "completed", "failed"] }
+                }
+            }
+        },
+        {
+            "name": "browser_task_checkpoint",
+            "description": "Save a lineage checkpoint of the current session into the task (tmux-resurrect).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task ID" },
+                    "note": { "type": "string", "description": "What was done since the last checkpoint" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "browser_task_status",
+            "description": "Full task detail + live resource metrics: V8 heap, DOM bytes, timers, network records, wasm fuel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task ID" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "browser_task_complete",
+            "description": "Mark a task completed with a result payload.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task ID" },
+                    "result": { "type": "string", "description": "The task's result/summary" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "browser_task_record",
+            "description": "Flow recorder: start/stop capturing shell commands during a task, then save as a replayable skill.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task ID" },
+                    "action": { "type": "string", "enum": ["start", "stop", "status"], "description": "Recording action" }
+                },
+                "required": ["id", "action"]
+            }
+        },
+        {
             "name": "browser_assist",
             "description": "Run the in-session DevTools agent walkthrough against the live page: inspects the live cookie jar, local/session storage keys, and discovered background APIs, then synthesizes a unified replay (cURL) command. Secrets are referenced by name only, never echoed.",
             "inputSchema": {
@@ -409,6 +590,150 @@ pub async fn handle_mcp_message(
                         .await
                         .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
                         .map_err(|e| format!("Heap error: {}", e))
+                }
+                                "browser_page_eval" => {
+                    let expr = params.get("expr").and_then(|v| v.as_str()).unwrap_or_default();
+                    let args = json!({ "expr": expr });
+                    let mut sess = session.lock().await;
+                    execute_command("page.eval", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_dom_tree" => {
+                    let selector = params.get("selector").and_then(|v| v.as_str()).unwrap_or_default();
+                    let args = json!({ "selector": selector });
+                    let mut sess = session.lock().await;
+                    execute_command("dom.tree", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_dom_styles" => {
+                    let selector = params.get("selector").and_then(|v| v.as_str()).unwrap_or_default();
+                    let args = json!({ "selector": selector });
+                    let mut sess = session.lock().await;
+                    execute_command("dom.styles", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_sources_list" => {
+                    let mut sess = session.lock().await;
+                    execute_command("sources.list", &json!({}), &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_sources_get" => {
+                    let id = params.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let beautify = params.get("beautify").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let args = json!({ "id": id, "beautify": beautify });
+                    let mut sess = session.lock().await;
+                    execute_command("sources.get", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_js_beautify" => {
+                    let source = params.get("source").and_then(|v| v.as_str());
+                    let id = params.get("id").and_then(|v| v.as_u64());
+                    let mut args = json!({});
+                    if let Some(s) = source { args["source"] = json!(s); }
+                    if let Some(i) = id { args["id"] = json!(i); }
+                    let mut sess = session.lock().await;
+                    execute_command("js.beautify", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_net_search" => {
+                    let pattern = params.get("pattern").and_then(|v| v.as_str()).unwrap_or_default();
+                    let where_in = params.get("in").and_then(|v| v.as_str()).unwrap_or("all");
+                    let args = json!({ "pattern": pattern, "in": where_in });
+                    let mut sess = session.lock().await;
+                    execute_command("net.search", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_net_export" => {
+                    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+                    let bodies = params.get("include_bodies").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let args = json!({ "path": path, "include_bodies": bodies });
+                    let mut sess = session.lock().await;
+                    execute_command("net.export", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_security_overview" => {
+                    let mut sess = session.lock().await;
+                    execute_command("security.overview", &json!({}), &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_idb" => {
+                    let max = params.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(200);
+                    let args = json!({ "max_entries": max });
+                    let mut sess = session.lock().await;
+                    execute_command("idb", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_task_create" => {
+                    let goal = params.get("goal").and_then(|v| v.as_str()).unwrap_or_default();
+                    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let url = params.get("url").and_then(|v| v.as_str());
+                    let args = json!({ "goal": goal, "name": name, "url": url });
+                    let mut sess = session.lock().await;
+                    execute_command("task.create", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_task_attach" => {
+                    let id = params.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let holder = params.get("holder").and_then(|v| v.as_str()).unwrap_or("mcp-agent");
+                    let args = json!({ "id": id, "holder": holder });
+                    let mut sess = session.lock().await;
+                    execute_command("task.attach", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_task_list" => {
+                    let status = params.get("status").and_then(|v| v.as_str());
+                    let args = json!({ "status": status });
+                    let mut sess = session.lock().await;
+                    execute_command("task.list", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_task_checkpoint" => {
+                    let id = params.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let note = params.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = json!({ "id": id, "note": note });
+                    let mut sess = session.lock().await;
+                    execute_command("task.checkpoint", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_task_status" => {
+                    let id = params.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let args = json!({ "id": id });
+                    let mut sess = session.lock().await;
+                    execute_command("task.status", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_task_complete" => {
+                    let id = params.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let result = params.get("result").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = json!({ "id": id, "result": result });
+                    let mut sess = session.lock().await;
+                    execute_command("task.complete", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_task_record" => {
+                    let id = params.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                    let args = json!({ "id": id, "action": action });
+                    let mut sess = session.lock().await;
+                    execute_command("task.record", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
                 }
                 "browser_assist" => {
                     let mut sess = session.lock().await;
