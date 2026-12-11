@@ -372,6 +372,71 @@ async fn main() {
                 }
             }
         }
+        "task" => {
+            // tmux-like CLI over the durable task store:
+            //   dosh task ls | new <goal> | attach <id> | pause <id> |
+            //        checkpoint <id> | note <id> <text> | status <id> |
+            //        log <id> | complete <id> | fail <id> | gc
+            // Durable by default: the store is $DOSH_DB or ~/.dosh/shell.db,
+            // so tasks survive across invocations (the tmux contract).
+            let db_path = args
+                .iter()
+                .position(|a| a == "--database")
+                .and_then(|idx| args.get(idx + 1).map(|s| s.to_string()))
+                .or_else(|| std::env::var("DOSH_DB").ok())
+                .unwrap_or_else(|| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    format!("{home}/.dosh/shell.db")
+                });
+            if let Some(dir) = std::path::Path::new(&db_path).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let store = dosh_browser_core::shell::ShellStore::new(Some(std::path::PathBuf::from(
+                db_path.clone(),
+            )))
+            .expect("Failed to initialize task store");
+            let client = reqwest::Client::new();
+            let mut session = Session::new(client);
+
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list").to_string();
+            let rest: Vec<String> = args[3..].to_vec();
+            let joined = rest.join(" ");
+            let id0 = rest.first().map(|s| s.as_str()).unwrap_or("");
+            let text_after_id = rest.get(1..).map(|r| r.join(" ")).unwrap_or_default();
+            let (cmd, cmd_args): (String, serde_json::Value) = match sub.as_str() {
+                "ls" | "list" => ("task.list".into(), serde_json::json!({})),
+                "new" | "create" => ("task.create".into(), serde_json::json!({ "goal": joined })),
+                "attach" | "resume" => ("task.attach".into(), serde_json::json!({ "id": id0 })),
+                "pause" => ("task.pause".into(), serde_json::json!({ "id": id0 })),
+                "checkpoint" | "cp" => ("task.checkpoint".into(), serde_json::json!({ "id": id0 })),
+                "note" => (
+                    "task.note".into(),
+                    serde_json::json!({ "id": id0, "text": text_after_id }),
+                ),
+                "status" => ("task.status".into(), serde_json::json!({ "id": id0 })),
+                "log" => ("task.log".into(), serde_json::json!({ "id": id0 })),
+                "complete" | "done" => ("task.complete".into(), serde_json::json!({ "id": id0 })),
+                "fail" => ("task.fail".into(), serde_json::json!({ "id": id0 })),
+                "gc" => ("task.gc".into(), serde_json::json!({})),
+                other => {
+                    // Pass-through: `dosh task <cmd> k=v k=v` → `task.<cmd> {k:v,...}`
+                    let mut map = serde_json::Map::new();
+                    for tok in &rest {
+                        if let Some((k, v)) = tok.split_once('=') {
+                            map.insert(k.to_string(), serde_json::json!(v));
+                        }
+                    }
+                    (format!("task.{other}"), serde_json::Value::Object(map))
+                }
+            };
+            match dosh_browser_core::shell::execute_command(&cmd, &cmd_args, &mut session, &store).await {
+                Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
         "journal" => {
             // Journal lives in the SQLite file the daemon writes; read it with rusqlite.
             let db = std::env::var("WR_LOOM_DB").unwrap_or_else(|_| {

@@ -232,6 +232,19 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("research.checkpoint", "Checkpoint a visited URL into a plan: plan_id, url, content, acd_summary."),
     ("research.resume", "Resume a research plan: plan_id — get next query, progress."),
     ("research.track", "Track a finding in a plan: plan_id, finding (JSON)."),
+    ("task.create", "Create a durable task (tmux new-session): goal, optional name/url; binds the live session."),
+    ("task.attach", "Attach to a task (tmux attach): acquires lease + fresh fencing token, restores the latest lineage checkpoint into this session; alias task.resume."),
+    ("task.checkpoint", "Save a lineage checkpoint of the current session into the task: id, note, optional fencing."),
+    ("task.resume", "Alias of task.attach — re-enter the task from any process: id, holder."),
+    ("task.pause", "Checkpoint and pause the task (tmux detach): survives the shell; resume from any process."),
+    ("task.note", "Append a progress note to the task timeline: id, text, optional fencing."),
+    ("task.log", "The task timeline (notes + lineage + result): id."),
+    ("task.list", "List tasks, optionally filtered by status."),
+    ("task.status", "One task in full detail plus the live session's current url: id."),
+    ("task.complete", "Mark the task completed with an optional result payload: id, result, optional fencing."),
+    ("task.fail", "Mark the task failed with an optional reason: id, reason, optional fencing."),
+    ("task.lease", "Lease management for model stability: id, action (acquire|renew|release), holder, ttl_ms, optional fencing."),
+    ("task.gc", "Retention: delete tasks by status and/or age, pruning their lineage checkpoints."),
     ("video.transcript", "Download video transcript/subtitles: url."),
     ("video.audio_only", "Download audio-only format: url."),
     ("video.sweep", "Queue N URLs for download + hash verification: urls JSON array."),
@@ -269,6 +282,23 @@ pub fn get_origin(u: &str) -> String {
 pub struct ShellStore {
     pub(crate) conn: Mutex<Connection>,
     pub persistent: bool,
+}
+
+/// Task summary row mapper: (id, name, goal, status, origin, created,
+/// updated, fencing_epoch).
+fn map_task_summary_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<serde_json::Value, rusqlite::Error> {
+    Ok(serde_json::json!({
+        "id": row.get::<_, String>(0)?,
+        "name": row.get::<_, String>(1)?,
+        "goal": row.get::<_, String>(2)?,
+        "status": row.get::<_, String>(3)?,
+        "origin": row.get::<_, String>(4)?,
+        "created": row.get::<_, f64>(5)?,
+        "updated": row.get::<_, f64>(6)?,
+        "fencing_epoch": row.get::<_, i64>(7)?,
+    }))
 }
 
 impl ShellStore {
@@ -334,6 +364,21 @@ impl ShellStore {
                 id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, url TEXT NOT NULL,
                 content_hash TEXT NOT NULL, acd_summary TEXT NOT NULL DEFAULT '', timestamp REAL NOT NULL,
                 FOREIGN KEY(plan_id) REFERENCES research_plans(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'created',
+                origin TEXT NOT NULL DEFAULT '',
+                created REAL NOT NULL,
+                updated REAL NOT NULL,
+                lineage_json TEXT NOT NULL DEFAULT '[]',
+                notes_json TEXT NOT NULL DEFAULT '[]',
+                lease_holder TEXT NOT NULL DEFAULT '',
+                lease_expires REAL NOT NULL DEFAULT 0,
+                fencing_epoch INTEGER NOT NULL DEFAULT 0,
+                result TEXT NOT NULL DEFAULT ''
             );",
         )?;
 
@@ -584,6 +629,114 @@ impl ShellStore {
         Ok(list)
     }
 
+    /// Task framework store: save (upsert) a task row. The whole task
+    /// object travels as JSON columns — lineage, notes, lease, fencing.
+    pub fn save_task(&self, task: &serde_json::Value) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO tasks (id, name, goal, status, origin, created, updated, \
+             lineage_json, notes_json, lease_holder, lease_expires, fencing_epoch, result) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                task["id"].as_str().unwrap_or_default(),
+                task["name"].as_str().unwrap_or_default(),
+                task["goal"].as_str().unwrap_or_default(),
+                task["status"].as_str().unwrap_or("created"),
+                task["origin"].as_str().unwrap_or_default(),
+                task["created"].as_f64().unwrap_or(0.0),
+                task["updated"].as_f64().unwrap_or(0.0),
+                serde_json::to_string(task.get("lineage").unwrap_or(&serde_json::json!([]))).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(task.get("notes").unwrap_or(&serde_json::json!([]))).unwrap_or_else(|_| "[]".into()),
+                task["lease_holder"].as_str().unwrap_or_default(),
+                task["lease_expires"].as_f64().unwrap_or(0.0),
+                task["fencing_epoch"].as_i64().unwrap_or(0),
+                task["result"].as_str().unwrap_or_default(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Task framework store: load one task (parsed back to the full object).
+    pub fn get_task(&self, id: &str) -> Result<serde_json::Value, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, goal, status, origin, created, updated, lineage_json, \
+             notes_json, lease_holder, lease_expires, fencing_epoch, result \
+             FROM tasks WHERE id = ?1",
+            params![id],
+            |row| {
+                let lineage: String = row.get(7)?;
+                let notes: String = row.get(8)?;
+                Ok(serde_json::json!({
+                    "id": row.get::<_, String>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "goal": row.get::<_, String>(2)?,
+                    "status": row.get::<_, String>(3)?,
+                    "origin": row.get::<_, String>(4)?,
+                    "created": row.get::<_, f64>(5)?,
+                    "updated": row.get::<_, f64>(6)?,
+                    "lineage": serde_json::from_str::<serde_json::Value>(&lineage)
+                        .unwrap_or(serde_json::json!([])),
+                    "notes": serde_json::from_str::<serde_json::Value>(&notes)
+                        .unwrap_or(serde_json::json!([])),
+                    "lease_holder": row.get::<_, String>(9)?,
+                    "lease_expires": row.get::<_, f64>(10)?,
+                    "fencing_epoch": row.get::<_, i64>(11)?,
+                    "result": row.get::<_, String>(12)?,
+                }))
+            },
+        )
+    }
+
+    /// Task framework store: list tasks (optionally filtered by status),
+    /// newest first.
+    pub fn list_tasks(&self, status: Option<&str>) -> Result<Vec<serde_json::Value>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let (sql, binds): (String, Vec<String>) = match status {
+            Some(s) => (
+                "SELECT id, name, goal, status, origin, created, updated, fencing_epoch FROM tasks \
+                 WHERE status = ?1 ORDER BY updated DESC"
+                    .to_string(),
+                vec![s.to_string()],
+            ),
+            None => (
+                "SELECT id, name, goal, status, origin, created, updated, fencing_epoch FROM tasks \
+                 ORDER BY updated DESC"
+                    .to_string(),
+                vec![],
+            ),
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = if binds.is_empty() {
+            stmt.query_map([], map_task_summary_row)?
+        } else {
+            stmt.query_map(params![binds[0]], map_task_summary_row)?
+        };
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Task framework store: delete a task row (its lineage checkpoints are
+    /// pruned separately by the task layer, which owns the lineage).
+    pub fn delete_task(&self, id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Task framework store: prune checkpoints by exact id list.
+    pub fn delete_checkpoints(&self, ids: &[String]) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut n = 0usize;
+        for id in ids {
+            n += conn.execute("DELETE FROM checkpoints WHERE id = ?1", params![id])?;
+        }
+        Ok(n)
+    }
+
     pub fn save_state_snapshot(
         &self,
         id: &str,
@@ -688,6 +841,97 @@ impl ShellStore {
         }
         Ok(rows)
     }
+}
+
+/// Restore-core: apply a checkpoint row to a live session (storage, tab,
+/// cookies into the network jars + seam, resident runtime rehydrate).
+/// Shared by the `restore` command and the task framework's attach/resume —
+/// one restore path, no divergent copies.
+pub(crate) async fn apply_checkpoint_to_session(
+    session: &mut Session,
+    chk: &serde_json::Value,
+) -> Result<(), String> {
+if let Some(s) = chk["storage"].as_str() {
+    if let Ok(st) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(s) {
+        session.local_storage = st;
+    }
+}
+{
+    let tab = session.current_tab_mut();
+    if let Some(h) = chk["html"].as_str() {
+        tab.html = h.to_string();
+    }
+    if let Some(u) = chk["url"].as_str() {
+        tab.url = u.to_string();
+    }
+    if let Some(c) = chk["cookies"].as_str() {
+        if let Ok(hdr) = serde_json::from_str::<HashMap<String, String>>(c) {
+            tab.headers = hdr;
+        }
+    }
+    if let Some(hist) = chk["history"].as_str() {
+        if let Ok(h) = serde_json::from_str::<Vec<crate::session::Page>>(hist) {
+            tab.history = h;
+            tab.index = (tab.history.len() as isize) - 1;
+        }
+    }
+}
+// The restored session's cookies must RIDE requests in the new
+// process — the "maintain session" contract. The old path only
+// touched tab.headers (a display snapshot) and the seam jar
+// (which did not even EXIST yet in a fresh process), so a
+// restored session re-ran every challenge instead of continuing
+// with its clearance tokens. Session::set_cookie seeds BOTH
+// network jars + the resident seam, so the restored aws-waf/
+// datadome/sso tokens work immediately.
+{
+    let cookie_map: Option<HashMap<String, String>> = chk["cookies"]
+        .as_str()
+        .and_then(|c| serde_json::from_str(c).ok());
+    if let Some(jar_map) = cookie_map {
+        let url_ctx = chk["url"].as_str().unwrap_or_default().to_string();
+        for (name, value) in &jar_map {
+            if name.is_empty() {
+                continue;
+            }
+            let cookie_str = format!("{}={}", name, value);
+            let _ = session.set_cookie(&cookie_str, &url_ctx).await;
+        }
+    }
+}
+// Audit P0-09: rehydrate the resident runtime with the restored
+// HTML and cookies so post-restore actions/evals never touch a
+// stale actor.
+let tab_id = session.current_tab().id.clone();
+let url = session.current_tab().url.clone();
+let html = session.current_tab().html.clone();
+if let Some(rt) = session.runtimes.get(&tab_id) {
+    if let Ok(mut jar) = rt.seam.0.cookies.lock() {
+        if let Some(c) = chk["cookies"].as_str() {
+            *jar = serde_json::from_str(c).unwrap_or_default();
+        }
+    }
+}
+if !html.is_empty() {
+    let mut rt = session.get_or_create_runtime(&url)?;
+    rt.load_document(&html, &url)?;
+    // The restored document's cookie state: the checkpoint's
+    // cookies ARE this realm's document.cookie. A runtime
+    // created here starts with an EMPTY seam, so the restored
+    // session read as cookie-less until the first drain —
+    // backwards for the maintain-session contract.
+    if let Some(c) = chk["cookies"].as_str() {
+        if let Ok(jar_map) = serde_json::from_str::<HashMap<String, String>>(c) {
+            if let Ok(mut seam_jar) = rt.seam.0.cookies.lock() {
+                for (k, v) in &jar_map {
+                    seam_jar.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    session.mark_runtime_loaded(&url);
+}
+    Ok(())
 }
 
 /// Execute a shell command against the session.
@@ -1418,86 +1662,8 @@ pub async fn execute_command(
         "restore" => {
             let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required to restore checkpoint")?;
             let chk = store.get_checkpoint(id).map_err(|e| e.to_string())?;
-            if let Some(s) = chk["storage"].as_str() {
-                if let Ok(st) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(s) {
-                    session.local_storage = st;
-                }
-            }
-            {
-                let tab = session.current_tab_mut();
-                if let Some(h) = chk["html"].as_str() {
-                    tab.html = h.to_string();
-                }
-                if let Some(u) = chk["url"].as_str() {
-                    tab.url = u.to_string();
-                }
-                if let Some(c) = chk["cookies"].as_str() {
-                    if let Ok(hdr) = serde_json::from_str::<HashMap<String, String>>(c) {
-                        tab.headers = hdr;
-                    }
-                }
-                if let Some(hist) = chk["history"].as_str() {
-                    if let Ok(h) = serde_json::from_str::<Vec<crate::session::Page>>(hist) {
-                        tab.history = h;
-                        tab.index = (tab.history.len() as isize) - 1;
-                    }
-                }
-            }
-            // The restored session's cookies must RIDE requests in the new
-            // process — the "maintain session" contract. The old path only
-            // touched tab.headers (a display snapshot) and the seam jar
-            // (which did not even EXIST yet in a fresh process), so a
-            // restored session re-ran every challenge instead of continuing
-            // with its clearance tokens. Session::set_cookie seeds BOTH
-            // network jars + the resident seam, so the restored aws-waf/
-            // datadome/sso tokens work immediately.
-            {
-                let cookie_map: Option<HashMap<String, String>> = chk["cookies"]
-                    .as_str()
-                    .and_then(|c| serde_json::from_str(c).ok());
-                if let Some(jar_map) = cookie_map {
-                    let url_ctx = chk["url"].as_str().unwrap_or_default().to_string();
-                    for (name, value) in &jar_map {
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let cookie_str = format!("{}={}", name, value);
-                        let _ = session.set_cookie(&cookie_str, &url_ctx).await;
-                    }
-                }
-            }
-            // Audit P0-09: rehydrate the resident runtime with the restored
-            // HTML and cookies so post-restore actions/evals never touch a
-            // stale actor.
-            let tab_id = session.current_tab().id.clone();
-            let url = session.current_tab().url.clone();
-            let html = session.current_tab().html.clone();
-            if let Some(rt) = session.runtimes.get(&tab_id) {
-                if let Ok(mut jar) = rt.seam.0.cookies.lock() {
-                    if let Some(c) = chk["cookies"].as_str() {
-                        *jar = serde_json::from_str(c).unwrap_or_default();
-                    }
-                }
-            }
-            if !html.is_empty() {
-                let mut rt = session.get_or_create_runtime(&url)?;
-                rt.load_document(&html, &url)?;
-                // The restored document's cookie state: the checkpoint's
-                // cookies ARE this realm's document.cookie. A runtime
-                // created here starts with an EMPTY seam, so the restored
-                // session read as cookie-less until the first drain —
-                // backwards for the maintain-session contract.
-                if let Some(c) = chk["cookies"].as_str() {
-                    if let Ok(jar_map) = serde_json::from_str::<HashMap<String, String>>(c) {
-                        if let Ok(mut seam_jar) = rt.seam.0.cookies.lock() {
-                            for (k, v) in &jar_map {
-                                seam_jar.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                }
-                session.mark_runtime_loaded(&url);
-            }
+            apply_checkpoint_to_session(session, &chk).await?;
+            session.document_epoch = session.document_epoch.saturating_add(1);
             session.document_epoch = session.document_epoch.saturating_add(1);
             Ok(serde_json::json!({
                 "restored": id,
@@ -2941,6 +3107,88 @@ pub async fn execute_command(
             crate::skillion::kv_set(store, skillion_name, key, value)?;
             Ok(serde_json::json!({ "set": true, "skillion_name": skillion_name, "key": key }))
         }
+        // ---- Task framework: the tmux-like task-session layer -----------
+        "task.create" => {
+            let goal = args.get("goal").and_then(|v| v.as_str()).ok_or("goal is required")?;
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let url = args.get("url").and_then(|v| v.as_str());
+            let task = crate::task::create(store, session, goal, name, url).await?;
+            Ok(json!({ "task": task, "note": "durable task created (tmux new-session); task.checkpoint builds the resume lineage; durable tasks need a persistent store (--database)" }))
+        }
+        "task.attach" | "task.resume" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let holder = args.get("holder").and_then(|v| v.as_str()).unwrap_or("shell");
+            let ctx = crate::task::attach(store, session, id, holder).await?;
+            Ok(json!({
+                "task": ctx,
+                "note": "attached (tmux attach): lease acquired with a fresh fencing token; the latest lineage checkpoint is restored into this session — a new process continues where the task paused",
+            }))
+        }
+        "task.checkpoint" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::checkpoint(store, session, id, note, fencing).await?;
+            Ok(json!({ "task": task, "note": "lineage checkpoint saved (tmux-resurrect); older entries past the retention cap are pruned" }))
+        }
+        "task.pause" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::pause(store, session, id, note, fencing).await?;
+            Ok(json!({ "task": task, "note": "paused with a lineage checkpoint (tmux detach); attach from any process resumes here" }))
+        }
+        "task.note" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let text = args.get("text").and_then(|v| v.as_str()).ok_or("text is required")?;
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::note(store, id, text, fencing)?;
+            Ok(json!({ "task": task }))
+        }
+        "task.log" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let log = crate::task::log(store, id)?;
+            Ok(log)
+        }
+        "task.list" => {
+            let status = args.get("status").and_then(|v| v.as_str());
+            let tasks = crate::task::list(store, status)?;
+            Ok(json!({ "tasks": tasks, "count": tasks.len() }))
+        }
+        "task.status" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let task = crate::task::get(store, id)?;
+            Ok(json!({ "task": task, "live_url": session.current_tab().url }))
+        }
+        "task.complete" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let result = args.get("result").and_then(|v| v.as_str()).unwrap_or("");
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::complete(store, id, result, fencing)?;
+            Ok(json!({ "task": task }))
+        }
+        "task.fail" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::fail(store, id, reason, fencing)?;
+            Ok(json!({ "task": task }))
+        }
+        "task.lease" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let action = args.get("action").and_then(|v| v.as_str()).ok_or("action is required (acquire|renew|release)")?;
+            let holder = args.get("holder").and_then(|v| v.as_str()).unwrap_or("shell");
+            let ttl = args.get("ttl_ms").and_then(|v| v.as_f64());
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let lease = crate::task::lease(store, id, action, holder, ttl, fencing)?;
+            Ok(json!({ "lease": lease }))
+        }
+        "task.gc" => {
+            let status = args.get("status").and_then(|v| v.as_str());
+            let older_than_hours = args.get("older_than_hours").and_then(|v| v.as_f64());
+            let gc = crate::task::gc(store, status, older_than_hours)?;
+            Ok(gc)
+        }
         _ => {
             Err(format!("unknown command: {}", command).into())
         }
@@ -3784,7 +4032,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 87);
+        assert_eq!(COMMANDS.len(), 100);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();
