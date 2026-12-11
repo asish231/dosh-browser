@@ -649,9 +649,30 @@ impl Session {
     /// `host_get_cookie`/`host_set_cookie` host callables.
     pub fn current_cookies(&self) -> HashMap<String, String> {
         let tab_id = self.current_tab().id.clone();
+        // The resident seam is the page-visible truth (document.cookie)
+        // whenever the realm exists — it drops expired cookies cleanly,
+        // while the raw reqwest jar cannot delete (documented limitation).
         if let Some(rt) = self.runtimes.get(&tab_id) {
             if let Ok(map) = rt.seam.0.cookies.lock() {
                 return map.clone();
+            }
+        }
+        // No resident realm yet — a fresh process right after `restore`:
+        // the network jar IS the session's cookie truth. Showing the empty
+        // seam made a restored session look cookie-less until the first
+        // navigation, exactly backwards for the maintain-session contract.
+        let tab_url = self.current_tab().url.clone();
+        if let Ok(u) = url::Url::parse(&tab_url) {
+            if let Some(hdr) = self.network.cookie_jar.cookies(&u) {
+                if let Ok(s) = hdr.to_str() {
+                    let mut out: HashMap<String, String> = HashMap::new();
+                    for part in s.split(';') {
+                        if let Some((n, v)) = part.trim().split_once('=') {
+                            out.insert(n.trim().to_string(), v.trim().to_string());
+                        }
+                    }
+                    return out;
+                }
             }
         }
         HashMap::new()

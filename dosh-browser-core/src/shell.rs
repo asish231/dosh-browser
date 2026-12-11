@@ -1423,22 +1423,47 @@ pub async fn execute_command(
                     session.local_storage = st;
                 }
             }
-            let tab = session.current_tab_mut();
-            if let Some(h) = chk["html"].as_str() {
-                tab.html = h.to_string();
-            }
-            if let Some(u) = chk["url"].as_str() {
-                tab.url = u.to_string();
-            }
-            if let Some(c) = chk["cookies"].as_str() {
-                if let Ok(hdr) = serde_json::from_str::<HashMap<String, String>>(c) {
-                    tab.headers = hdr;
+            {
+                let tab = session.current_tab_mut();
+                if let Some(h) = chk["html"].as_str() {
+                    tab.html = h.to_string();
+                }
+                if let Some(u) = chk["url"].as_str() {
+                    tab.url = u.to_string();
+                }
+                if let Some(c) = chk["cookies"].as_str() {
+                    if let Ok(hdr) = serde_json::from_str::<HashMap<String, String>>(c) {
+                        tab.headers = hdr;
+                    }
+                }
+                if let Some(hist) = chk["history"].as_str() {
+                    if let Ok(h) = serde_json::from_str::<Vec<crate::session::Page>>(hist) {
+                        tab.history = h;
+                        tab.index = (tab.history.len() as isize) - 1;
+                    }
                 }
             }
-            if let Some(hist) = chk["history"].as_str() {
-                if let Ok(h) = serde_json::from_str::<Vec<crate::session::Page>>(hist) {
-                    tab.history = h;
-                    tab.index = (tab.history.len() as isize) - 1;
+            // The restored session's cookies must RIDE requests in the new
+            // process — the "maintain session" contract. The old path only
+            // touched tab.headers (a display snapshot) and the seam jar
+            // (which did not even EXIST yet in a fresh process), so a
+            // restored session re-ran every challenge instead of continuing
+            // with its clearance tokens. Session::set_cookie seeds BOTH
+            // network jars + the resident seam, so the restored aws-waf/
+            // datadome/sso tokens work immediately.
+            {
+                let cookie_map: Option<HashMap<String, String>> = chk["cookies"]
+                    .as_str()
+                    .and_then(|c| serde_json::from_str(c).ok());
+                if let Some(jar_map) = cookie_map {
+                    let url_ctx = chk["url"].as_str().unwrap_or_default().to_string();
+                    for (name, value) in &jar_map {
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let cookie_str = format!("{}={}", name, value);
+                        let _ = session.set_cookie(&cookie_str, &url_ctx).await;
+                    }
                 }
             }
             // Audit P0-09: rehydrate the resident runtime with the restored
@@ -1457,6 +1482,20 @@ pub async fn execute_command(
             if !html.is_empty() {
                 let mut rt = session.get_or_create_runtime(&url)?;
                 rt.load_document(&html, &url)?;
+                // The restored document's cookie state: the checkpoint's
+                // cookies ARE this realm's document.cookie. A runtime
+                // created here starts with an EMPTY seam, so the restored
+                // session read as cookie-less until the first drain —
+                // backwards for the maintain-session contract.
+                if let Some(c) = chk["cookies"].as_str() {
+                    if let Ok(jar_map) = serde_json::from_str::<HashMap<String, String>>(c) {
+                        if let Ok(mut seam_jar) = rt.seam.0.cookies.lock() {
+                            for (k, v) in &jar_map {
+                                seam_jar.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
                 session.mark_runtime_loaded(&url);
             }
             session.document_epoch = session.document_epoch.saturating_add(1);
