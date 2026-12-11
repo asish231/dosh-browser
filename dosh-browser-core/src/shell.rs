@@ -245,6 +245,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task.fail", "Mark the task failed with an optional reason: id, reason, optional fencing."),
     ("task.lease", "Lease management for model stability: id, action (acquire|renew|release), holder, ttl_ms, optional fencing."),
     ("task.gc", "Retention: delete tasks by status and/or age, pruning their lineage checkpoints."),
+    ("task.edit", "Edit a task's goal or name: id, goal?, name?, optional fencing (closed tasks refuse edits)."),
+    ("task.revert", "Restore an EARLIER lineage checkpoint into the session: id, to? (1-based lineage index or checkpoint id; default previous), optional fencing."),
+    ("task.merge", "Absorb a source task into a target: id (target), from (source), optional fencing — result+notes attributed, latest checkpoint adopted, source closed."),
     ("video.transcript", "Download video transcript/subtitles: url."),
     ("video.audio_only", "Download audio-only format: url."),
     ("video.sweep", "Queue N URLs for download + hash verification: urls JSON array."),
@@ -3158,7 +3161,54 @@ pub async fn execute_command(
         "task.status" => {
             let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
             let task = crate::task::get(store, id)?;
-            Ok(json!({ "task": task, "live_url": session.current_tab().url }))
+            // Live resources: the harness's process view — V8 heap, DOM
+            // size, tabs/frames, timers, wasm fuel, gates.
+            let tab = session.current_tab();
+            let tab_id = tab.id.clone();
+            let mut heap = serde_json::json!({ "live": false });
+            let mut timers_pending: usize = 0;
+            if let Some(mut rt) = session.runtimes.get(&tab_id).cloned() {
+                if let Ok(rep) = rt.engine.get_heap_report() {
+                    heap = serde_json::json!({
+                        "live": true,
+                        "used_heap_bytes": rep.used_heap_bytes,
+                        "total_heap_bytes": rep.total_heap_bytes,
+                        "heap_limit_bytes": rep.requested_limit_bytes,
+                        "pressure_epoch": rep.pressure_epoch,
+                        "external_reported_bytes": rep.external_reported_bytes,
+                        "parena_ram_bytes": rep.parena_ram_bytes,
+                        "eval_count": rep.eval_count,
+                    });
+                }
+                if let Ok(delays) = rt.eval("globalThis.__wrTimerDelays ? globalThis.__wrTimerDelays() : '[]'") {
+                    if let Ok(v) = serde_json::from_str::<Vec<f64>>(&delays) {
+                        timers_pending = v.len();
+                    }
+                }
+            }
+            let net_observed = {
+                let ledger = session.network_ledger.lock().await;
+                ledger.records().len()
+            };
+            Ok(json!({
+                "task": task,
+                "live_url": tab.url,
+                "resources": {
+                    "heap": heap,
+                    "dom_bytes": tab.html.len(),
+                    "document_epoch": session.document_epoch,
+                    "tabs": session.tabs.len(),
+                    "frames_loaded": session.frame_docs.len(),
+                    "timers_pending": timers_pending,
+                    "net_records_observed": net_observed,
+                    "wasm_fuel": session.wasm_fuel,
+                    "gates": {
+                        "eval": session.gate_eval,
+                        "wasm": session.gate_wasm,
+                        "network": session.gate_network,
+                    },
+                },
+            }))
         }
         "task.complete" => {
             let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
@@ -3182,6 +3232,28 @@ pub async fn execute_command(
             let fencing = args.get("fencing").and_then(|v| v.as_i64());
             let lease = crate::task::lease(store, id, action, holder, ttl, fencing)?;
             Ok(json!({ "lease": lease }))
+        }
+        "task.edit" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let goal = args.get("goal").and_then(|v| v.as_str());
+            let name = args.get("name").and_then(|v| v.as_str());
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::edit(store, id, goal, name, fencing)?;
+            Ok(json!({ "task": task }))
+        }
+        "task.revert" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let to = args.get("to").and_then(|v| v.as_str());
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::revert(store, session, id, to, fencing).await?;
+            Ok(json!({ "task": task, "note": "reverted to an earlier lineage checkpoint (tmux-resurrect to a chosen point); the lineage is kept intact" }))
+        }
+        "task.merge" => {
+            let into_id = args.get("id").and_then(|v| v.as_str()).ok_or("id (target task) is required")?;
+            let from_id = args.get("from").and_then(|v| v.as_str()).ok_or("from (source task) is required")?;
+            let fencing = args.get("fencing").and_then(|v| v.as_i64());
+            let task = crate::task::merge(store, into_id, from_id, fencing)?;
+            Ok(json!({ "task": task, "note": "source task absorbed: result + notes attributed, latest checkpoint adopted into the lineage; source closed as merged" }))
         }
         "task.gc" => {
             let status = args.get("status").and_then(|v| v.as_str());
@@ -4032,7 +4104,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 100);
+        assert_eq!(COMMANDS.len(), 103);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();

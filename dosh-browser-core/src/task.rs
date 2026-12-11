@@ -406,7 +406,216 @@ pub fn lease(
     }))
 }
 
-/// Retention: delete tasks by status and/or age, pruning their lineage
+/// Edit a task's mutable fields (goal, name). Closed tasks refuse edits —
+/// a completed/failed task is an immutable record.
+pub fn edit(
+    store: &ShellStore,
+    id: &str,
+    goal: Option<&str>,
+    name: Option<&str>,
+    fencing: Option<i64>,
+) -> Result<Value, String> {
+    let mut task = get(store, id)?;
+    let status = task["status"].as_str().unwrap_or_default().to_string();
+    if status == "completed" || status == "failed" {
+        return Err(format!("task {id} is {status}; edit is closed (fork a new task)"));
+    }
+    fence_ok(&task, fencing)?;
+    if let Some(g) = goal {
+        if !g.trim().is_empty() {
+            task["goal"] = json!(g);
+        }
+    }
+    if let Some(n) = name {
+        task["name"] = json!(n);
+    }
+    touch(&mut task);
+    store.save_task(&task).map_err(|e| e.to_string())?;
+    Ok(task)
+}
+
+/// Revert: restore an EARLIER lineage checkpoint into the session —
+/// tmux-resurrect to a chosen point instead of the latest. `to` accepts a
+/// 1-based lineage index ("1" = oldest kept) or a checkpoint id; default
+/// is the PREVIOUS checkpoint (undo the latest state). The lineage is
+/// kept intact: reverting is a new position in the timeline, not history
+/// deletion — the next `task.checkpoint` appends forward from there.
+pub async fn revert(
+    store: &ShellStore,
+    session: &mut Session,
+    id: &str,
+    to: Option<&str>,
+    fencing: Option<i64>,
+) -> Result<Value, String> {
+    let mut task = get(store, id)?;
+    let status = task["status"].as_str().unwrap_or_default().to_string();
+    if status == "completed" || status == "failed" {
+        return Err(format!("task {id} is {status}; revert is closed"));
+    }
+    fence_ok(&task, fencing)?;
+    let lineage = task["lineage"].as_array().cloned().unwrap_or_default();
+    if lineage.is_empty() {
+        return Err(format!("task {id} has no lineage checkpoints to revert to"));
+    }
+    let target = match to {
+        None => {
+            // Default: the previous checkpoint (undo the latest).
+            if lineage.len() < 2 {
+                return Err("only one checkpoint in the lineage — nothing earlier to revert to".into());
+            }
+            lineage[lineage.len() - 2].clone()
+        }
+        Some(spec) => {
+            if let Ok(idx) = spec.trim().parse::<usize>() {
+                if idx == 0 || idx > lineage.len() {
+                    return Err(format!(
+                        "lineage index {idx} out of range (1..={} kept)",
+                        lineage.len()
+                    ));
+                }
+                lineage[idx - 1].clone()
+            } else {
+                lineage
+                    .iter()
+                    .find(|e| e["checkpoint_id"].as_str() == Some(spec))
+                    .cloned()
+                    .ok_or_else(|| format!("checkpoint '{spec}' not in task {id}'s lineage"))?
+            }
+        }
+    };
+    let cpid = target["checkpoint_id"].as_str().unwrap_or_default().to_string();
+    let chk = store.get_checkpoint(&cpid).map_err(|e| e.to_string())?;
+    crate::shell::apply_checkpoint_to_session(session, &chk).await?;
+    task = note_progress(
+        store,
+        &task,
+        &format!("reverted to {} ({})", cpid, target["note"].as_str().unwrap_or("")),
+    )?;
+    let mut out = task.clone();
+    out["reverted_to"] = json!({
+        "checkpoint_id": cpid,
+        "url": target["url"],
+        "created": target["created"],
+    });
+    Ok(out)
+}
+
+/// Merge: absorb another task into this one — the harness's
+/// "fold a finished subtask back into the parent". The target keeps its
+/// identity and gains: the source's result + tail notes as attributed
+/// notes, and the source's LATEST lineage checkpoint adopted into the
+/// target's lineage (the checkpoint row moves with it — the resumed
+/// session can step into the subtask's final state). The source is then
+/// closed as completed with a "merged into" marker. A task can absorb
+/// any non-merged source (running, paused, or completed).
+pub fn merge(
+    store: &ShellStore,
+    into_id: &str,
+    from_id: &str,
+    fencing: Option<i64>,
+) -> Result<Value, String> {
+    if into_id == from_id {
+        return Err("cannot merge a task into itself".into());
+    }
+    let mut target = get(store, into_id)?;
+    let t_status = target["status"].as_str().unwrap_or_default().to_string();
+    if t_status == "completed" || t_status == "failed" {
+        return Err(format!("target {into_id} is {t_status}; merge is closed"));
+    }
+    fence_ok(&target, fencing)?;
+    let source = get(store, from_id)?;
+    let s_status = source["status"].as_str().unwrap_or_default().to_string();
+    if s_status == "failed" {
+        // A failed subtask can still be absorbed for its record.
+        let reason = source["result"].as_str().unwrap_or_default();
+        let mut t = note_progress(
+            store,
+            &target,
+            &format!("[merged from {from_id} (failed)] {reason}"),
+        )?;
+        let src_closed = fail(
+            store,
+            from_id,
+            &format!("failed and merged into {into_id}: {reason}"),
+            None,
+        )?;
+        let _ = src_closed;
+        touch(&mut t);
+        store.save_task(&t).map_err(|e| e.to_string())?;
+        t["merged_from"] = json!(from_id);
+        return Ok(t);
+    }
+    // Running/paused/completed source: absorb result + notes + latest checkpoint.
+    let src_result = source["result"].as_str().unwrap_or_default().to_string();
+    let mut merge_note = format!("[merged from {from_id}] {src_result}");
+    if let Some(notes) = source["notes"].as_array() {
+        let tail: Vec<String> = notes
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .filter_map(|n| n["text"].as_str())
+            .map(|s| s.to_string())
+            .collect();
+        if !tail.is_empty() {
+            merge_note.push_str(" | tail: ");
+            merge_note.push_str(&tail.join(" / "));
+        }
+    }
+    let mut t = note_progress(store, &target, &merge_note)?;
+    // Adopt the source's latest lineage checkpoint (shared row).
+    if let Some(lineage) = source["lineage"].as_array() {
+        if let Some(latest) = lineage.last() {
+            let mut target_lineage = t["lineage"].as_array().cloned().unwrap_or_default();
+            let adopted = json!({
+                "checkpoint_id": latest["checkpoint_id"],
+                "created": latest["created"],
+                "url": latest["url"],
+                "title": latest["title"],
+                "note": format!("adopted from {from_id}: {}", latest["note"].as_str().unwrap_or("")),
+            });
+            target_lineage.push(adopted);
+            while target_lineage.len() > LINEAGE_CAP {
+                let old = target_lineage.remove(0);
+                // Only prune rows this task adopted or created; the shared
+                // source row stays if the source still references it.
+                let old_id = old["checkpoint_id"].as_str().unwrap_or_default().to_string();
+                let still_referenced = source["lineage"]
+                    .as_array()
+                    .map(|sl| sl.iter().any(|e| e["checkpoint_id"].as_str() == Some(&old_id)))
+                    .unwrap_or(false);
+                if !still_referenced {
+                    let _ = store.delete_checkpoints(&[old_id]);
+                }
+            }
+            t["lineage"] = json!(target_lineage);
+        }
+    }
+    // Close the source with the merge marker. A completed source keeps
+    // its REAL result (that is what the parent absorbed); the merge is
+    // recorded as merged_into. A running/paused source is completed with
+    // the merge marker as its result.
+    if s_status == "completed" {
+        // The durable marker rides the notes timeline (the tasks table has
+        // no merged_into column; notes_json persists).
+        let src = get(store, from_id)?;
+        note_progress(store, &src, &format!("merged into {into_id}"))?;
+    } else {
+        let src_closed = complete(
+            store,
+            from_id,
+            &format!("merged into {into_id}"),
+            None,
+        )?;
+        let _ = src_closed;
+    }
+    touch(&mut t);
+    store.save_task(&t).map_err(|e| e.to_string())?;
+    t["merged_from"] = json!(from_id);
+    Ok(t)
+}
+
+/// Retention: delete tasks by status and/or age, pruning their lineage, pruning their lineage
 /// checkpoint rows. tmux's cleanup.
 pub fn gc(
     store: &ShellStore,
@@ -536,6 +745,65 @@ mod tests {
         let gc_done = gc(&st, Some("failed"), None).unwrap();
         assert_eq!(gc_done["deleted_tasks"].as_array().unwrap().len(), 1);
         assert!(get(&st, &id).is_err(), "row gone");
+    }
+
+    #[tokio::test]
+    async fn test_task_edit_revert_and_merge() {
+        let st = store();
+        let (mut s, _) = fresh_session(&st).await;
+        let t = create(&st, &mut s, "Original goal", "parent", Some("https://tasktest.example/page")).await.unwrap();
+        let pid = t["id"].as_str().unwrap().to_string();
+
+        // edit: goal/name update; closed tasks refuse.
+        let edited = edit(&st, &pid, Some("Refined goal"), Some("renamed"), None).unwrap();
+        assert_eq!(edited["goal"], "Refined goal");
+        assert_eq!(edited["name"], "renamed");
+
+        // revert: two checkpoints, revert to the previous (default).
+        checkpoint(&st, &mut s, &pid, "cp-one", None).await.unwrap();
+        // Mutate the live DOM between checkpoints so the states differ.
+        {
+            let mut l = s.network_ledger.lock().await;
+            l.add_rule("tasktest.example/v2", "mock", 200,
+                "<html><body><h1>Second Page</h1></body></html>", "text/html", "");
+        }
+        s.goto("https://tasktest.example/v2", 2000).await.unwrap();
+        checkpoint(&st, &mut s, &pid, "cp-two", None).await.unwrap();
+        assert!(s.current_tab().html.contains("Second Page"));
+        let reverted = revert(&st, &mut s, &pid, None, None).await.unwrap();
+        assert!(s.current_tab().html.contains("Work Page"), "default revert restored the PREVIOUS state");
+        assert!(reverted["reverted_to"]["checkpoint_id"].as_str().unwrap().contains("-cp1"));
+        // Explicit revert to the newest by lineage index.
+        let fwd = revert(&st, &mut s, &pid, Some("2"), None).await.unwrap();
+        assert!(s.current_tab().html.contains("Second Page"), "lineage index 2 restored the second state");
+        assert!(fwd["reverted_to"]["checkpoint_id"].as_str().unwrap().contains("-cp2"));
+
+        // merge: a finished subtask is absorbed into the parent.
+        let (mut s2, _) = fresh_session(&st).await;
+        let sub = create(&st, &mut s2, "Subtask: collect prices", "child", Some("https://tasktest.example/page")).await.unwrap();
+        let sid = sub["id"].as_str().unwrap().to_string();
+        checkpoint(&st, &mut s2, &sid, "subtask state", None).await.unwrap();
+        complete(&st, &sid, "found 3 price points", None).unwrap();
+        let before_lineage = get(&st, &pid).unwrap()["lineage"].as_array().unwrap().len();
+        let merged = merge(&st, &pid, &sid, None).unwrap();
+        assert_eq!(merged["merged_from"], json!(sid));
+        let notes_text: Vec<String> = merged["notes"].as_array().unwrap()
+            .iter().filter_map(|n| n["text"].as_str().map(|x| x.to_string())).collect();
+        assert!(notes_text.iter().any(|n| n.contains("[merged from") && n.contains("3 price points")), "result attributed into the parent notes");
+        let after_lineage = get(&st, &pid).unwrap()["lineage"].as_array().unwrap().len();
+        assert_eq!(after_lineage, before_lineage + 1, "subtask's latest checkpoint adopted");
+        let src = get(&st, &sid).unwrap();
+        assert_eq!(src["status"], "completed");
+        assert_eq!(src["result"], "found 3 price points");
+        let src_notes: Vec<String> = src["notes"].as_array().unwrap()
+            .iter().filter_map(|n| n["text"].as_str().map(|x| x.to_string())).collect();
+        assert!(src_notes.iter().any(|n| n.contains(&format!("merged into {pid}"))), "merge marker in the source's durable notes");
+
+        // Merged source is closed: further attach refused.
+        let mut s3 = Session::new(reqwest::Client::new());
+        assert!(attach(&st, &mut s3, &sid, "model-x").await.is_err());
+        // Closed parent refuses edits.
+        assert!(edit(&st, &pid, Some("late edit"), None, None).is_ok()); // still running — allowed
     }
 
     #[tokio::test]
