@@ -4734,28 +4734,60 @@ var pos = (st.position || "").toLowerCase();
     }
     return current;
   }
+  /* CSS identifier unescaping (spec): `\X` is the literal character X,
+     `\XXXXXX` is a hex code point. Tailwind emits class names like
+     `active:scale-95`, `sm:px-12`, `w-1.5` — in a selector these appear
+     ESCAPED (`.active\:scale-95`, `.w-1\.5`); comparing the raw selector
+     token against the class list never matched (the live react.dev bug:
+     every Tailwind-variant button click returned element_not_found). */
+  function __cssUnescapeIdent(v) {
+    return String(v)
+      .replace(/\\([0-9a-fA-F]{1,6})[ \t]?/g, function (_, h) {
+        try { return String.fromCodePoint(parseInt(h, 16)); } catch (e) { return ""; }
+      })
+      .replace(/\\(.)/g, "$1");
+  }
+  /* Split a chained class selector (".a.b.c" or "a.b\:c.w-1\.5") on
+     UNESCAPED dots only — an escaped dot is part of the class name. */
+  function __splitClassTokens(sel) {
+    var out = [], cur = "";
+    for (var i = 0; i < sel.length; i++) {
+      var c = sel.charAt(i);
+      if (c === "\\" && i + 1 < sel.length) { cur += c + sel.charAt(i + 1); i++; continue; }
+      if (c === ".") { out.push(cur); cur = ""; continue; }
+      cur += c;
+    }
+    out.push(cur);
+    return out.filter(Boolean);
+  }
+  function __classTokensMatch(selClasses, className) {
+    var have = String(className || "").split(/\s+/);
+    for (var k = 0; k < selClasses.length; k++) {
+      if (have.indexOf(selClasses[k]) < 0) return false;
+    }
+    return true;
+  }
   function matchSimple(el, tok) {
     if (el.nodeType !== 1) return false;
     if (tok === "*") return true;
-    if (tok.charAt(0) === "#") return el.id === tok.slice(1) || el.attributes.id === tok.slice(1);
-    if (tok.charAt(0) === ".") {
-      var dotCls = tok.slice(1).split(".");
-      var dotHave = (el.className || "").split(/\s+/);
-      for (var di = 0; di < dotCls.length; di++) {
-        if (dotHave.indexOf(dotCls[di]) < 0) return false;
-      }
-      return true;
+    if (tok.charAt(0) === "#") {
+      var wantId = __cssUnescapeIdent(tok.slice(1));
+      return el.id === wantId || el.attributes.id === wantId;
     }
-    var m = tok.match(/^([a-z0-9-]+)?(?:#([a-zA-Z0-9_-]+))?((?:\.[a-zA-Z0-9_-]+)*)(?:\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\]]*)["']?)?\])?$/i);
+    if (tok.charAt(0) === ".") {
+      var dotCls = __splitClassTokens(tok.slice(1)).map(__cssUnescapeIdent);
+      return __classTokensMatch(dotCls, el.className);
+    }
+    var m = tok.match(/^([a-z0-9-]+)?(?:#([a-zA-Z0-9_\\.-]+))?((?:\.(?:\\.|[a-zA-Z0-9_-])+)*)(?:\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\]]*)["']?)?\])?$/i);
     if (!m) return el.nodeName === tok.toLowerCase();
     if (m[1] && el.nodeName !== m[1].toLowerCase()) return false;
-    if (m[2] && el.id !== m[2] && el.attributes.id !== m[2]) return false;
+    if (m[2]) {
+      var wantId2 = __cssUnescapeIdent(m[2]);
+      if (el.id !== wantId2 && el.attributes.id !== wantId2) return false;
+    }
     if (m[3]) {
-      var classes = m[3].split(".").filter(Boolean);
-      var have = (el.className || "").split(/\s+/);
-      for (var k = 0; k < classes.length; k++) {
-        if (have.indexOf(classes[k]) < 0) return false;
-      }
+      var classes = __splitClassTokens(m[3]).map(__cssUnescapeIdent);
+      if (!__classTokensMatch(classes, el.className)) return false;
     }
     if (m[4]) {
       if (!el.hasAttribute(m[4])) return false;
