@@ -204,6 +204,9 @@ pub struct NetworkEngine {
     /// requests to hosts listed in `WEBRESEARCH_TLS_PROCEED_HOSTS` (an explicit
     /// operator decision; recorded in the network ledger as proceeded-unverified).
     insecure_client: Option<Client>,
+    /// DevTools-style network throttling: every dispatch sleeps this long
+    /// before send. None = normal speed.
+    pub throttle: std::sync::Arc<tokio::sync::Mutex<Option<std::time::Duration>>>,
     pub ip_filter: IpFilter,
     pub rate_limiter: RateLimiter,
     pub singleflight: SingleFlight<FetchResult, String>,
@@ -320,6 +323,7 @@ impl NetworkEngine {
                  lane under a parity selection"
             );
         }
+        let throttle: std::sync::Arc<tokio::sync::Mutex<Option<std::time::Duration>>> = std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let rate_limiter = RateLimiter::new(
             config.rate_limit_interval_ms,
             config.rate_limit_burst,
@@ -341,6 +345,7 @@ impl NetworkEngine {
             parity_client,
             ordered_jar: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
             insecure_client,
+            throttle,
             ip_filter,
             rate_limiter,
             singleflight,
@@ -354,6 +359,11 @@ impl NetworkEngine {
 
     /// Inject raw cookie header string for a URL into the live HTTP/2 cookie jar
     /// AND the ordered store the parity adapter reads (H1b §4).
+    /// DevTools network throttling: the artificial per-dispatch delay.
+    pub async fn set_throttle(&self, d: Option<std::time::Duration>) {
+        *self.throttle.lock().await = d;
+    }
+
     pub async fn set_cookie(&self, cookie_str: &str, url: &Url) {
         self.cookie_jar.add_cookie_str(cookie_str, url);
         self.record_ordered_cookie(cookie_str, url).await;
@@ -755,6 +765,12 @@ impl NetworkEngine {
                     req_headers.insert("signature", v);
                 }
             }
+        }
+
+        // DevTools network throttling: the artificial per-request delay
+        // (slow-network emulation). Applies before every dispatch.
+        if let Some(d) = *self.throttle.lock().await {
+            tokio::time::sleep(d).await;
         }
 
         // H1b: THE PARITY DISPATCH. When the operator armed WR_TLS=parity

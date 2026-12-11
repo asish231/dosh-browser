@@ -11303,6 +11303,37 @@ var decl = new CSSStyleDeclaration(el);
     global.__drainIndexedDB = function () {
       try { return JSON.stringify(idbDatabases); } catch (e) { return "{}"; }
     };
+    /* The agent-facing IDB inspector: full database/store/key dump in
+       one bounded JSON (the Application panel's IndexedDB view). */
+    global.__wrIDBInspect = function (maxEntries) {
+      maxEntries = Math.max(1, Number(maxEntries) || 200);
+      var out = { databases: [], total_entries: 0, truncated: false };
+      for (var dbName in idbDatabases) {
+        if (!Object.prototype.hasOwnProperty.call(idbDatabases, dbName)) continue;
+        var db = idbDatabases[dbName];
+        var dbOut = { name: dbName, version: db.version, stores: [] };
+        for (var storeName in (db.stores || {})) {
+          if (!Object.prototype.hasOwnProperty.call(db.stores, storeName)) continue;
+          var store = db.stores[storeName];
+          var entries = [];
+          var keys = Object.keys(store.records || {});
+          dbOut.stores.push({
+            name: storeName,
+            keyPath: store.keyPath || null,
+            autoIncrement: !!store.autoIncrement,
+            entryCount: keys.length,
+            entries: entries,
+          });
+          for (var ki = 0; ki < keys.length && out.total_entries < maxEntries; ki++) {
+            entries.push({ key: keys[ki], value: store.records[keys[ki]] });
+            out.total_entries++;
+          }
+          if (entries.length < keys.length) out.truncated = true;
+        }
+        out.databases.push(dbOut);
+      }
+      return JSON.stringify(out);
+    };
     global.__seedIndexedDB = function (seedJson) {
       try {
         var parsed = typeof seedJson === "string" ? JSON.parse(seedJson) : seedJson;

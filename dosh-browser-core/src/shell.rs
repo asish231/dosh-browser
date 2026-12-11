@@ -245,6 +245,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task.fail", "Mark the task failed with an optional reason: id, reason, optional fencing."),
     ("task.lease", "Lease management for model stability: id, action (acquire|renew|release), holder, ttl_ms, optional fencing."),
     ("task.gc", "Retention: delete tasks by status and/or age, pruning their lineage checkpoints."),
+    ("idb", "The Application panel's IndexedDB view: databases, stores, keys, values from the live realm: max_entries?."),
+    ("net.throttle", "DevTools network throttling: an artificial per-request delay injected into every dispatch: enabled, delay_ms."),
+    ("security.overview", "The Security panel: transport fingerprint, HSTS, cookie flags, mixed content, aggregated for the live page."),
     ("page.eval", "The page-realm console: evaluate an expression in the live document's V8 context with deep JSON-safe result inspection: expr."),
     ("sources.list", "The Sources panel: every script/stylesheet the page loaded, from the sealed ledger."),
     ("sources.get", "Read a loaded source's body by sealed id: id, beautify?, max_bytes?."),
@@ -3157,6 +3160,90 @@ pub async fn execute_command(
             Ok(serde_json::json!({ "set": true, "skillion_name": skillion_name, "key": key }))
         }
         // ---- Task framework: the tmux-like task-session layer -----------
+        "idb" => {
+            // The Application panel's IndexedDB view: databases/stores/keys
+            // from the live realm's in-memory IDB subsystem (S10).
+            let max_entries = args.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(200) as i64;
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm — open a URL first")?.clone();
+            let wrapped = format!(
+                "(typeof globalThis.__wrIDBInspect === 'function') ? globalThis.__wrIDBInspect({max}) : JSON.stringify({{ error: 'IDB subsystem not present' }})",
+                max = max_entries
+            );
+            let raw = rt.eval(&wrapped)?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| "idb serialization failed".to_string())?;
+            Ok(json!({ "idb": parsed, "url": session.current_tab().url }))
+        }
+        "net.throttle" => {
+            // DevTools' network throttling: inject an artificial per-request
+            // delay into every dispatch (the slow-network emulator).
+            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ms = args.get("delay_ms").and_then(|v| v.as_u64()).unwrap_or(500);
+            let rate = args.get("kbps").and_then(|v| v.as_f64());
+            session.network.set_throttle(if enabled { Some(std::time::Duration::from_millis(ms)) } else { None }).await;
+            let _ = rate;
+            Ok(json!({
+                "enabled": enabled,
+                "delay_ms": if enabled { ms } else { 0 },
+                "note": "every dispatch sleeps delay_ms before send (disable with enabled=false)",
+            }))
+        }
+        "security.overview" => {
+            // The Security panel: transport fingerprint, HSTS, cookie flags,
+            // mixed content, CORS verdicts — aggregated from the live page.
+            let tab = session.current_tab();
+            let url = tab.url.clone();
+            let is_https = url.starts_with("https://");
+            let mut transport = serde_json::json!(null);
+            let mut hsts = false;
+            let mut mixed = 0;
+            {
+                let ledger = session.network_ledger.lock().await;
+                for r in ledger.records().iter() {
+                    if transport.is_null() {
+                        if let Some(t) = r.response_headers.get("x-webresearch-transport") {
+                            transport = json!(t);
+                        }
+                    }
+                    if !hsts && r.response_headers.contains_key("strict-transport-security") {
+                        hsts = true;
+                    }
+                    if is_https && r.url.starts_with("http://") {
+                        mixed += 1;
+                    }
+                }
+            }
+            // Cookie flags from the live seam
+            let tab_id = tab.id.clone();
+            let mut secure_count = 0;
+            let mut httponly_count = 0;
+            let mut samesite_count = 0;
+            let mut cookie_total = 0;
+            if let Some(rt) = session.runtimes.get(&tab_id) {
+                if let Ok(attrs) = rt.seam.0.cookie_attrs.lock() {
+                    for (_name, a) in attrs.iter() {
+                        cookie_total += 1;
+                        let al = a.to_lowercase();
+                        if al.contains("secure") { secure_count += 1; }
+                        if al.contains("httponly") { httponly_count += 1; }
+                        if al.contains("samesite") { samesite_count += 1; }
+                    }
+                }
+            }
+            Ok(json!({
+                "url": url,
+                "https": is_https,
+                "transport": transport,
+                "hsts": hsts,
+                "mixed_content_requests": mixed,
+                "cookies": {
+                    "total": cookie_total,
+                    "secure": secure_count,
+                    "httponly": httponly_count,
+                    "samesite": samesite_count,
+                },
+            }))
+        }
         // ---- DevTools parity: page console, sources, network panel, DOM ----
         "page.eval" => {
             // The REAL page-realm console: evaluate an expression in the
@@ -4424,7 +4511,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 113);
+        assert_eq!(COMMANDS.len(), 116);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();
