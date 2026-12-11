@@ -245,6 +245,16 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task.fail", "Mark the task failed with an optional reason: id, reason, optional fencing."),
     ("task.lease", "Lease management for model stability: id, action (acquire|renew|release), holder, ttl_ms, optional fencing."),
     ("task.gc", "Retention: delete tasks by status and/or age, pruning their lineage checkpoints."),
+    ("page.eval", "The page-realm console: evaluate an expression in the live document's V8 context with deep JSON-safe result inspection: expr."),
+    ("sources.list", "The Sources panel: every script/stylesheet the page loaded, from the sealed ledger."),
+    ("sources.get", "Read a loaded source's body by sealed id: id, beautify?, max_bytes?."),
+    ("js.beautify", "Structural JS pretty-printer (tokens never renamed/reordered): source= or id=, max_bytes?."),
+    ("net.export", "Export the network ledger as a standard HAR 1.2 file: path (absolute), include_bodies?."),
+    ("net.search", "The Network tab's filter box: full-text search across urls/headers/captured bodies: pattern, in (all|url|headers|bodies)."),
+    ("dom.tree", "The Elements panel tree: depth-bounded DOM outline from the live realm; selector? roots the walk."),
+    ("dom.styles", "Computed styles for an element (the Elements sidebar): selector or ref."),
+    ("dom.set", "Live DOM editing: selector/ref plus attr+value, text, or html — with honest untrusted input/change events."),
+    ("storage.clear", "Clear localStorage + sessionStorage for the page origin: origin?."),
     ("task.edit", "Edit a task's goal or name: id, goal?, name?, optional fencing (closed tasks refuse edits)."),
     ("task.revert", "Restore an EARLIER lineage checkpoint into the session: id, to? (1-based lineage index or checkpoint id; default previous), optional fencing."),
     ("task.merge", "Absorb a source task into a target: id (target), from (source), optional fencing — result+notes attributed, latest checkpoint adopted, source closed."),
@@ -935,6 +945,42 @@ if !html.is_empty() {
     session.mark_runtime_loaded(&url);
 }
     Ok(())
+}
+
+
+/// ISO-8601 from epoch-ms without pulling a chrono dependency.
+fn chrono_like_iso(ms: f64) -> String {
+    let secs = (ms / 1000.0) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // civil-from-days (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mth <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mth, d, h, m, s)
+}
+
+fn excerpt_around(hay: &str, needle: &str) -> String {
+    let h = hay.to_lowercase();
+    if let Some(pos) = h.find(needle) {
+        let start = pos.saturating_sub(40);
+        let end = (pos + needle.len() + 40).min(hay.len());
+        let mut s = String::new();
+        if start > 0 { s.push_str("…"); }
+        s.push_str(&hay[start..end]);
+        if end < hay.len() { s.push_str("…"); }
+        s
+    } else {
+        String::new()
+    }
 }
 
 /// Execute a shell command against the session.
@@ -3111,6 +3157,280 @@ pub async fn execute_command(
             Ok(serde_json::json!({ "set": true, "skillion_name": skillion_name, "key": key }))
         }
         // ---- Task framework: the tmux-like task-session layer -----------
+        // ---- DevTools parity: page console, sources, network panel, DOM ----
+        "page.eval" => {
+            // The REAL page-realm console: evaluate an expression in the
+            // live document's V8 context and return the deep JSON-safe
+            // inspection of the result (the DevTools console formatter).
+            let expr = args.get("expr").and_then(|v| v.as_str()).ok_or("expr is required")?;
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session
+                .runtimes
+                .get(&tab_id)
+                .ok_or("no live page realm — open a URL first")?
+                .clone();
+            let quoted = serde_json::to_string(expr).unwrap_or_default();
+            let wrapped = format!(
+                "(function(){{ try {{ var __v = eval({}); var __s = (typeof __wrInspect === 'function') ? __wrInspect(__v) : {{ __type: 'raw', value: String(__v) }}; return JSON.stringify({{ ok: true, result: __s }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e), stack: String(e && e.stack ? e.stack : '') }}); }} }})()",
+                quoted
+            );
+            let raw = rt.eval(&wrapped)?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_else(|_| {
+                serde_json::json!({ "ok": false, "error": "inspector serialization failed", "raw": raw })
+            });
+            Ok(json!({ "page_eval": parsed, "url": session.current_tab().url }))
+        }
+        "sources.list" => {
+            // The Sources panel: every script/stylesheet the page loaded,
+            // from the sealed network ledger.
+            let ledger = session.network_ledger.lock().await;
+            let mut out = Vec::new();
+            for r in ledger.records().iter() {
+                let ct = r.content_type.to_lowercase();
+                if ct.contains("javascript") || ct.contains("ecmascript") || ct.contains("css") {
+                    out.push(json!({
+                        "id": r.id,
+                        "url": r.url,
+                        "bytes": r.bytes,
+                        "status": r.status,
+                        "content_type": r.content_type,
+                        "kind": if ct.contains("css") { "stylesheet" } else { "script" },
+                    }));
+                }
+            }
+            Ok(json!({ "sources": out, "count": out.len(), "note": "sources.get id=N reads the sealed body; beautify=true runs the native formatter" }))
+        }
+        "sources.get" => {
+            let id = args.get("id").and_then(|v| v.as_u64()).ok_or("id is required (from sources.list)")?;
+            let beautify = args.get("beautify").and_then(|v| v.as_bool()).unwrap_or(false);
+            let max_bytes = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(120_000) as usize;
+            let (body_bytes, total_len, ct) = {
+                let ledger = session.network_ledger.lock().await;
+                let sealed = ledger
+                    .sealed_for(id)
+                    .ok_or_else(|| format!("no sealed body for source id {id} (run net.capture enabled first)"))?;
+                let ct = ledger
+                    .records()
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.content_type.clone())
+                    .unwrap_or_default();
+                (
+                    sealed.response_body[..sealed.response_body.len().min(max_bytes)].to_vec(),
+                    sealed.response_body.len(),
+                    ct,
+                )
+            };
+            let mut body = String::from_utf8_lossy(&body_bytes).to_string();
+            let truncated = total_len > max_bytes;
+            if beautify && ct.to_lowercase().contains("javascript") {
+                body = crate::jsbeautify::beautify(&body);
+            }
+            Ok(json!({
+                "id": id, "url": session.network_ledger.lock().await.records().iter().find(|r| r.id == id).map(|r| r.url.clone()).unwrap_or_default(), "content_type": ct,
+                "bytes_total": total_len,
+                "truncated": truncated,
+                "beautified": beautify,
+                "source": body,
+            }))
+        }
+        "js.beautify" => {
+            // Beautify a JS source: by sealed record id, or inline.
+            let max_bytes = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(400_000) as usize;
+            let code: String = if let Some(id) = args.get("id").and_then(|v| v.as_u64()) {
+                let ledger = session.network_ledger.lock().await;
+                let sealed = ledger
+                    .sealed_for(id)
+                    .ok_or_else(|| format!("no sealed body for id {id}"))?;
+                String::from_utf8_lossy(&sealed.response_body[..sealed.response_body.len().min(max_bytes)]).to_string()
+            } else if let Some(src) = args.get("source").and_then(|v| v.as_str()) {
+                src.to_string()
+            } else {
+                return Err("js.beautify requires source= (inline) or id= (a sealed record)".into());
+            };
+            let out = crate::jsbeautify::beautify(&code);
+            Ok(json!({
+                "input_bytes": code.len(),
+                "output_bytes": out.len(),
+                "note": "structural formatter: tokens are never renamed or reordered; semantic equivalence is test-verified",
+                "beautified": out,
+            }))
+        }
+        "net.export" => {
+            // HAR 1.2 export — the standard Network-tab artifact.
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or("path is required (absolute)")?;
+            let path = std::path::Path::new(path);
+            if !path.is_absolute() {
+                return Err("export path must be absolute".into());
+            }
+            let include_bodies = args.get("include_bodies").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ledger = session.network_ledger.lock().await;
+            let mut entries = Vec::new();
+            for r in ledger.records().iter() {
+                let started = r
+                    .timing
+                    .as_ref()
+                    .map(|t| t.started_at_ms)
+                    .unwrap_or(0.0);
+                let dur = r.timing.as_ref().and_then(|t| t.duration_ms).unwrap_or(0.0);
+                let started_iso = if started > 0.0 {
+                    chrono_like_iso(started)
+                } else {
+                    String::new()
+                };
+                let mut content = json!({ "size": r.bytes, "mimeType": r.content_type });
+                if include_bodies {
+                    if let Some(sealed) = ledger.sealed_for(r.id) {
+                        let body = String::from_utf8_lossy(&sealed.response_body[..sealed.response_body.len().min(64 * 1024)]);
+                        let red = crate::telemetry::redact_json(&serde_json::from_str::<serde_json::Value>(&body).unwrap_or(serde_json::json!(body.to_string())));
+                        content["text"] = red;
+                    }
+                }
+                entries.push(json!({
+                    "startedDateTime": started_iso,
+                    "time": dur,
+                    "request": {
+                        "method": r.method,
+                        "url": r.url,
+                        "headers": r.request_headers.iter().map(|(k, v)| json!({"name": k, "value": crate::telemetry::redact_header_value(k, v)})).collect::<Vec<_>>(),
+                    },
+                    "response": {
+                        "status": r.status.unwrap_or(0),
+                        "headers": r.response_headers.iter().map(|(k, v)| json!({"name": k, "value": crate::telemetry::redact_header_value(k, v)})).collect::<Vec<_>>(),
+                        "content": content,
+                    },
+                    "_dosh": { "caused_by": r.caused_by, "initiator": r.initiator_type },
+                }));
+            }
+            let har = json!({
+                "log": {
+                    "version": "1.2",
+                    "creator": { "name": "dosh-browser", "version": "rust-lane" },
+                    "entries": entries,
+                }
+            });
+            let bytes = serde_json::to_vec_pretty(&har).map_err(|e| e.to_string())?;
+            std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({ "exported": entries.len(), "path": path.to_string_lossy(), "bytes": bytes.len(), "include_bodies": include_bodies }))
+        }
+        "net.search" => {
+            // The Network tab's filter box: full-text search across URLs,
+            // headers, and captured bodies.
+            let pattern = args.get("pattern").and_then(|v| v.as_str()).ok_or("pattern is required")?;
+            let where_in = args.get("in").and_then(|v| v.as_str()).unwrap_or("all");
+            let needle = pattern.to_lowercase();
+            let ledger = session.network_ledger.lock().await;
+            let mut matches = Vec::new();
+            for r in ledger.records().iter() {
+                let mut hit: Option<serde_json::Value> = None;
+                let url_l = r.url.to_lowercase();
+                if (where_in == "all" || where_in == "url") && url_l.contains(&needle) {
+                    hit = Some(json!({ "in": "url", "excerpt": excerpt_around(&r.url, &needle) }));
+                }
+                if hit.is_none() && (where_in == "all" || where_in == "headers") {
+                    for (k, v) in r.response_headers.iter().chain(r.request_headers.iter()) {
+                        let hay = format!("{}: {}", k, v).to_lowercase();
+                        if hay.contains(&needle) {
+                            hit = Some(json!({ "in": "headers", "excerpt": excerpt_around(&hay, &needle) }));
+                            break;
+                        }
+                    }
+                }
+                if hit.is_none() && (where_in == "all" || where_in == "bodies") {
+                    if let Some(sealed) = ledger.sealed_for(r.id) {
+                        let body = String::from_utf8_lossy(&sealed.response_body[..sealed.response_body.len().min(256 * 1024)]).to_lowercase();
+                        if body.contains(&needle) {
+                            hit = Some(json!({ "in": "body", "excerpt": excerpt_around(&body, &needle) }));
+                        }
+                    }
+                }
+                if let Some(h) = hit {
+                    matches.push(json!({
+                        "id": r.id, "method": r.method, "status": r.status,
+                        "url": r.url, "match": h,
+                    }));
+                }
+            }
+            Ok(json!({ "matches": matches, "count": matches.len(), "pattern": pattern }))
+        }
+        "dom.tree" => {
+            // The Elements panel tree: depth-bounded DOM outline from the
+            // live realm (selector roots the walk at a subtree).
+            let selector = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm — open a URL first")?.clone();
+            let sel_json = serde_json::to_string(selector).unwrap_or_default();
+            let wrapped = format!(
+                "(function(){{ var cap = 400; var out = []; function walk(el, pre) {{ if (out.length >= cap) return; var line = pre + el.nodeName.toLowerCase(); if (el.id) line += '#' + el.id; var cls = String(el.className || '').split(/\\s+/).filter(Boolean); if (cls.length) line += '.' + cls.slice(0, 4).join('.'); var txt = String(el.textContent || '').trim(); if (txt && el.children.length === 0) line += ' ' + JSON.stringify(txt.slice(0, 60)); out.push(line); var kids = el.children || []; for (var i = 0; i < kids.length; i++) walk(kids[i], pre + '  '); }} var root = null; if ({sel_json}) {{ try {{ root = document.querySelector({sel_json}); }} catch (e) {{}} }} if (!root) root = document.body || document.documentElement; if (!root) return JSON.stringify({{ error: 'no document' }}); walk(root, ''); return JSON.stringify({{ tree: out.join('\\n'), nodes: out.length, capped: out.length >= cap }}); }})()",
+                sel_json = sel_json
+            );
+            let raw = rt.eval(&wrapped)?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| "tree serialization failed".to_string())?;
+            Ok(json!({ "dom": parsed, "url": session.current_tab().url }))
+        }
+        "dom.styles" => {
+            // The Elements panel's computed-styles sidebar.
+            let selector = args
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("ref").and_then(|v| v.as_str()))
+                .ok_or("selector or ref is required")?;
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm — open a URL first")?.clone();
+            let sel_json = serde_json::to_string(selector).unwrap_or_default();
+            let wrapped = format!(
+                "(function(){{ var el = document.querySelector({sel_json}); if (!el) return JSON.stringify({{ error: 'element not found' }}); var cs = getComputedStyle(el); var props = ['display','position','width','height','margin','padding','border','font','font-size','font-weight','color','background-color','flex-direction','align-items','justify-content','z-index','overflow','opacity','transform','top','left','right','bottom','cursor','visibility','box-sizing','max-width','text-align','line-height','letter-spacing','gap']; var o = {{}}; for (var i = 0; i < props.length; i++) {{ try {{ var v = cs.getPropertyValue ? cs.getPropertyValue(props[i]) : cs[props[i]]; if (v !== undefined && v !== '') o[props[i]] = String(v); }} catch (e) {{}} }} return JSON.stringify({{ tag: el.nodeName, id: el.id || '', styles: o }}); }})()",
+                sel_json = sel_json
+            );
+            let raw = rt.eval(&wrapped)?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| "styles serialization failed".to_string())?;
+            Ok(json!({ "styles": parsed }))
+        }
+        "dom.set" => {
+            // Live DOM editing (the Elements panel's double-click edit):
+            // attr / text / html mutations, with honest untrusted
+            // input+change events on form elements so frameworks react.
+            let selector = args
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("ref").and_then(|v| v.as_str()))
+                .ok_or("selector or ref is required")?;
+            let attr = args.get("attr").and_then(|v| v.as_str());
+            let value = args.get("value").and_then(|v| v.as_str());
+            let text = args.get("text").and_then(|v| v.as_str());
+            let html = args.get("html").and_then(|v| v.as_str());
+            if attr.is_none() && text.is_none() && html.is_none() {
+                return Err("dom.set requires attr+value, text, or html".into());
+            }
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm — open a URL first")?.clone();
+            let sel_json = serde_json::to_string(selector).unwrap_or_default();
+            let attr_json = serde_json::to_string(attr.unwrap_or("")).unwrap_or_default();
+            let value_json = serde_json::to_string(value.unwrap_or("")).unwrap_or_default();
+            let text_json = serde_json::to_string(text.unwrap_or("")).unwrap_or_default();
+            let html_json = serde_json::to_string(html.unwrap_or("")).unwrap_or_default();
+            let wrapped = format!(
+                "(function(){{ var el = document.querySelector({sel_json}); if (!el) return JSON.stringify({{ error: 'element not found' }}); var did = []; if ({attr_json} !== '') {{ el.setAttribute({attr_json}, {value_json}); did.push('attr:' + {attr_json}); }} if ({text_json} !== '') {{ el.textContent = {text_json}; did.push('text'); if (el.nodeName === 'INPUT' || el.nodeName === 'TEXTAREA' || el.nodeName === 'SELECT') {{ try {{ el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }} catch (e) {{}} }} }} if ({html_json} !== '') {{ el.innerHTML = {html_json}; did.push('html'); }} return JSON.stringify({{ ok: true, tag: el.nodeName, mutations: did }}); }})()",
+                sel_json = sel_json, attr_json = attr_json, value_json = value_json,
+                text_json = text_json, html_json = html_json
+            );
+            let raw = rt.eval(&wrapped)?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| "dom.set serialization failed".to_string())?;
+            Ok(json!({ "set": parsed }))
+        }
+        "storage.clear" => {
+            // The Application panel's Clear storage.
+            let origin = args.get("origin").and_then(|v| v.as_str()).map(|s| s.to_string())
+                .unwrap_or_else(|| crate::shell::get_origin(&session.current_tab().url));
+            if !origin.is_empty() {
+                session.local_storage.remove(&origin);
+            }
+            let tab_id = session.current_tab().id.clone();
+            if let Some(mut rt) = session.runtimes.get(&tab_id).cloned() {
+                let _ = rt.eval("try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} true");
+            }
+            Ok(json!({ "cleared": origin, "note": "localStorage + sessionStorage cleared for the origin" }))
+        }
         "task.create" => {
             let goal = args.get("goal").and_then(|v| v.as_str()).ok_or("goal is required")?;
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -4104,7 +4424,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 103);
+        assert_eq!(COMMANDS.len(), 113);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();

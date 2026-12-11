@@ -16884,6 +16884,74 @@ var __hlSubmitPath = function (path) {
   Object.defineProperty(global, __HL_NAME, {
     value: __hlDispatch, writable: false, configurable: false, enumerable: false
   });
+  /* ---- page.eval inspector: deep JSON-safe return rendering for the
+     real page-realm console (the DevTools console's object formatter).
+     Bounded: depth 4, 50 array/object members, circular-safe. DOM nodes
+     render as element summaries (tag#id.class + text), not raw handles. */
+  global.__wrInspect = function (v) {
+    var seen = [];
+    function ins(val, d) {
+      var t = typeof val;
+      if (val === null) return null;
+      if (t === "undefined") return { __type: "undefined" };
+      if (t === "number" || t === "boolean") return val;
+      if (t === "string") return val.length > 300 ? val.slice(0, 300) + "…" : val;
+      if (t === "bigint") return { __type: "bigint", value: String(val) };
+      if (t === "symbol") return { __type: "symbol", value: String(val) };
+      if (t === "function") return { __type: "function", name: val.name || "(anonymous)", length: val.length };
+      /* objects */
+      if (seen.indexOf(val) >= 0) return { __type: "circular" };
+      if (d > 4) return { __type: "depth-capped" };
+      seen.push(val);
+      if (val === global.document) return { __type: "document" };
+      if (val === global) return { __type: "window" };
+      if (val && val.nodeType === 1) {
+        var cls = String(val.className || "").split(/\s+/).filter(Boolean);
+        return {
+          __type: "element",
+          tag: val.nodeName,
+          id: val.id || "",
+          classes: cls.slice(0, 8),
+          text: String(val.textContent || "").trim().slice(0, 80)
+        };
+      }
+      if (val && val.nodeType === 3) return { __type: "textnode", text: String(val.textContent || "").slice(0, 80) };
+      if (val instanceof Date) return { __type: "date", iso: val.toISOString ? val.toISOString() : String(val) };
+      if (val instanceof RegExp) return { __type: "regexp", source: val.source, flags: String(val.flags || "") };
+      if (val instanceof Error) return { __type: "error", name: val.name, message: val.message };
+      if (val instanceof Promise) return { __type: "promise", note: "async result not awaited" };
+      if (Array.isArray(val)) {
+        var arr = val.slice(0, 50).map(function (x) { return ins(x, d + 1); });
+        if (val.length > 50) arr.push({ __type: "…", count: val.length - 50 });
+        return arr;
+      }
+      if (typeof Map === "function" && val instanceof Map) {
+        var mo = { __type: "map", size: val.size, entries: [] };
+        val.forEach(function (mv, mk) { if (mo.entries.length < 25) mo.entries.push([ins(mk, d + 1), ins(mv, d + 1)]); });
+        return mo;
+      }
+      if (typeof Set === "function" && val instanceof Set) {
+        var so = { __type: "set", size: val.size, entries: [] };
+        val.forEach(function (sv) { if (so.entries.length < 25) so.entries.push(ins(sv, d + 1)); });
+        return so;
+      }
+      if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView && ArrayBuffer.isView(val)) {
+        return { __type: (val.constructor && val.constructor.name) || "typedarray", byteLength: val.byteLength, sample: Array.prototype.slice.call(val, 0, 16) };
+      }
+      if (typeof ArrayBuffer !== "undefined" && val instanceof ArrayBuffer) return { __type: "arraybuffer", byteLength: val.byteLength };
+      var o = {}, n = 0;
+      for (var k in val) {
+        if (!Object.prototype.hasOwnProperty.call(val, k)) continue;
+        if (n >= 50) { o.__truncated = true; break; }
+        o[k] = ins(val[k], d + 1);
+        n++;
+      }
+      var ctor = val.constructor && val.constructor.name;
+      if (ctor && ctor !== "Object") o.__ctor = ctor;
+      return o;
+    }
+    return ins(v, 0);
+  };
   global.__hostLane = function () {
     delete global.__hostLane;
     return JSON.stringify({ name: __HL_NAME, secret: __HL_SECRET });

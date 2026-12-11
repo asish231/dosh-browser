@@ -69,6 +69,7 @@ pub mod cost;
 pub mod contract;
 pub mod research;
 pub mod task;
+pub mod jsbeautify;
 pub mod nav_ledger;
 pub mod parity;
 pub mod persona;
