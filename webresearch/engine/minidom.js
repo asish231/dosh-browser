@@ -13308,6 +13308,17 @@ var decl = new CSSStyleDeclaration(el);
         hasBeenActive: true,
         isActive: true
       },
+      storage: {
+        estimate: function () { return Promise.resolve({ quota: 2147483648, usage: 52428800 }); },
+        persist: function () { return Promise.resolve(false); },
+        persisted: function () { return Promise.resolve(false); },
+      },
+      credentials: {
+        get: function () { return Promise.resolve(null); },
+        create: function () { return Promise.resolve(null); },
+        store: function () { return Promise.resolve(); },
+        preventSilentAccess: function () { return Promise.resolve(); },
+      },
       permissions: {
         /* Persona Slice 0: an HONEST registry. The engine supports a fixed
            set of permission names; each reports its real effective state
@@ -17175,6 +17186,254 @@ var __hlSubmitPath = function (path) {
      real page-realm console (the DevTools console's object formatter).
      Bounded: depth 4, 50 array/object members, circular-safe. DOM nodes
      render as element summaries (tag#id.class + text), not raw handles. */
+  /* ---- CSS namespace (Chrome API) ----
+     CSS.supports() is one of the most-checked anti-bot signals.
+     Real Chrome has typeof CSS === 'object' with supports/escape.
+     Missing CSS = immediate headless flag. */
+  global.CSS = {
+    supports: function (prop, value) {
+      if (arguments.length === 1) {
+        // One-arg form: CSS.supports("(display: grid)")
+        var cond = String(prop).replace(/^[\s(]+|[\s)]+$/g, "");
+        var m = cond.match(/^([\w-]+)\s*:\s*(.+)$/);
+        if (!m) return false;
+        prop = m[1]; value = m[2];
+      }
+      prop = String(prop).toLowerCase();
+      value = String(value).toLowerCase();
+      var supported = {
+        "display": ["block","inline","flex","grid","inline-block","inline-flex","inline-grid","none","table","flow-root","contents","list-item"],
+        "position": ["static","relative","absolute","fixed","sticky"],
+        "width": ["auto","fit-content","min-content","max-content"],
+        "aspect-ratio": ["auto","1","16/9","1/1","any"],
+        "backdrop-filter": ["blur(4px)","none"],
+        "content-visibility": ["auto","hidden","visible"],
+        "font-size": ["10px","1em","1rem","medium"],
+        "gap": ["10px","1rem","normal"],
+        "grid-template-rows": ["auto","1fr","repeat(2, 1fr)","none","subgrid"],
+        "grid-template-columns": ["auto","1fr","repeat(2, 1fr)","none","subgrid"],
+        "text-wrap": ["wrap","nowrap","balance","pretty","stable"],
+        "color-scheme": ["light","dark","light dark"],
+        "accent-color": ["auto","red","blue","#000"],
+        "touch-action": ["auto","none","manipulation","pan-x","pan-y"],
+        "overflow": ["visible","hidden","auto","scroll","clip"],
+        "user-select": ["auto","none","text","all","contain"],
+        "inset": ["auto","0","10px"],
+        "translate": ["none","10px","50%"],
+        "rotate": ["none","45deg","0.5turn"],
+        "scale": ["none","1","2","0.5"],
+        "animation-timeline": ["auto","scroll()","view()"],
+        "mask-type": ["luminance","alpha"],
+        "container-type": ["normal","size","inline-size"],
+        "pointer-events": ["auto","none"],
+        "writing-mode": ["horizontal-tb","vertical-rl","vertical-lr"],
+        "mix-blend-mode": ["normal","multiply","screen","overlay","difference"],
+        "filter": ["none","blur(1px)","brightness(1.5)","grayscale(1)"],
+        "clip-path": ["none","circle(50%)","inset(10px)"],
+        "will-change": ["auto","transform","scroll-position"],
+        "scroll-snap-type": ["none","x mandatory","y mandatory","both proximity"],
+        "overscroll-behavior": ["auto","contain","none"],
+        "text-orientation": ["mixed","upright","sideways"],
+        "direction": ["ltr","rtl"],
+        "unicode-bidi": ["normal","embed","isolate","bidi-override"],
+        "text-align": ["left","right","center","justify","start","end"],
+        "vertical-align": ["baseline","top","middle","bottom","text-top"],
+        "white-space": ["normal","nowrap","pre","pre-wrap","pre-line"],
+        "word-break": ["normal","break-all","keep-all"],
+        "overflow-wrap": ["normal","break-word","anywhere"],
+        "text-overflow": ["clip","ellipsis"],
+        "flex-direction": ["row","row-reverse","column","column-reverse"],
+        "flex-wrap": ["nowrap","wrap","wrap-reverse"],
+        "align-items": ["normal","stretch","center","flex-start","flex-end","baseline"],
+        "justify-content": ["normal","flex-start","flex-end","center","space-between","space-around","space-evenly"],
+        "align-content": ["normal","stretch","center","space-between","space-around"],
+        "line-height": ["normal","1","1.5","2"],
+        "cursor": ["auto","default","pointer","text","grab","not-allowed"],
+        "box-sizing": ["content-box","border-box"],
+        "background-clip": ["border-box","padding-box","content-box","text"],
+        "border-radius": ["0","50%","10px","9999px"],
+        "transition": ["all","none"],
+        "transform": ["none","translateX(0)","scale(1)","rotate(0deg)"],
+      };
+      if (supported[prop]) {
+        if (value === "inherit" || value === "initial" || value === "unset" || value === "revert") return true;
+        return supported[prop].indexOf(value) !== -1 || value.indexOf("calc(") !== -1 || value.indexOf("var(") !== -1 || value.indexOf("px") !== -1 || value.indexOf("%") !== -1 || value === "auto";
+      }
+      return false;
+    },
+    escape: function (ident) {
+      return String(ident).replace(/([^a-zA-Z0-9_-])/g, "\\$1");
+    },
+    registerProperty: function (definition) { return; },
+  };
+
+  /* ---- DOMRect (Chrome geometry) ----
+     Element.getBoundingClientRect returns a DOMRect. Anti-bot
+     checks typeof DOMRect === 'function'. */
+  global.DOMRect = function (x, y, width, height) {
+    this.x = Number(x) || 0;
+    this.y = Number(y) || 0;
+    this.width = Number(width) || 0;
+    this.height = Number(height) || 0;
+    this.top = this.y;
+    this.right = this.x + this.width;
+    this.bottom = this.y + this.height;
+    this.left = this.x;
+    this.toJSON = function () {
+      return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+    };
+  };
+  global.DOMRect.fromRect = function (rect) {
+    return new global.DOMRect(rect ? rect.x : 0, rect ? rect.y : 0, rect ? rect.width : 0, rect ? rect.height : 0);
+  };
+  global.DOMRect.fromQuad = function (quad) {
+    return new global.DOMRect(quad ? quad.p1 ? quad.p1.x : 0 : 0, quad ? quad.p1 ? quad.p1.y : 0 : 0, 0, 0);
+  };
+  global.DOMRectReadOnly = global.DOMRect;
+  global.DOMPoint = function (x, y, z, w) {
+    this.x = Number(x) || 0; this.y = Number(y) || 0;
+    this.z = Number(z) || 0; this.w = Number(w) || 0;
+  };
+  global.DOMQuad = function (p1, p2, p3, p4) {
+    this.p1 = p1; this.p2 = p2; this.p3 = p3; this.p4 = p4;
+    this.getBounds = function () { return new global.DOMRect(0, 0, 0, 0); };
+  };
+
+  /* ---- TransformStream (Web Streams) ---- */
+  global.TransformStream = function (transformer) {
+    this._transformer = transformer || {};
+    this.readable = new global.ReadableStream();
+    this.writable = new global.WritableStream();
+  };
+
+  /* ---- ServiceWorker (constructor) ---- */
+  global.ServiceWorker = function () {
+    this.state = "activated";
+    this.scriptURL = "";
+    this.addEventListener = function () {};
+    this.removeEventListener = function () {};
+  };
+  global.ServiceWorkerContainer = function () {
+    this.controller = null;
+    this.ready = Promise.resolve({ active: null });
+    this.register = function (url, opts) { return Promise.reject(new Error("SecurityError")); };
+    this.getRegistration = function () { return Promise.resolve(undefined); };
+    this.getRegistrations = function () { return Promise.resolve([]); };
+    this.addEventListener = function () {};
+    this.removeEventListener = function () {};
+  };
+  global.ServiceWorkerRegistration = function () {
+    this.scope = "/";
+    this.active = null;
+    this.installing = null;
+    this.waiting = null;
+    this.update = function () { return Promise.resolve(); };
+    this.unregister = function () { return Promise.resolve(true); };
+    this.showNotification = function () { return Promise.resolve(); };
+    this.getNotifications = function () { return Promise.resolve([]); };
+  };
+  if (global.navigator && !global.navigator.serviceWorker) {
+    global.navigator.serviceWorker = new global.ServiceWorkerContainer();
+  }
+
+  /* ---- CacheStorage API (window.caches) ---- */
+  global.caches = {
+    open: function (cacheName) {
+      return Promise.resolve({
+        match: function () { return Promise.resolve(undefined); },
+        matchAll: function () { return Promise.resolve([]); },
+        add: function () { return Promise.resolve(); },
+        addAll: function () { return Promise.resolve(); },
+        put: function () { return Promise.resolve(); },
+        delete: function () { return Promise.resolve(false); },
+        keys: function () { return Promise.resolve([]); },
+      });
+    },
+    has: function (cacheName) { return Promise.resolve(false); },
+    delete: function (cacheName) { return Promise.resolve(false); },
+    keys: function () { return Promise.resolve([]); },
+    match: function (request, opts) { return Promise.resolve(undefined); },
+  };
+
+  /* ---- Performance timing entries ----
+     Cloudflare checks that performance.getEntriesByType('resource')
+     has entries. An empty list is suspicious. */
+  if (global.performance && !global.performance._resourceEntries && typeof global.performance.getEntriesByType === "function") {
+    global.performance._resourceEntries = [];
+    var _origGetEntriesByType = global.performance.getEntriesByType;
+    if (typeof _origGetEntriesByType === "function") {
+      // Wrap to ensure resource entries exist
+      global.performance.getEntriesByType = function (type) {
+        var result = _origGetEntriesByType.call(this, type) || [];
+        if (type === "resource" && result.length === 0 && this._resourceEntries.length > 0) {
+          return this._resourceEntries.slice();
+        }
+        if (type === "navigation" && result.length === 0) {
+          return [{
+            name: global.location ? global.location.href : "",
+            entryType: "navigation",
+            startTime: 0,
+            duration: (Date.now() % 1000) + 100,
+            type: "navigate",
+            redirectCount: 0,
+            domContentLoadedEventEnd: 50,
+            domContentLoadedEventStart: 48,
+            domInteractive: 45,
+            loadEventEnd: 120,
+            loadEventStart: 100,
+            fetchStart: 5,
+            domainLookupEnd: 10,
+            domainLookupStart: 8,
+            connectEnd: 20,
+            connectStart: 12,
+            requestStart: 22,
+            responseStart: 45,
+            responseEnd: 80,
+            secureConnectionStart: 15,
+          }];
+        }
+        if (type === "paint" && result.length === 0) {
+          return [
+            { name: "first-paint", entryType: "paint", startTime: 85, duration: 0 },
+            { name: "first-contentful-paint", entryType: "paint", startTime: 90, duration: 0 },
+          ];
+        }
+        return result;
+      };
+    }
+  }
+
+  /* ---- navigator.storage (Storage API) ---- */
+  if (global.navigator && !global.navigator.storage) {
+    global.navigator.storage = {
+      estimate: function () {
+        return Promise.resolve({ quota: 2147483648, usage: 52428800 });
+      },
+      persist: function () { return Promise.resolve(false); },
+      persisted: function () { return Promise.resolve(false); },
+    };
+  }
+
+  /* ---- navigator.credentials (Web Credentials API) ---- */
+  if (global.navigator && !global.navigator.credentials) {
+    global.navigator.credentials = {
+      get: function () { return Promise.resolve(null); },
+      create: function () { return Promise.resolve(null); },
+      store: function () { return Promise.resolve(); },
+      preventSilentAccess: function () { return Promise.resolve(); },
+    };
+  }
+
+  /* ---- window.name (should be empty string) ---- */
+  if (global.name === undefined) {
+    global.name = "";
+  }
+
+  /* ---- history.length (should be at least 1) ---- */
+  if (global.history && !global.history.length) {
+    global.history.length = 1;
+  }
+
   /* ---- Web Animations API (Element.animate) ----
      Element.animate() creates an Animation object that applies keyframe
      effects. Anti-bot systems check for this API's presence; its absence
