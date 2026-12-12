@@ -166,7 +166,7 @@ A website is successfully converted only when its agent projection can answer:
 - Where does each action go?
 - What is still unavailable, and why?
 
-## DevTools parity layer (2026-12-11: 117 commands, all live-verified)
+## DevTools parity layer (2026-12-11: 127 commands, all live-verified)
 
 The Rust lane (`dosh-browser-core`) now carries a full DevTools-parity
 command surface on top of the engine:
@@ -202,6 +202,16 @@ command surface on top of the engine:
 |---|---|
 | `idb {max_entries?}` | IndexedDB databases/stores/keys/values from the live realm's in-memory subsystem. |
 | `storage.clear {origin?}` | Clear localStorage + sessionStorage for the origin. |
+
+### Debugger + Profiler
+| Command | What it does |
+|---|---|
+| `debug.watch {function}` | Instrument a page function to record every call: args, returns, exceptions, wall-clock timing. |
+| `debug.calls {function?, limit?}` | Retrieve recorded calls for watched functions. |
+| `debug.unwatch {function}` | Remove instrumentation and restore the original. |
+| `profile.start {functions?}` | Start profiling: measure per-call CPU time on specified functions (or auto-detect globals). |
+| `profile.report` | Show current profiling results: calls, total/avg ms per function. |
+| `profile.stop` | Stop profiling and return the full report (calls, total/avg/min/max ms). |
 
 ### Security panel
 | Command | What it does |
