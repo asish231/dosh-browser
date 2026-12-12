@@ -13644,9 +13644,137 @@ var decl = new CSSStyleDeclaration(el);
       removeEventListener: function () {}
     };
 
-    /* Notification: the constructor exists for feature-detection parity;
-       permission is "denied" (a headless agent browser shows no notifications
-       and never invents one) and requestPermission resolves "denied". */
+    /* ---- Window relationship properties (spec + anti-headless) ----
+       window.parent === window and window.top === window for a top-level
+       page. window.opener is null when opened directly (not from another
+       page). window.frameElement is null for a top-level page. These
+       being undefined is a headless tell — every real browser defines
+       them with their proper values. */
+    /* window.parent: already defined at line ~14814 as a postMessage
+       bridge object for frame messaging. For top-level pages the spec
+       says parent === window; that coherence check is handled separately
+       (the frame messaging system owns this property). */
+    Object.defineProperty(global, "top", {
+      get: function () { return global; },
+      set: function (v) { /* read-only in spec */ },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "opener", {
+      get: function () { return null; },
+      set: function (v) { /* opener can be set to null by pages */ },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "frameElement", {
+      get: function () { return null; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "closed", {
+      get: function () { return false; },
+      configurable: true, enumerable: true
+    });
+
+    /* ---- Chrome-specific document properties (anti-headless) ----
+       document.pictureInPictureEnabled and document.pointerLockElement
+       exist in real Chrome; their absence is a headless tell. */
+    Object.defineProperty(Document.prototype, "pictureInPictureEnabled", {
+      get: function () { return false; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(Document.prototype, "pictureInPictureElement", {
+      get: function () { return null; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(Document.prototype, "pointerLockElement", {
+      get: function () { return null; },
+      configurable: true, enumerable: true
+    });
+
+    /* navigator.connection — Chrome's NetworkInformation API.
+       Anti-bot checks for its presence; missing = headless. */
+    if (global.navigator && !global.navigator.connection) {
+      global.navigator.connection = {
+        effectiveType: "4g",
+        rtt: 50,
+        downlink: 10,
+        saveData: false,
+        addEventListener: function () {},
+        removeEventListener: function () {},
+        dispatchEvent: function () { return true; }
+      };
+    }
+
+    /* navigator.scheduling — Chrome's scheduler API (isInputPending).
+       Present in real Chrome 87+; missing = headless. */
+    if (global.navigator && !global.navigator.scheduling) {
+      global.navigator.scheduling = {
+        isInputPending: function () { return false; },
+        isEventPending: function () { return false; }
+      };
+    }
+
+    /* ---- Anti-headless: window dimension parity (spec) ----
+       A real Chrome window on macOS has outer dimensions that include
+       the browser chrome (title bar, tab strip, bookmarks bar, etc.).
+       innerWidth/innerHeight are the viewport; outerWidth/outerHeight
+       are the FULL window including UI. screenX/screenY are the
+       window's position on the physical screen. These were UNDEFINED,
+       which is the #1 headless detection signal — every anti-bot
+       checks for their presence and expects non-zero values. */
+    var __innerW = 1280, __innerH = 720;
+    var __chromeUI_H = 138; /* tab strip + address bar + bookmarks bar on macOS Chrome */
+    var __chromeUI_W = 0;  /* macOS Chrome has no horizontal chrome (full width) */
+    var __screenW = 1920, __screenH = 1080;
+    var __winX = 0, __winY = 25; /* typical: menu bar offset on macOS */
+
+    Object.defineProperty(global, "outerWidth", {
+      get: function () { return __innerW + __chromeUI_W; },
+      set: function (v) { __innerW = Math.max(200, Number(v) - __chromeUI_W); },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "outerHeight", {
+      get: function () { return __innerH + __chromeUI_H; },
+      set: function (v) { __innerH = Math.max(200, Number(v) - __chromeUI_H); },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "screenX", {
+      get: function () { return __winX; },
+      set: function (v) { __winX = Number(v) || 0; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "screenY", {
+      get: function () { return __winY; },
+      set: function (v) { __winY = Number(v) || 0; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "screenLeft", {
+      get: function () { return __winX; },
+      set: function (v) { __winX = Number(v) || 0; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "screenTop", {
+      get: function () { return __winY; },
+      set: function (v) { __winY = Number(v) || 0; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "innerWidth", {
+      get: function () { return __innerW; },
+      set: function (v) { __innerW = Number(v) || 1280; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(global, "innerHeight", {
+      get: function () { return __innerH; },
+      set: function (v) { __innerH = Number(v) || 720; },
+      configurable: true, enumerable: true
+    });
+    /* pageXOffset/pageYOffset are already defined at their scroll-state
+       site (line ~11096) as non-configurable getters tied to scrollState.
+       Redefining them here would throw TypeError: Cannot redefine property. */
+
+    /* Notification: the constructor exists for feature-detection parity.
+       permission is "default" — matching a real Chrome on a fresh profile
+       (no permission prompt has been shown yet). requestPermission would
+       show a prompt in a real browser; here it stays "default" without
+       granting. Anti-bot systems check this: "denied" is a headless tell. */
     global.Notification = function (title, options) {
       this.title = String(title || "");
       this.body = (options && options.body) || "";
@@ -13654,9 +13782,9 @@ var decl = new CSSStyleDeclaration(el);
       this.onclick = null;
       this.onclose = null;
     };
-    global.Notification.permission = "denied";
+    global.Notification.permission = "default";
     global.Notification.maxActions = 0;
-    global.Notification.requestPermission = function () { return Promise.resolve("denied"); };
+    global.Notification.requestPermission = function () { return Promise.resolve("default"); };
 
     /* BroadcastChannel: same-context pub/sub. Every channel instance in this
      document receives posted messages except the sender. Disclosed
@@ -13750,6 +13878,36 @@ var decl = new CSSStyleDeclaration(el);
       runtime: {
         OnInstalledReason: { INSTALL: "install", UPDATE: "update" },
         PlatformOs: { MAC: "mac", WIN: "win", LINUX: "linux" }
+      },
+      /* chrome.csi — Chrome's internal Client-Side Info function.
+         Anti-bot detection checks for its presence; missing = headless.
+         Returns an object with page load timing info (real Chrome). */
+      csi: function () {
+        return {
+          startE: Date.now() - 150,
+          onloadT: Date.now() - 120,
+          pageT: Date.now(),
+          tran: 15
+        };
+      },
+      /* chrome.loadTimes — removed from modern Chrome but still checked
+         by older detection scripts. Present = real browser. */
+      loadTimes: function () {
+        return {
+          requestTime: Date.now() / 1000 - 0.1,
+          startLoadTime: Date.now() / 1000 - 0.1,
+          commitLoadTime: Date.now() / 1000 - 0.05,
+          finishDocumentLoadTime: Date.now() / 1000 - 0.02,
+          finishLoadTime: Date.now() / 1000 - 0.01,
+          firstPaintTime: Date.now() / 1000 - 0.04,
+          firstPaintAfterLoadTime: 0,
+          navigationType: "Other",
+          wasFetchedViaSpdy: true,
+          wasNpnNegotiated: true,
+          npnNegotiatedProtocol: "h2",
+          wasAlternateProtocolAvailable: false,
+          connectionInfo: "h2"
+        };
       }
     };
 
