@@ -262,6 +262,8 @@ pub struct Session {
     /// Optional Skillion store: when attached, page-load and network-response
     /// completion fire `on:page.load` / `on:net.response` triggers.
     pub skillion_store: Option<std::sync::Arc<crate::shell::ShellStore>>,
+    pub page_eval_history: Vec<(String, bool, String)>,
+    pub page_eval_count: u64,
 }
 
 impl Session {
@@ -317,6 +319,8 @@ impl Session {
             chain_origin_url: None,
             pst_tokens: HashMap::new(),
             skillion_store: None,
+            page_eval_history: Vec::new(),
+            page_eval_count: 0,
         }
     }
 
@@ -1220,6 +1224,14 @@ impl Session {
     /// model crashes without checkpointing — the task resumes from the
     /// last auto-checkpoint instead of losing everything.
     pub const TASK_AUTO_CHECKPOINT_INTERVAL: u64 = 8;
+
+    pub fn push_page_eval_history(&mut self, expr: &str, ok: bool, result_preview: &str) {
+        self.page_eval_count += 1;
+        self.page_eval_history.push((expr.to_string(), ok, result_preview.to_string()));
+        while self.page_eval_history.len() > 50 {
+            self.page_eval_history.remove(0);
+        }
+    }
 
     pub async fn auto_checkpoint_running_tasks(&mut self, store: &crate::shell::ShellStore) {
         let running = match store.list_tasks(Some("running")) {

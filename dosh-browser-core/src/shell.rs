@@ -246,12 +246,16 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("task.lease", "Lease management for model stability: id, action (acquire|renew|release), holder, ttl_ms, optional fencing."),
     ("task.gc", "Retention: delete tasks by status and/or age, pruning their lineage checkpoints."),
     ("task.record", "Flow recorder: capture shell commands during a task, save as replayable skill: id, action (start|stop|status)."),
+    ("task.replay", "Replay a task's recorded command flow: id — executes each captured step in order through execute_command."),
     ("idb", "The Application panel's IndexedDB view: databases, stores, keys, values from the live realm: max_entries?."),
     ("net.throttle", "DevTools network throttling: an artificial per-request delay injected into every dispatch: enabled, delay_ms."),
+    ("heap.objects", "The Memory panel: enumerate live V8 objects by constructor type + heap stats."),
     ("security.overview", "The Security panel: transport fingerprint, HSTS, cookie flags, mixed content, aggregated for the live page."),
     ("page.eval", "The page-realm console: evaluate an expression in the live document's V8 context with deep JSON-safe result inspection: expr."),
+    ("page.history", "The console's history: past page.eval expressions and results (newest first): limit?."),
     ("sources.list", "The Sources panel: every script/stylesheet the page loaded, from the sealed ledger."),
     ("sources.get", "Read a loaded source's body by sealed id: id, beautify?, max_bytes?."),
+    ("sources.maps", "Source map discovery: find //# sourceMappingURL in loaded scripts, fetch .map files, report original sources."),
     ("js.beautify", "Structural JS pretty-printer (tokens never renamed/reordered): source= or id=, max_bytes?."),
     ("net.export", "Export the network ledger as a standard HAR 1.2 file: path (absolute), include_bodies?."),
     ("net.search", "The Network tab's filter box: full-text search across urls/headers/captured bodies: pattern, in (all|url|headers|bodies)."),
@@ -1037,17 +1041,20 @@ fn excerpt_around(hay: &str, needle: &str) -> String {
 /// The skill replays the flow by calling execute_command for each captured
 /// (command, arguments) pair in order.
 fn build_flow_skill_source(cmds: &[serde_json::Value]) -> String {
-    let lines: Vec<String> = cmds
+    // The skill source is a JSON payload the agent reads to understand
+    // the flow; task.replay is the execution path.
+    let steps: Vec<String> = cmds
         .iter()
         .map(|c| {
             let cmd = c["command"].as_str().unwrap_or_default();
             let args = serde_json::to_string(c.get("arguments").unwrap_or(&json!({}))).unwrap_or_default();
-            format!("__wrReplayStep({:?}, {})", cmd, args)
+            format!("  {{ \"step\": {:?}, \"args\": {} }}", cmd, args)
         })
         .collect();
     format!(
-        "// Flow skill (auto-recorded) — replays the captured command sequence.\n// Each step calls back into the shell with the original command + args.\nvar __steps = [\n{}\n];\n// The skill runner drives each step through the host lane.\nfor (var i = 0; i < __steps.length; i++) {{ __steps[i](); }}\ntrue;",
-        lines.join(",\n")
+        "// Flow skill (auto-recorded) — {} steps captured.\n// Replay with: task.replay {{\"id\": \"<task-id>\"}}\n// Or read the steps below to understand the interaction sequence.\n//\nvar __flowSteps = [\n{}\n];\ntrue;",
+        cmds.len(),
+        steps.join(",\n")
     )
 }
 
@@ -3283,6 +3290,33 @@ pub async fn execute_command(
                 "note": "every dispatch sleeps delay_ms before send (disable with enabled=false)",
             }))
         }
+        "heap.objects" => {
+            // The Memory panel's object list: enumerate live objects by
+            // constructor type in the page realm. Uses the V8 heap
+            // report for totals + a page.eval scan for the type
+            // breakdown (globals, DOM nodes, arrays, functions).
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm — open a URL first")?.clone();
+            let heap_report = if let Ok(rep) = rt.engine.get_heap_report() {
+                json!({
+                    "used_heap_bytes": rep.used_heap_bytes,
+                    "total_heap_bytes": rep.total_heap_bytes,
+                    "external_bytes": rep.external_reported_bytes,
+                    "eval_count": rep.eval_count,
+                })
+            } else {
+                json!(null)
+            };
+            // Scan the page realm for object counts by type
+            let scan = rt.eval(
+                "(function(){\n  var counts = {};\n  var seen = new WeakSet();\n  function countObj(v, depth) {\n    if (v === null || v === undefined) return;\n    if (typeof v !== 'object' && typeof v !== 'function') return;\n    if (seen.has(v)) return;\n    try { seen.add(v); } catch(e) { return; }\n    var ctor = v.constructor ? v.constructor.name : (typeof v === 'function' ? 'Function' : 'Object');\n    if (!ctor) ctor = 'unknown';\n    counts[ctor] = (counts[ctor] || 0) + 1;\n    if (depth > 2) return;\n    if (Array.isArray(v)) {\n      for (var i = 0; i < Math.min(v.length, 20); i++) countObj(v[i], depth + 1);\n    } else if (typeof v === 'object' && v !== globalThis) {\n      try {\n        var keys = Object.keys(v);\n        for (var k = 0; k < Math.min(keys.length, 20); k++) {\n          try { countObj(v[keys[k]], depth + 1); } catch(e) {}\n        }\n      } catch(e) {}\n    }\n  }\n  // Count globals\n  var globalCount = 0;\n  for (var g in globalThis) {\n    try {\n      if (typeof globalThis[g] === 'object' || typeof globalThis[g] === 'function') {\n        globalCount++;\n        countObj(globalThis[g], 0);\n      }\n    } catch(e) {}\n  }\n  // Count DOM nodes\n  var domCount = document.querySelectorAll('*').length;\n  counts['DOM_Element'] = domCount;\n  counts['globalThis_properties'] = globalCount;\n  var sorted = {};\n  var keys = Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];});\n  for (var si = 0; si < keys.length; si++) { sorted[keys[si]] = counts[keys[si]]; }\n  return JSON.stringify({ objects_by_type: sorted, total_types: keys.length });\n})()"
+            ).unwrap_or_default();
+            let parsed: serde_json::Value = serde_json::from_str(&scan).unwrap_or(json!({"error": "scan failed"}));
+            Ok(json!({
+                "heap": heap_report,
+                "objects": parsed,
+            }))
+        }
         "security.overview" => {
             // The Security panel: transport fingerprint, HSTS, cookie flags,
             // mixed content, CORS verdicts — aggregated from the live page.
@@ -3386,9 +3420,27 @@ pub async fn execute_command(
                 ).unwrap_or_default();
                 let resolved: serde_json::Value = serde_json::from_str(&resolved_raw)
                     .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "async serialization failed" }));
+                let aprev = serde_json::to_string(resolved.get("result").unwrap_or(&json!(null)))
+                    .unwrap_or_default().chars().take(200).collect::<String>();
+                session.push_page_eval_history(expr, resolved.get("ok") == Some(&json!(true)), &aprev);
                 return Ok(json!({ "page_eval": resolved, "url": session.current_tab().url }));
             }
+            let preview = serde_json::to_string(parsed.get("result").unwrap_or(&json!(null)))
+                .unwrap_or_default().chars().take(200).collect::<String>();
+            session.push_page_eval_history(expr, parsed.get("ok") == Some(&json!(true)), &preview);
             Ok(json!({ "page_eval": parsed, "url": session.current_tab().url }))
+        }
+        "page.history" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let entries: Vec<serde_json::Value> = session.page_eval_history
+                .iter().rev().take(limit)
+                .map(|e| json!({ "expr": e.0, "ok": e.1, "result": e.2 }))
+                .collect();
+            Ok(json!({
+                "history": entries,
+                "count": entries.len(),
+                "total_evaluations": session.page_eval_count,
+            }))
         }
         "sources.list" => {
             // The Sources panel: every script/stylesheet the page loaded,
@@ -3442,6 +3494,90 @@ pub async fn execute_command(
                 "truncated": truncated,
                 "beautified": beautify,
                 "source": body,
+            }))
+        }
+        "sources.maps" => {
+            // Source map discovery: scan loaded JS scripts for
+            // //# sourceMappingURL= or /*# sourceMappingURL= comments,
+            // fetch the .map files, and report the original sources
+            // (names, sources list, mappings summary). The Sources
+            // panel's "source mapped" view.
+            let ledger = session.network_ledger.lock().await;
+            let mut maps = Vec::new();
+            for r in ledger.records().iter() {
+                let ct = r.content_type.to_lowercase();
+                if !(ct.contains("javascript") || ct.contains("ecmascript")) { continue; }
+                if let Some(sealed) = ledger.sealed_for(r.id) {
+                    let body = String::from_utf8_lossy(&sealed.response_body);
+                    // Look for the sourceMappingURL comment
+                    let mut map_url: Option<String> = None;
+                    for prefix in ["//# sourceMappingURL=", "/*# sourceMappingURL="] {
+                        if let Some(pos) = body.rfind(prefix) {
+                            let rest = &body[pos + prefix.len()..];
+                            let end = rest.find('\n').unwrap_or(rest.len());
+                            let url_raw = rest[..end].trim().trim_end_matches("*/").trim();
+                            if !url_raw.is_empty() && !url_raw.contains(' ') {
+                                // Resolve relative URLs
+                                if url_raw.starts_with("http") {
+                                    map_url = Some(url_raw.to_string());
+                                } else if let Ok(base) = url::Url::parse(&sealed.url) {
+                                    if let Ok(joined) = base.join(url_raw) {
+                                        map_url = Some(joined.to_string());
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if let Some(mu) = map_url {
+                        maps.push(json!({
+                            "script_id": r.id,
+                            "script_url": sealed.url,
+                            "map_url": mu,
+                            "script_bytes": sealed.response_body.len(),
+                        }));
+                    }
+                }
+            }
+            drop(ledger);
+            // Try to fetch each map and report its structure
+            let mut resolved = Vec::new();
+            for m in &maps {
+                let map_url = m["map_url"].as_str().unwrap_or_default();
+                let mut req = crate::network::NetworkRequest::new(map_url);
+                req.caused_by = Some("source_map_fetch".to_string());
+                req.is_subresource = true;
+                match session.network.fetch(req).await {
+                    Ok(res) if res.status == 200 => {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&res.body) {
+                            let sources = parsed.get("sources").and_then(|v| v.as_array())
+                                .map(|a| a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>())
+                                .unwrap_or_default();
+                            let has_inline = parsed.get("sourcesContent").is_some();
+                            resolved.push(json!({
+                                "map_url": map_url,
+                                "resolved": true,
+                                "version": parsed.get("version"),
+                                "original_sources": sources,
+                                "has_inline_content": has_inline,
+                                "file": parsed.get("file"),
+                            }));
+                        } else {
+                            resolved.push(json!({ "map_url": map_url, "resolved": false, "error": "invalid JSON" }));
+                        }
+                    }
+                    Ok(res) => {
+                        resolved.push(json!({ "map_url": map_url, "resolved": false, "status": res.status }));
+                    }
+                    Err(e) => {
+                        resolved.push(json!({ "map_url": map_url, "resolved": false, "error": e.to_string() }));
+                    }
+                }
+            }
+            Ok(json!({
+                "scripts_with_maps": maps.len(),
+                "maps": maps,
+                "resolved": resolved,
             }))
         }
         "js.beautify" => {
@@ -3831,6 +3967,48 @@ pub async fn execute_command(
                 }
                 other => Err(format!("task.record action must be start|stop|status, got '{other}'").into()),
             }
+        }
+        "task.replay" => {
+            // The flow replayer: reads the task's recording_commands and
+            // executes each (command, arguments) pair in order through
+            // execute_command. The recorded session state (page, cookies)
+            // rides the current live session — the DevTools Recorder's
+            // replay equivalent.
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let task = crate::task::get(store, id)?;
+            let cmds = task["recording_commands"].as_array().cloned().unwrap_or_default();
+            if cmds.is_empty() {
+                return Err(format!("task {id} has no recorded commands; task.record start first").into());
+            }
+            let mut results = Vec::new();
+            for (i, step) in cmds.iter().enumerate() {
+                let cmd = step["command"].as_str().unwrap_or_default().to_string();
+                let args_val = step.get("arguments").cloned().unwrap_or(json!({}));
+                // Skip recording-management commands (don't recurse)
+                if cmd.starts_with("task.record") || cmd == "task.replay" {
+                    results.push(json!({ "step": i + 1, "command": cmd, "skipped": true }));
+                    continue;
+                }
+                match Box::pin(execute_command(&cmd, &args_val, session, store)).await {
+                    Ok(res) => {
+                        results.push(json!({ "step": i + 1, "command": cmd, "ok": true }));
+                    }
+                    Err(e) => {
+                        results.push(json!({ "step": i + 1, "command": cmd, "ok": false, "error": e.to_string() }));
+                        // Stop on first failure — the flow is stateful
+                        break;
+                    }
+                }
+            }
+            let executed = results.iter().filter(|r| r.get("ok") == Some(&json!(true))).count();
+            let failed = results.iter().filter(|r| r.get("ok") == Some(&json!(false))).count();
+            Ok(json!({
+                "replayed": results.len(),
+                "executed": executed,
+                "failed": failed,
+                "results": results,
+                "note": "flow replayed from the task's recording; use task.replay to repeat the interaction sequence",
+            }))
         }
         "task.gc" => {
             let status = args.get("status").and_then(|v| v.as_str());
@@ -4681,7 +4859,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 117);
+        assert_eq!(COMMANDS.len(), 121);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();
