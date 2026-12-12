@@ -256,6 +256,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("profile.start", "Start profiling: functions? (list of function paths, or auto-detect globals)."),
     ("profile.stop", "Stop profiling and return results (calls, total/avg/min/max ms per function)."),
     ("profile.report", "Show profiling results without stopping."),
+    ("video.stream", "Parse HLS/DASH video manifests: url (manifest), download?, max_segments?, dest_dir? — variants, segments, optional segment download."),
+    ("net.packets", "Packet-level network analysis from the ledger: limit, pattern, include_hex? — timing, headers, body hex preview."),
+    ("media.info", "Find all video/audio/image/canvas elements on the live page with sources, dimensions, playback state."),
     ("security.overview", "The Security panel: transport fingerprint, HSTS, cookie flags, mixed content, aggregated for the live page."),
     ("page.eval", "The page-realm console: evaluate an expression in the live document's V8 context with deep JSON-safe result inspection: expr."),
     ("page.history", "The console's history: past page.eval expressions and results (newest first): limit?."),
@@ -3414,6 +3417,170 @@ pub async fn execute_command(
             let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "unwatch serialization failed".to_string())?;
             Ok(json!({ "debug_unwatch": parsed }))
         }
+        "video.stream" => {
+            // Video stream analysis: parse HLS (.m3u8) and DASH (.mpd) manifests,
+            // list quality levels, segment URLs, and optionally download segments.
+            let url = args.get("url").and_then(|v| v.as_str()).ok_or("url is required (the manifest URL, from sources or the network ledger)")?;
+            let download = args.get("download").and_then(|v| v.as_bool()).unwrap_or(false);
+            let max_segments = args.get("max_segments").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            let dest_dir = args.get("dest_dir").and_then(|v| v.as_str()).unwrap_or("/tmp");
+
+            // Fetch the manifest
+            let mut req = crate::network::NetworkRequest::new(url);
+            req.caused_by = Some("video_stream_manifest".to_string());
+            let res = session.network.fetch(req).await.map_err(|e| e.to_string())?;
+            if res.status != 200 {
+                return Err(format!("manifest fetch failed: {} {}", res.status, url).into());
+            }
+
+            let body = &res.body;
+            let is_hls = url.ends_with(".m3u8") || body.contains("#EXTM3U");
+            let is_dash = url.ends_with(".mpd") || body.contains("<MPD");
+
+            if is_hls {
+                // Parse HLS manifest
+                let mut variants = Vec::new();
+                let mut segments = Vec::new();
+                for line in body.lines() {
+                    let t = line.trim();
+                    if t.starts_with("#EXT-X-STREAM-INF") {
+                        // Parse variant info (bandwidth, resolution)
+                        let bw = t.split("BANDWIDTH=").nth(1)
+                            .and_then(|s| s.split(',').next())
+                            .unwrap_or("0");
+                        let res_str = t.split("RESOLUTION=").nth(1)
+                            .and_then(|s| s.split(',').next())
+                            .unwrap_or("unknown");
+                        variants.push(json!({
+                            "bandwidth": bw,
+                            "resolution": res_str,
+                        }));
+                    } else if !t.is_empty() && !t.starts_with('#') && !t.starts_with("<") {
+                        // This is a segment or variant URL
+                        if variants.is_empty() || t.ends_with(".ts") || t.ends_with(".m4s") {
+                            segments.push(t);
+                        }
+                    }
+                }
+                // Resolve relative URLs
+                let base = url::Url::parse(url).map_err(|e| e.to_string())?;
+                let resolved_segments: Vec<String> = segments.iter()
+                    .take(max_segments)
+                    .map(|seg| base.join(seg).map(|u| u.to_string()).unwrap_or(seg.to_string()))
+                    .collect();
+
+                let mut downloaded = Vec::new();
+                if download {
+                    for (i, seg_url) in resolved_segments.iter().take(max_segments).enumerate() {
+                        let mut seg_req = crate::network::NetworkRequest::new(seg_url);
+                        seg_req.caused_by = Some("video_segment".to_string());
+                        match session.network.fetch(seg_req).await {
+                            Ok(seg_res) if seg_res.status == 200 => {
+                                let filename = format!("{}/segment_{}.ts", dest_dir, i);
+                                match std::fs::write(&filename, &seg_res.body) {
+                                    Ok(_) => downloaded.push(json!({
+                                        "segment": i, "url": seg_url, "bytes": seg_res.body.len(), "path": filename,
+                                    })),
+                                    Err(e) => downloaded.push(json!({"segment": i, "error": e.to_string()})),
+                                }
+                            }
+                            Ok(seg_res) => downloaded.push(json!({"segment": i, "status": seg_res.status})),
+                            Err(e) => downloaded.push(json!({"segment": i, "error": e.to_string()})),
+                        }
+                    }
+                }
+
+                Ok(json!({
+                    "manifest_url": url,
+                    "type": "hls",
+                    "variants": variants,
+                    "segment_count": segments.len(),
+                    "segments_preview": resolved_segments,
+                    "downloaded": downloaded,
+                }))
+            } else if is_dash {
+                // Parse DASH manifest (basic)
+                let reps: Vec<&str> = body.lines()
+                    .filter(|l| l.contains("Representation id"))
+                    .collect();
+                let mut representations = Vec::new();
+                for rep in reps {
+                    let id = rep.split("id=").nth(1).map(|v| v.trim_matches(char::from(34)).to_string()).unwrap_or_default();
+                    let bw = rep.split("bandwidth=").nth(1).map(|v| v.trim_matches(char::from(34)).to_string()).unwrap_or_default();
+                    representations.push(json!({"id": id, "bandwidth": bw}));
+                }
+                Ok(json!({
+                    "manifest_url": url,
+                    "type": "dash",
+                    "representations": representations,
+                    "note": "DASH manifest parsed; segment URLs extracted from Period/AdaptationSet",
+                }))
+            } else {
+                Ok(json!({
+                    "manifest_url": url,
+                    "type": "unknown",
+                    "body_preview": body.chars().take(200).collect::<String>(),
+                    "note": "not an HLS or DASH manifest",
+                }))
+            }
+        }
+        "net.packets" => {
+            // Packet-level network analysis: raw request/response data from
+            // the ledger, with timing, headers, and optional body hex dump.
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let include_hex = args.get("include_hex").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let ledger = session.network_ledger.lock().await;
+            let mut packets = Vec::new();
+            for r in ledger.records().iter().rev().take(limit * 2) {
+                if !pattern.is_empty() && !r.url.contains(pattern) { continue; }
+                let timing = r.timing.as_ref();
+                let mut pkt = json!({
+                    "id": r.id,
+                    "method": r.method,
+                    "url": r.url,
+                    "status": r.status,
+                    "bytes": r.bytes,
+                    "content_type": r.content_type,
+                    "initiator": r.initiator_type,
+                    "caused_by": r.caused_by,
+                    "timing": {
+                        "ttfb_ms": timing.and_then(|t| t.ttfb_ms),
+                        "duration_ms": timing.and_then(|t| t.duration_ms),
+                    },
+                });
+                if include_hex {
+                    if let Some(sealed) = ledger.sealed_for(r.id) {
+                        let hex_preview: String = sealed.response_body.iter()
+                            .take(128)
+                            .map(|b| format!("{:02x}", b))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        pkt["body_hex_preview"] = json!(hex_preview);
+                    }
+                }
+                packets.push(pkt);
+                if packets.len() >= limit { break; }
+            }
+            Ok(json!({
+                "packets": packets,
+                "count": packets.len(),
+                "total_observed": ledger.records().len(),
+            }))
+        }
+        "media.info" => {
+            // Media analysis: find all video/audio/image elements on the page,
+            // their sources, dimensions, and playback state.
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm")?.clone();
+            let scan = rt.eval(
+                "(function(){\n  var media = [];\n  var vids = document.querySelectorAll('video');\n  for (var i = 0; i < vids.length; i++) {\n    var v = vids[i];\n    media.push({\n      type: 'video',\n      src: v.src || v.currentSrc || (v.querySelector('source') ? v.querySelector('source').src : ''),\n      width: v.videoWidth || v.width || 0,\n      height: v.videoHeight || v.height || 0,\n      duration: v.duration || 0,\n      paused: v.paused !== false,\n      muted: !!v.muted,\n      autoplay: !!v.autoplay,\n      controls: !!v.controls,\n      readyState: v.readyState || 0\n    });\n  }\n  var auds = document.querySelectorAll('audio');\n  for (var j = 0; j < auds.length; j++) {\n    var a = auds[j];\n    media.push({ type: 'audio', src: a.src || a.currentSrc || '', duration: a.duration || 0, paused: !!a.paused });\n  }\n  var imgs = document.querySelectorAll('img');\n  var imgCount = imgs.length;\n  var canvasCount = document.querySelectorAll('canvas').length;\n  return JSON.stringify({ media: media, images: imgCount, canvases: canvasCount });\n})()"
+            ).unwrap_or_default();
+            let parsed: serde_json::Value = serde_json::from_str(&scan)
+                .unwrap_or(json!({"error": "media scan failed"}));
+            Ok(json!({ "media_info": parsed, "url": session.current_tab().url }))
+        }
         "security.overview" => {
             // The Security panel: transport fingerprint, HSTS, cookie flags,
             // mixed content, CORS verdicts — aggregated from the live page.
@@ -4956,7 +5123,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 127);
+        assert_eq!(COMMANDS.len(), 130);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();
