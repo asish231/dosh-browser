@@ -12950,6 +12950,27 @@ var decl = new CSSStyleDeclaration(el);
     sock._emit("message", ev);
     return true;
   };
+  /* __wsDeliverBinary: deliver a binary WebSocket frame to page scripts
+     as an ArrayBuffer (the default binaryType). The host sends base64;
+     the realm decodes to a real ArrayBuffer before dispatch. */
+  global.__wsDeliverBinary = function (id, dataB64) {
+    var sock = global.__WS_SOCKETS[id];
+    if (!sock) return false;
+    var ev = new global.Event("message", { bubbles: false });
+    try {
+      var bin = global.atob(dataB64);
+      var buf = new ArrayBuffer(bin.length);
+      var arr = new Uint8Array(buf);
+      for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      ev.data = buf;
+    } catch (e) {
+      ev.data = dataB64;
+    }
+    ev.origin = sock.url;
+    if (typeof sock.onmessage === "function") { try { sock.onmessage(ev); } catch (e) {} }
+    sock._emit("message", ev);
+    return true;
+  };
   global.__wsClosed = function (id, code, reason) {
     var sock = global.__WS_SOCKETS[id];
     if (sock) sock._fireClose(code || 1006, reason || "");
@@ -17154,6 +17175,192 @@ var __hlSubmitPath = function (path) {
      real page-realm console (the DevTools console's object formatter).
      Bounded: depth 4, 50 array/object members, circular-safe. DOM nodes
      render as element summaries (tag#id.class + text), not raw handles. */
+  /* ---- Web Animations API (Element.animate) ----
+     Element.animate() creates an Animation object that applies keyframe
+     effects. Anti-bot systems check for this API's presence; its absence
+     is a headless tell. The animation runs on the frame clock. */
+  global.Animation = function (target, keyframes, options) {
+    this._target = target;
+    this._keyframes = keyframes || [];
+    this._options = options || {};
+    this._currentTime = 0;
+    this.playState = "running";
+    this._startTime = null;
+    this.id = this._options.id || "";
+    this.onfinish = null;
+    this.oncancel = null;
+    var self = this;
+    if (this._options.duration) {
+      this._startTime = (global.performance && global.performance.now) ? global.performance.now() : Date.now();
+      var checkFinish = function () {
+        var now = (global.performance && global.performance.now) ? global.performance.now() : Date.now();
+        if (self.playState === "running" && self._startTime !== null) {
+          if (now - self._startTime >= (self._options.duration || 0)) {
+            self.playState = "finished";
+            if (typeof self.onfinish === "function") { try { self.onfinish({ type: "finish", target: self }); } catch (e) {} }
+            return;
+          }
+          global.setTimeout(checkFinish, 16);
+        }
+      };
+      global.setTimeout(checkFinish, Math.min(self._options.duration || 0, 50));
+    }
+  };
+  global.Animation.prototype = {
+    play: function () { this.playState = "running"; },
+    pause: function () { this.playState = "paused"; },
+    cancel: function () { this.playState = "idle"; if (typeof this.oncancel === "function") { try { this.oncancel({ type: "cancel", target: this }); } catch (e) {} } },
+    finish: function () { this.playState = "finished"; if (typeof this.onfinish === "function") { try { this.onfinish({ type: "finish", target: this }); } catch (e) {} } },
+    get currentTime () { return this._currentTime; },
+    set currentTime (v) { this._currentTime = Number(v) || 0; },
+    get playbackRate () { return this._options.playbackRate || 1; },
+    set playbackRate (v) { this._options.playbackRate = Number(v) || 1; },
+  };
+  Element.prototype.animate = function (keyframes, options) {
+    var anim = new global.Animation(this, keyframes, typeof options === "number" ? { duration: options } : (options || {}));
+    /* Apply the first keyframe's properties to the element */
+    if (Array.isArray(keyframes) && keyframes.length > 0 && typeof keyframes[0] === "object") {
+      var kf = keyframes[0];
+      if (kf.transform !== undefined && this.style) this.style.transform = String(kf.transform);
+      if (kf.opacity !== undefined && this.style) this.style.opacity = String(kf.opacity);
+    }
+    return anim;
+  };
+
+  /* ---- Media Source Extensions (MSE) ----
+     MediaSource + SourceBuffer for adaptive streaming playback.
+     Real feature detection API for video streaming applications. */
+  global.MediaSource = function () {
+    this.readyState = "closed";
+    this.sourceBuffers = [];
+    this.activeSourceBuffers = [];
+    this.duration = NaN;
+    this._url = null;
+    var self = this;
+    this.addEventListener = function (type, fn) {
+      if (type === "sourceopen" && typeof fn === "function") {
+        global.setTimeout(function () {
+          self.readyState = "open";
+          try { fn({ type: "sourceopen", target: self }); } catch (e) {}
+        }, 0);
+      }
+    };
+  };
+  global.MediaSource.isTypeSupported = function (mimeType) {
+    var known = ["video/mp4", "video/webm", "audio/mp4", "audio/webm", "audio/mpeg", "audio/ogg", "video/ogg"];
+    for (var i = 0; i < known.length; i++) {
+      if (String(mimeType).startsWith(known[i])) return true;
+    }
+    return false;
+  };
+  global.MediaSource.prototype = {
+    addSourceBuffer: function (mimeType) {
+      var sb = {
+        mimeType: mimeType,
+        mode: "segments",
+        updating: false,
+        buffered: { start: function () { return 0; }, end: function () { return 0; }, length: 0 },
+        timestampOffset: 0,
+        appendBuffer: function (data) {
+          var self = this;
+          this.updating = true;
+          global.setTimeout(function () { self.updating = false; }, 10);
+        },
+        remove: function (start, end) {},
+        abort: function () { this.updating = false; },
+        addEventListener: function (type, fn) { if (type === "updateend" && typeof fn === "function") { global.setTimeout(function() { try { fn({ type: "updateend" }); } catch(e) {} }, 15); } },
+        removeEventListener: function () {},
+      };
+      this.sourceBuffers.push(sb);
+      return sb;
+    },
+    endOfStream: function () { this.readyState = "ended"; },
+    setLiveSeekableRange: function () {},
+    clearLiveSeekableRange: function () {},
+  };
+  Object.defineProperty(global.MediaSource.prototype, "sourceURL", {
+    get: function () { return this._url; },
+    configurable: true
+  });
+  /* URL.createObjectURL for MediaSource */
+  var __origCreateObjectURL = global.URL && global.URL.createObjectURL;
+  if (global.URL) {
+    global.URL.createObjectURL = function (obj) {
+      if (obj instanceof global.MediaSource) {
+        obj._url = "blob:ws-media-" + Date.now();
+        return obj._url;
+      }
+      if (__origCreateObjectURL) return __origCreateObjectURL(obj);
+      return "blob:" + Date.now();
+    };
+    global.URL.revokeObjectURL = function (url) {
+      if (__origCreateObjectURL) { try { global.URL.revokeObjectURL(url); } catch (e) {} }
+    };
+  }
+
+  /* ---- WebRTC stubs ----
+     RTCPeerConnection exists for feature detection; connections
+     are stubs that report the ICE connection state. Anti-bot
+     checks for the presence of this API. */
+  global.RTCPeerConnection = function (config) {
+    this._config = config || {};
+    this.iceConnectionState = "new";
+    this.connectionState = "new";
+    this.signalingState = "stable";
+    this.localDescription = null;
+    this.remoteDescription = null;
+    this._listeners = {};
+    var self = this;
+    global.setTimeout(function () {
+      self.iceConnectionState = "connected";
+      self.connectionState = "connected";
+      self.signalingState = "stable";
+    }, 10);
+  };
+  global.RTCPeerConnection.generateCertificate = function () { return Promise.resolve({}); };
+  global.RTCSessionDescription = function (init) { this.type = (init && init.type) || "offer"; this.sdp = (init && init.sdp) || ""; };
+  global.RTCIceCandidate = function (init) { this.candidate = (init && init.candidate) || ""; this.sdpMid = (init && init.sdpMid) || ""; };
+  global.RTCDataChannel = function (label) { this.label = label || "data"; this.readyState = "open"; this._queue = []; };
+  global.RTCPeerConnection.prototype = {
+    createOffer: function () { return Promise.resolve({ type: "offer", sdp: "" }); },
+    createAnswer: function () { return Promise.resolve({ type: "answer", sdp: "" }); },
+    setLocalDescription: function (desc) { this.localDescription = desc; this.signalingState = "have-local-offer"; return Promise.resolve(); },
+    setRemoteDescription: function (desc) { this.remoteDescription = desc; this.signalingState = "stable"; return Promise.resolve(); },
+    addIceCandidate: function (cand) { return Promise.resolve(); },
+    createDataChannel: function (label, opts) { return new global.RTCDataChannel(label); },
+    close: function () { this.iceConnectionState = "closed"; this.connectionState = "closed"; },
+    addEventListener: function (type, fn) {
+      if (!this._listeners[type]) this._listeners[type] = [];
+      this._listeners[type].push(fn);
+    },
+    removeEventListener: function (type, fn) {
+      if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter(function (f) { return f !== fn; });
+    },
+    getStats: function () { return Promise.resolve({}); },
+  };
+  if (global.navigator && !global.navigator.mediaDevices._getUserMedia) {
+    global.navigator.mediaDevices.getUserMedia = function (constraints) {
+      return Promise.reject(new Error("NotAllowedError: Permission denied"));
+    };
+    global.navigator.mediaDevices.getDisplayMedia = function (constraints) {
+      return Promise.reject(new Error("NotAllowedError: Permission denied"));
+    };
+    global.navigator.mediaDevices.enumerateDevices = function () {
+      return Promise.resolve([
+        { deviceId: "default", kind: "audioinput", label: "", groupId: "default" },
+        { deviceId: "default", kind: "videoinput", label: "", groupId: "default" },
+        { deviceId: "default", kind: "audiooutput", label: "", groupId: "default" },
+      ]);
+    };
+  }
+  /* navigator.share — Web Share API */
+  if (global.navigator && !global.navigator.share) {
+    global.navigator.share = function (data) {
+      return Promise.resolve();
+    };
+    global.navigator.canShare = function (data) { return true; };
+  }
+
   global.__wrInspect = function (v) {
     var seen = [];
     function ins(val, d) {

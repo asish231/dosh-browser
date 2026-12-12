@@ -1034,15 +1034,23 @@ impl Runtime {
             if let Some(reg) = slot.as_mut() {
                 let mut frames = 0;
                 for f in reg.take_inbound() {
-                    if f.binary {
-                        // Text delivery matches the Python lane, which records
-                        // binary frames but does not deliver them to script.
-                        continue;
-                    }
                     if frames >= 128 {
                         break;
                     }
                     frames += 1;
+                    if f.binary {
+                        let b64 = {
+                            use base64::Engine;
+                            base64::engine::general_purpose::STANDARD.encode(&f.data)
+                        };
+                        let js = format!(
+                            "if (typeof globalThis.__wsDeliverBinary === 'function') globalThis.__wsDeliverBinary({}, {});",
+                            f.session,
+                            json!(b64)
+                        );
+                        let _ = self.engine.eval(&js);
+                        continue;
+                    }
                     let data = String::from_utf8_lossy(&f.data);
                     let js = format!(
                         "if (typeof globalThis.__wsDeliver === 'function') globalThis.__wsDeliver({}, {});",
