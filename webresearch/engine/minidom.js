@@ -1723,6 +1723,54 @@
       };
     }
   };
+  /* form.elements — the HTMLFormControlsCollection (spec). Provides
+     named access to a form's input/select/textarea/button elements.
+     Reddit's proof-of-work challenge uses form.elements.namedItem('solution')
+     — the crash on this property is why the challenge failed. */
+  /* form.action — the resolved submit URL (spec). */
+  Object.defineProperty(Element.prototype, "action", {
+    get: function () {
+      if (this.nodeName !== "form") return undefined;
+      var raw = this.getAttribute ? (this.getAttribute("action") || "") : "";
+      if (!raw) return global.location ? global.location.href : "";
+      try {
+        var base = global.location ? global.location.href : "about:blank";
+        return new URL(raw, base).href;
+      } catch (e) { return raw; }
+    },
+    set: function (v) {
+      if (this.setAttribute) this.setAttribute("action", String(v));
+    },
+    configurable: true,
+    enumerable: true
+  });
+
+  Object.defineProperty(Element.prototype, "elements", {
+    get: function () {
+      if (this.nodeName !== "form") return undefined;
+      var form = this;
+      var controls = [];
+      var all = form.querySelectorAll ? form.querySelectorAll("input, select, textarea, button, fieldset") : [];
+      for (var i = 0; i < all.length; i++) controls.push(all[i]);
+      /* Named access + item() + length */
+      var collection = controls;
+      collection.namedItem = function (name) {
+        for (var i = 0; i < controls.length; i++) {
+          var el = controls[i];
+          if (el.getAttribute && (el.getAttribute("name") === name || el.getAttribute("id") === name)) {
+            return el;
+          }
+        }
+        return null;
+      };
+      collection.item = function (i) { return controls[i] || null; };
+      collection.values = function () { return controls.slice(); };
+      return collection;
+    },
+    configurable: true,
+    enumerable: true
+  });
+
   Element.prototype.requestSubmit = function (submitter) {
     if (this.nodeName !== "form") return;
     var ev = (typeof global.SubmitEvent === "function")
@@ -4276,6 +4324,35 @@ var pos = (st.position || "").toLowerCase();
      emitted literal "undefined" into query strings (observed live on
      Booking's AWS WAF wrapper: force_referer=undefined). The host may
      set _referrer for navigations with a known initiator. */
+  /* document.forms — the HTML Forms collection (spec). A live collection
+     of all <form> elements in the document. Reddit's proof-of-work
+     challenge accesses document.forms[0] — the crash on this property
+     is why the challenge was never solved and Reddit served the fallback
+     shell forever. */
+  Object.defineProperty(Document.prototype, "forms", {
+    get: function () {
+      var self = this;
+      var collection = this.querySelectorAll ? this.querySelectorAll("form") : [];
+      /* Named access: form.elements.namedItem(name) and form[name] */
+      collection.namedItem = function (name) {
+        for (var i = 0; i < collection.length; i++) {
+          var f = collection[i];
+          /* Check form's name attribute, then its control names */
+          if (f.getAttribute && f.getAttribute("name") === name) return f;
+          if (f.elements && f.elements.namedItem) {
+            var el = f.elements.namedItem(name);
+            if (el) return el;
+          }
+        }
+        return null;
+      };
+      collection.item = function (i) { return collection[i] || null; };
+      return collection;
+    },
+    configurable: true,
+    enumerable: true
+  });
+
   Object.defineProperty(Document.prototype, "referrer", {
     get: function () { return this._referrer || ""; },
     set: function (v) { this._referrer = String(v == null ? "" : v); },
