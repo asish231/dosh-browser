@@ -257,6 +257,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("profile.stop", "Stop profiling and return results (calls, total/avg/min/max ms per function)."),
     ("profile.report", "Show profiling results without stopping."),
     ("video.stream", "Parse HLS/DASH video manifests: url (manifest), download?, max_segments?, dest_dir? — variants, segments, optional segment download."),
+    ("video.capture", "Monitor a loaded page for video streams: url?, download?, dest_dir? — finds HLS/DASH manifests, segments, and media files in network traffic."),
     ("net.packets", "Packet-level network analysis from the ledger: limit, pattern, include_hex? — timing, headers, body hex preview."),
     ("media.info", "Find all video/audio/image/canvas elements on the live page with sources, dimensions, playback state."),
     ("security.overview", "The Security panel: transport fingerprint, HSTS, cookie flags, mixed content, aggregated for the live page."),
@@ -3490,6 +3491,75 @@ pub async fn execute_command(
                     }
                 }
 
+                // Master playlist: segments live in variant playlists.
+                // Recurse into the first variant to get actual segments.
+                if segments.is_empty() && !variants.is_empty() {
+                    // Collect variant playlist URLs from the manifest body
+                    let variant_urls: Vec<String> = body.lines()
+                        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                        .map(|l| l.trim().to_string())
+                        .collect();
+                    if let Some(first_variant) = variant_urls.first() {
+                        let variant_url = base.join(first_variant)
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|_| first_variant.clone());
+                        // Fetch the variant playlist
+                        let mut vreq = crate::network::NetworkRequest::new(&variant_url);
+                        vreq.caused_by = Some("video_variant_playlist".to_string());
+                        if let Ok(vres) = session.network.fetch(vreq).await {
+                            if vres.status == 200 {
+                                let vbody = vres.body.clone();
+                                let vsegs: Vec<&str> = vbody.lines()
+                                    .filter(|l| {
+                                        let t = l.trim();
+                                        !t.is_empty() && !t.starts_with('#') &&
+                                        (t.ends_with(".ts") || t.ends_with(".m4s") || t.ends_with(".aac") || t.ends_with(".mp4"))
+                                    })
+                                    .collect();
+                                let vbase = url::Url::parse(&variant_url).unwrap_or_else(|_| base.clone());
+                                let resolved_v: Vec<String> = vsegs.iter()
+                                    .take(max_segments)
+                                    .map(|seg| vbase.join(seg.trim()).map(|u| u.to_string()).unwrap_or(seg.to_string()))
+                                    .collect();
+
+                                // Download segments if requested
+                                let mut vdownloaded = Vec::new();
+                                if download {
+                                    let _ = std::fs::create_dir_all(dest_dir);
+                                    for (i, seg_url) in resolved_v.iter().take(max_segments).enumerate() {
+                                        let mut sreq = crate::network::NetworkRequest::new(seg_url);
+                                        sreq.caused_by = Some("video_segment".to_string());
+                                        match session.network.fetch(sreq).await {
+                                            Ok(sres) if sres.status == 200 => {
+                                                let ext = if seg_url.ends_with(".m4s") { "m4s" } else if seg_url.ends_with(".aac") { "aac" } else if seg_url.ends_with(".mp4") { "mp4" } else { "ts" };
+                                                let filename = format!("{}/seg_{:03}.{}", dest_dir, i, ext);
+                                                match std::fs::write(&filename, &sres.body) {
+                                                    Ok(_) => vdownloaded.push(json!({
+                                                        "segment": i, "url": seg_url, "bytes": sres.body.len(), "path": filename,
+                                                    })),
+                                                    Err(e) => vdownloaded.push(json!({"segment": i, "error": e.to_string()})),
+                                                }
+                                            }
+                                            Ok(sres) => vdownloaded.push(json!({"segment": i, "status": sres.status})),
+                                            Err(e) => vdownloaded.push(json!({"segment": i, "error": e.to_string()})),
+                                        }
+                                    }
+                                }
+
+                                return Ok(json!({
+                                    "manifest_url": url,
+                                    "type": "hls",
+                                    "master": true,
+                                    "variant_playlist_url": variant_url,
+                                    "variants": variants,
+                                    "segment_count": vsegs.len(),
+                                    "segments_preview": resolved_v,
+                                    "downloaded": vdownloaded,
+                                }));
+                            }
+                        }
+                    }
+                }
                 Ok(json!({
                     "manifest_url": url,
                     "type": "hls",
@@ -3523,6 +3593,100 @@ pub async fn execute_command(
                     "note": "not an HLS or DASH manifest",
                 }))
             }
+        }
+        "video.capture" => {
+            // Monitor network traffic on a loaded page for video/audio
+            // streams. Finds HLS manifests (.m3u8), DASH manifests (.mpd),
+            // video files (.mp4, .webm), audio files (.m4a, .mp3), and
+            // media segments (.ts, .m4s). Reports what it found, with
+            // optional download of the best stream.
+            let url = args.get("url").and_then(|v| v.as_str());
+            let download = args.get("download").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dest_dir = args.get("dest_dir").and_then(|v| v.as_str()).unwrap_or("/tmp/video_capture");
+
+            // Optionally navigate to the URL first
+            if let Some(u) = url {
+                if !u.is_empty() {
+                    let _ = session.goto(u, 8000).await;
+                }
+            }
+
+            // Scan the network ledger for video URLs
+            let ledger = session.network_ledger.lock().await;
+            let mut manifests = Vec::new();
+            let mut segments = Vec::new();
+            let mut direct_media = Vec::new();
+
+            for r in ledger.records().iter() {
+                let u = &r.url;
+                let ct = r.content_type.to_lowercase();
+                let is_video_type = ct.contains("mpegurl") || ct.contains("dash+xml") || ct.contains("video/") || ct.contains("audio/");
+                let is_video_ext = u.ends_with(".m3u8") || u.ends_with(".mpd") || u.ends_with(".mp4")
+                    || u.ends_with(".webm") || u.ends_with(".ts") || u.ends_with(".m4s")
+                    || u.ends_with(".m4a") || u.ends_with(".mp3") || u.contains("videoplayback");
+                if !is_video_type && !is_video_ext { continue; }
+
+                let entry = json!({
+                    "id": r.id,
+                    "url": u,
+                    "status": r.status,
+                    "bytes": r.bytes,
+                    "content_type": r.content_type,
+                });
+
+                if u.ends_with(".m3u8") || ct.contains("mpegurl") {
+                    manifests.push(entry);
+                } else if u.ends_with(".mpd") || ct.contains("dash+xml") {
+                    manifests.push(entry);
+                } else if u.ends_with(".ts") || u.ends_with(".m4s") || u.contains("videoplayback") {
+                    segments.push(entry);
+                } else {
+                    direct_media.push(entry);
+                }
+            }
+            drop(ledger);
+
+            // Optionally download the best manifest's video
+            let mut downloads = Vec::new();
+            if download && !manifests.is_empty() {
+                let best = manifests.first().unwrap();
+                if let Some(murl) = best["url"].as_str() {
+                    // Use video.stream to parse + download
+                    let stream_args = json!({
+                        "url": murl,
+                        "download": true,
+                        "max_segments": 10,
+                        "dest_dir": dest_dir,
+                    });
+                    match Box::pin(execute_command("video.stream", &stream_args, session, store)).await {
+                        Ok(result) => {
+                            let dl_count = result.get("downloaded").and_then(|v| v.as_array())
+                                .map(|a| a.len()).unwrap_or(0);
+                            downloads.push(json!({
+                                "manifest_url": murl,
+                                "segments_downloaded": dl_count,
+                                "result_summary": {
+                                    "type": result.get("type"),
+                                    "segment_count": result.get("segment_count"),
+                                },
+                            }));
+                        }
+                        Err(e) => {
+                            downloads.push(json!({"manifest_url": murl, "error": e.to_string()}));
+                        }
+                    }
+                }
+            }
+
+            Ok(json!({
+                "video_manifests": manifests,
+                "video_manifest_count": manifests.len(),
+                "video_segments": segments.len(),
+                "video_segment_sample": segments.iter().take(3).cloned().collect::<Vec<_>>(),
+                "direct_media": direct_media.iter().take(5).cloned().collect::<Vec<_>>(),
+                "downloads": downloads,
+                "page_url": session.current_tab().url,
+            }))
         }
         "net.packets" => {
             // Packet-level network analysis: raw request/response data from
@@ -5123,7 +5287,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 130);
+        assert_eq!(COMMANDS.len(), 131);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();
