@@ -250,6 +250,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("idb", "The Application panel's IndexedDB view: databases, stores, keys, values from the live realm: max_entries?."),
     ("net.throttle", "DevTools network throttling: an artificial per-request delay injected into every dispatch: enabled, delay_ms."),
     ("heap.objects", "The Memory panel: enumerate live V8 objects by constructor type + heap stats."),
+    ("debug.watch", "Instrument a page function to record every call (args, returns, exceptions, timing): function."),
+    ("debug.calls", "Retrieve recorded calls for a watched function: function?, limit?."),
+    ("debug.unwatch", "Remove instrumentation from a watched function: function."),
+    ("profile.start", "Start profiling: functions? (list of function paths, or auto-detect globals)."),
+    ("profile.stop", "Stop profiling and return results (calls, total/avg/min/max ms per function)."),
+    ("profile.report", "Show profiling results without stopping."),
     ("security.overview", "The Security panel: transport fingerprint, HSTS, cookie flags, mixed content, aggregated for the live page."),
     ("page.eval", "The page-realm console: evaluate an expression in the live document's V8 context with deep JSON-safe result inspection: expr."),
     ("page.history", "The console's history: past page.eval expressions and results (newest first): limit?."),
@@ -3317,6 +3323,97 @@ pub async fn execute_command(
                 "objects": parsed,
             }))
         }
+        "profile.start" => {
+            // The profiler: start a profiling session. Instrument specified
+            // functions (or the page's global functions) to measure
+            // execution time per call. The agent's flame-graph: which
+            // functions run, how often, and how long.
+            let functions = args.get("functions").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|f| f.as_str()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm — open a URL first")?.clone();
+            let fns_json = serde_json::to_string(&functions).unwrap_or_else(|_| "[]".into());
+            let js = format!(
+                "(function(){{ globalThis.__wrProfile = {{ started: Date.now(), functions: {{}}, calls: 0 }}; var fns = {fns}; var instrumented = 0; function wrap(obj, name) {{ var orig = obj[name]; if (typeof orig !== 'function') return; if (orig.__isProfiled) return; var w = function() {{ var t0 = performance.now(); try {{ return orig.apply(this, arguments); }} finally {{ var ms = performance.now() - t0; var p = globalThis.__wrProfile; p.calls++; if (!p.functions[name]) p.functions[name] = {{ calls: 0, total_ms: 0, min_ms: Infinity, max_ms: 0 }}; var f = p.functions[name]; f.calls++; f.total_ms += ms; if (ms < f.min_ms) f.min_ms = ms; if (ms > f.max_ms) f.max_ms = ms; }} }}; w.__isProfiled = true; w.__orig = orig; obj[name] = w; instrumented++; }} if (fns.length > 0) {{ for (var i = 0; i < fns.length; i++) {{ var parts = fns[i].split('.'); var obj = globalThis; for (var j = 0; j < parts.length - 1; j++) {{ obj = obj[parts[j]]; }} if (obj) wrap(obj, parts[parts.length - 1]); }} }} else {{ for (var k in globalThis) {{ try {{ if (typeof globalThis[k] === 'function' && !k.startsWith('_') && globalThis[k].prototype) {{ wrap(globalThis, k); }} }} catch (e) {{}} }} }} return JSON.stringify({{ ok: true, instrumented: instrumented, started: true, auto: fns.length === 0 }}); }})()",
+                fns = fns_json
+            );
+            let raw = rt.eval(&js)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "profile serialization failed".to_string())?;
+            Ok(json!({ "profile_start": parsed }))
+        }
+        "profile.stop" => {
+            // Stop the profiling session and return the raw results.
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm")?.clone();
+            let js = "(function(){ if (!globalThis.__wrProfile) return JSON.stringify({ ok: false, error: 'no profiling session' }); var p = globalThis.__wrProfile; var out = { ok: true, started: p.started, elapsed_ms: Date.now() - p.started, total_calls: p.calls, functions: {} }; var keys = Object.keys(p.functions).sort(function(a,b){ return p.functions[b].total_ms - p.functions[a].total_ms; }); for (var i = 0; i < keys.length; i++) { var f = p.functions[keys[i]]; out.functions[keys[i]] = { calls: f.calls, total_ms: Math.round(f.total_ms * 1000) / 1000, avg_ms: Math.round((f.total_ms / f.calls) * 1000) / 1000, min_ms: Math.round(f.min_ms * 1000) / 1000, max_ms: Math.round(f.max_ms * 1000) / 1000 }; } out.function_count = keys.length; globalThis.__wrProfile = null; return JSON.stringify(out); })()";
+            let raw = rt.eval(&js)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "profile stop serialization failed".to_string())?;
+            Ok(json!({ "profile_stop": parsed }))
+        }
+        "profile.report" => {
+            // Show the current profiling session's results without stopping.
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm")?.clone();
+            let js = "(function(){ if (!globalThis.__wrProfile) return JSON.stringify({ ok: false, error: 'no profiling session — profile.start first' }); var p = globalThis.__wrProfile; var out = { ok: true, started: p.started, elapsed_ms: Date.now() - p.started, total_calls: p.calls, functions: {} }; var keys = Object.keys(p.functions).sort(function(a,b){ return p.functions[b].total_ms - p.functions[a].total_ms; }); for (var i = 0; i < Math.min(keys.length, 20); i++) { var f = p.functions[keys[i]]; out.functions[keys[i]] = { calls: f.calls, total_ms: Math.round(f.total_ms * 1000) / 1000, avg_ms: Math.round((f.total_ms / f.calls) * 1000) / 1000 }; } out.function_count = keys.length; return JSON.stringify(out); })()";
+            let raw = rt.eval(&js)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "profile report serialization failed".to_string())?;
+            Ok(json!({ "profile_report": parsed }))
+        }
+        "debug.watch" => {
+            // The debugger's function instrumentation: wrap a page-realm
+            // function to record every call (args, return, exception,
+            // wall time). The agent's equivalent of setting a watchpoint
+            // — see who calls it, with what, and what it returns.
+            let function_name = args.get("function").and_then(|v| v.as_str()).ok_or("function is required")?;
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm — open a URL first")?.clone();
+            let fn_json = serde_json::to_string(function_name).unwrap_or_default();
+            let js = format!(
+                "(function(){{ try {{ var target = eval({fn}); if (typeof target !== 'function') return JSON.stringify({{ ok: false, error: 'not a function' }}); if (target.__isWatched) return JSON.stringify({{ ok: true, note: 'already watched' }}); var orig = target; var record = function() {{ var entry = {{ ts: Date.now(), args: Array.prototype.slice.call(arguments).map(function(a) {{ return typeof a === 'object' && a !== null ? {{ __type: typeof a }} : a; }}) }}; var t0 = performance.now(); try {{ var ret = orig.apply(this, arguments); entry.return = typeof ret === 'object' && ret !== null ? {{ __type: typeof ret }} : ret; entry.ms = performance.now() - t0; if (!globalThis.__wrDebugCalls) globalThis.__wrDebugCalls = {{}}; if (!globalThis.__wrDebugCalls[{fn}]) globalThis.__wrDebugCalls[{fn}] = []; globalThis.__wrDebugCalls[{fn}].push(entry); return ret; }} catch (e) {{ entry.error = String(e); entry.ms = performance.now() - t0; if (!globalThis.__wrDebugCalls) globalThis.__wrDebugCalls = {{}}; if (!globalThis.__wrDebugCalls[{fn}]) globalThis.__wrDebugCalls[{fn}] = []; globalThis.__wrDebugCalls[{fn}].push(entry); throw e; }} }}; record.__isWatched = true; record.__original = orig; var isProp = false; try {{ for (var k in globalThis) {{ if (globalThis[k] === orig) {{ globalThis[k] = record; isProp = true; break; }} }} }} catch (e2) {{}} if (!isProp) {{ try {{ eval({fn} + ' = record'); }} catch (e3) {{}} }} return JSON.stringify({{ ok: true, function: {fn}, instrumented: true }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e) }}); }} }})()",
+                fn = fn_json
+            );
+            let raw = rt.eval(&js)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "debug serialization failed".to_string())?;
+            Ok(json!({ "debug_watch": parsed }))
+        }
+        "debug.calls" => {
+            // Retrieve recorded calls for a watched function (or all
+            // watched functions if no function is specified).
+            let function_name = args.get("function").and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as i64;
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm")?.clone();
+            let js = if let Some(f) = function_name {
+                format!(
+                    "(function(){{ var calls = (globalThis.__wrDebugCalls && globalThis.__wrDebugCalls[{}]) || []; return JSON.stringify({{ function: {}, calls: calls.slice(-{}), total: calls.length }}); }})()",
+                    serde_json::to_string(f).unwrap_or_default(),
+                    serde_json::to_string(f).unwrap_or_default(),
+                    limit
+                )
+            } else {
+                format!(
+                    "(function(){{ var all = globalThis.__wrDebugCalls || {{}}; var out = {{}}; for (var k in all) {{ out[k] = {{ total: all[k].length, recent: all[k].slice(-3) }}; }} return JSON.stringify({{ watched: out }}); }})()"
+                )
+            };
+            let raw = rt.eval(&js)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "calls serialization failed".to_string())?;
+            Ok(json!({ "debug_calls": parsed }))
+        }
+        "debug.unwatch" => {
+            // Remove instrumentation from a watched function.
+            let function_name = args.get("function").and_then(|v| v.as_str()).ok_or("function is required")?;
+            let tab_id = session.current_tab().id.clone();
+            let mut rt = session.runtimes.get(&tab_id).ok_or("no live page realm")?.clone();
+            let fn_json = serde_json::to_string(function_name).unwrap_or_default();
+            let js = format!(
+                "(function(){{ try {{ var current = eval({fn}); if (current && current.__isWatched && current.__original) {{ var orig = current.__original; for (var k in globalThis) {{ if (globalThis[k] === current) {{ globalThis[k] = orig; return JSON.stringify({{ ok: true, restored: true }}); }} }} eval({fn} + ' = orig'); return JSON.stringify({{ ok: true, restored: true }}); }} return JSON.stringify({{ ok: false, error: 'not watched' }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e) }}); }} }})()",
+                fn = fn_json
+            );
+            let raw = rt.eval(&js)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| "unwatch serialization failed".to_string())?;
+            Ok(json!({ "debug_unwatch": parsed }))
+        }
         "security.overview" => {
             // The Security panel: transport fingerprint, HSTS, cookie flags,
             // mixed content, CORS verdicts — aggregated from the live page.
@@ -4859,7 +4956,7 @@ mod tests {
     async fn test_shell_45_commands_completeness() {
         // 46 original commands + 6 Phase-1 additions + 3 Phase-2 additions +
         // select (Phase 3 E2) + 4 audit/agentic additions + 26 Phase-4/5 additions = 86.
-        assert_eq!(COMMANDS.len(), 121);
+        assert_eq!(COMMANDS.len(), 127);
         let client = reqwest::Client::new();
         let mut session = Session::new(client);
         let store = ShellStore::new(None).unwrap();
