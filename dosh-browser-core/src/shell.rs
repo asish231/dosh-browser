@@ -2189,6 +2189,17 @@ pub async fn execute_command(
                 if let Some(mut rt) = session.runtimes.get(&tab_id).cloned() {
                     let _ = rt.engine.eval("__advanceTimerClock(50); __drainTimers()");
                     rt.engine.pump_jobs();
+                    // Timer callbacks may append scripts (the CF turnstile
+                    // loader appends challenges.cloudflare.com/api.js from a
+                    // timer continuation). Without draining them here the
+                    // wait loop left them queued forever — the challenge
+                    // stalled at "Performing security verification".
+                    let _ = rt.drain_injected_scripts_public();
+                    // The widget flow (CF turnstile) creates IFRAMES from
+                    // script continuations — the frame lane must drain too
+                    // or the widget iframe never loads.
+                    let _ = rt.drain_runtime_frames_public();
+                    rt.engine.pump_jobs();
                     if let Ok(serialized) = rt.serialize() {
                         if !serialized.is_empty() {
                             session.current_tab_mut().html = serialized;
@@ -3825,6 +3836,15 @@ pub async fn execute_command(
                 quoted
             );
             let raw = rt.eval(&wrapped_eval)?;
+            // A page script that just ran may have created an iframe or
+            // appended a <script> — a real browser loads both and fires their
+            // events before the console returns. Pump the same lanes the
+            // document lifecycle uses, so a widget built by an eval behaves
+            // like one built by the page.
+            let _ = rt.drain_timers();
+            let _ = rt.drain_runtime_frames_public();
+            let _ = rt.drain_injected_scripts_public();
+            let raw = rt.eval(&wrapped_eval)?;
             let parsed: serde_json::Value = serde_json::from_str(&raw)
                 .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "serialization failed", "raw": raw }));
 
@@ -4055,7 +4075,7 @@ pub async fn execute_command(
                 let mut content = json!({ "size": r.bytes, "mimeType": r.content_type });
                 if include_bodies {
                     if let Some(sealed) = ledger.sealed_for(r.id) {
-                        let body = String::from_utf8_lossy(&sealed.response_body[..sealed.response_body.len().min(64 * 1024)]);
+                        let body = String::from_utf8_lossy(&sealed.response_body[..sealed.response_body.len().min(2 * 1024 * 1024)]);
                         let red = crate::telemetry::redact_json(&serde_json::from_str::<serde_json::Value>(&body).unwrap_or(serde_json::json!(body.to_string())));
                         content["text"] = red;
                     }

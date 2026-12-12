@@ -77,7 +77,7 @@ pub fn redact_json(val: &Value) -> Value {
 // ============================================================================
 
 /// Default cap on unredacted sealed capture (real replay/decode/reveal uses).
-pub const SEALED_MAX_BYTES_DEFAULT: usize = 262_144;
+pub const SEALED_MAX_BYTES_DEFAULT: usize = 2 * 1024 * 1024;
 
 pub fn epoch_ms_f64() -> f64 {
     std::time::SystemTime::now()

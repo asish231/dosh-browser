@@ -1067,6 +1067,7 @@ impl Runtime {
             let left = self.engine.eval("__drainTimers()")?;
             self.engine.pump_jobs();
             self.drain_injected_scripts()?;
+            let _ = self.drain_runtime_frames();
             if left == "0" || left == "false" || left == "null" {
                 break;
             }
@@ -1075,6 +1076,7 @@ impl Runtime {
             let _ = self.engine.eval("__advanceTimerClock(100)");
             self.engine.pump_jobs();
             self.drain_injected_scripts()?;
+            let _ = self.drain_runtime_frames();
         }
         // Settling: a real browser keeps firing page timers while the
         // document is open — challenge sensors schedule multi-second
@@ -1113,6 +1115,7 @@ impl Runtime {
             self.engine.pump_jobs();
             let _ = self.drain_images();
             self.drain_injected_scripts()?;
+            let _ = self.drain_runtime_frames();
         }
         let _ = self.engine.eval("__notifyIntersections(); true");
         self.engine.pump_jobs();
@@ -1500,9 +1503,77 @@ impl Runtime {
         Ok(())
     }
 
+    /// Drain runtime-created iframes (document.createElement + appendChild).
+    ///
+    /// The static frame lane (`frames::collect_iframes`) parses the response
+    /// body, so an iframe a page script creates afterwards is invisible to it:
+    /// never fetched, `load` never fired. Cloudflare's managed challenge and
+    /// every Turnstile widget start exactly that way, which is why a challenge
+    /// page parked at "Browser not supported" instead of running.
+    ///
+    /// Bounded like the script drain: MAX_RUNTIME_FRAMES per pass, and a
+    /// per-pass seen-set so a frame hydrates once.
+    fn drain_runtime_frames(&mut self) -> Result<(), String> {
+        const MAX_RUNTIME_FRAMES: usize = 8;
+        let raw = self
+            .engine
+            .eval("globalThis.__wrPendingFrames ? globalThis.__wrPendingFrames() : '[]'")
+            .unwrap_or_else(|_| "[]".to_string());
+        let frames: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let base_url = self.url.clone();
+        for f in frames.iter().take(MAX_RUNTIME_FRAMES) {
+            let src = f["src"].as_str().unwrap_or_default().trim();
+            if src.is_empty() {
+                continue;
+            }
+            // Frame documents are navigations, not CORS fetches: a widget's
+            // cross-origin frame loads without Access-Control-Allow-Origin.
+            let Some((_final_url, body)) = self.fetch_script_source(src, &base_url, "iframe_load") else {
+                continue;
+            };
+            let src_json = serde_json::to_string(src).unwrap_or_default();
+            let body_json = serde_json::to_string(&body).unwrap_or_default();
+            let _ = self.engine.eval(&format!(
+                "if (typeof globalThis.__wrHydrateFrame === 'function') globalThis.__wrHydrateFrame({src_json}, {body_json}); true"
+            ));
+            self.engine.pump_jobs();
+        }
+        Ok(())
+    }
+
     /// Drain injected script queue (created via createElement + appendChild).
     fn drain_injected_scripts(&mut self) -> Result<(), String> {
+        // Loop-drain: a script executed below may itself append more
+        // scripts (the CF orchestrate appends challenges.cloudflare.com/
+        // api.js while it runs). The old single pass snapshotted the
+        // queue, executed the snapshot, then WIPED the queue — silently
+        // dropping everything appended during execution. Re-snapshot
+        // after each batch until the queue is truly empty (bounded so a
+        // script-append loop cannot wedge the drain).
+        for _round in 0..8 {
+            self.drain_injected_scripts_batch()?;
+            // Anything appended during the batch lands in the queue; if
+            // it is empty now, we are done.
+            let remaining = self
+                .engine
+                .eval("JSON.stringify(globalThis.__WR_INJECTED_SCRIPTS || [])")?;
+            if remaining.trim() == "[]" || remaining.trim() == "null" {
+                break;
+            }
+        }
+        let _ = self.engine.eval("globalThis.__WR_INJECTED_SCRIPTS = []; true");
+        Ok(())
+    }
+
+    fn drain_injected_scripts_batch(&mut self) -> Result<(), String> {
         let raw = self.engine.eval("JSON.stringify(globalThis.__WR_INJECTED_SCRIPTS || [])")?;
+        // Clear IMMEDIATELY after snapshotting: scripts appended DURING the
+        // evals below land in the fresh queue (the loop-drain picks them up
+        // next round) while the snapshotted items never re-execute.
+        let _ = self.engine.eval("globalThis.__WR_INJECTED_SCRIPTS = []; true");
         if let Ok(scripts) = serde_json::from_str::<Vec<Value>>(&raw) {
             let base_url = self.url.clone();
             let empty_map = HashMap::new();
@@ -1544,16 +1615,34 @@ impl Runtime {
                                  }})();",
                                 src_json = src_json,
                             ));
-                            let _ = self.engine.eval(&fetched_code);
+                            let eval_res = self.engine.eval(&fetched_code);
+                            if let Err(e) = &eval_res {
+                                let msg = e.to_string();
+                                let js = format!(
+                                    "globalThis.__WR_INJECTED_ERRORS = globalThis.__WR_INJECTED_ERRORS || []; globalThis.__WR_INJECTED_ERRORS.push({}); true",
+                                    serde_json::to_string(&msg.chars().take(400).collect::<String>()).unwrap_or_default()
+                                );
+                                let _ = self.engine.eval(&js);
+                            }
                             let _ = self.engine.eval(
                                 "(function(){ try { document._currentScript = globalThis.__wrPrevCurrentScript || null; delete globalThis.__wrPrevCurrentScript; } catch (e) {} })();",
                             );
                         }
+                        // A real browser fires `load` on the script element once
+                        // its body has executed. The drain above ran the code but
+                        // never dispatched the event, so every `script.onload`
+                        // continuation died — Cloudflare's challenge bootstrap
+                        // (`Yk()`) gates its next stage on exactly that callback.
+                        // Fired after the body, matching the spec order.
+                        let fire_src = serde_json::to_string(src).unwrap_or_default();
+                        let _ = self.engine.eval(&format!(
+                            "if (typeof globalThis.__wrFireScriptLoad === 'function') globalThis.__wrFireScriptLoad({fire_src}); true"
+                        ));
                     }
                 }
             }
         }
-        let _ = self.engine.eval("globalThis.__WR_INJECTED_SCRIPTS = []; true");
+        /* no wipe here: the loop-drain clears the queue after it is truly empty (scripts appended during eval must survive) */
         Ok(())
     }
 
@@ -1944,6 +2033,18 @@ impl Runtime {
     /// Evaluate arbitrary JavaScript expression in the live context.
     pub fn eval(&mut self, code: &str) -> Result<String, String> {
         self.engine.eval(code)
+    }
+
+    /// Public wrapper for the runtime-frame drain (shell `page.eval` pumps it
+    /// after an expression so a widget built by an eval loads like one built
+    /// by the page).
+    pub fn drain_runtime_frames_public(&mut self) -> Result<(), String> {
+        self.drain_runtime_frames()
+    }
+
+    /// Public wrapper for the injected-script drain (same reason).
+    pub fn drain_injected_scripts_public(&mut self) -> Result<(), String> {
+        self.drain_injected_scripts()
     }
 
     /// Serialize current live DOM tree to HTML string.

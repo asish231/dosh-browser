@@ -115,10 +115,14 @@ def test_fill_text_draws_glyph_pixels():
         g.font = '14px sans-serif';
         g.fillText('HI', 1, 14);
     """)
-    # 'H' glyph occupies roughly x=1..5 (scale=2: 5*2 px wide), rows 0..13
-    # At (2, 5): inside H's left vertical stroke (x=1..2 at scale 2)
-    hit = _px(ctx, 2, 5)
-    assert hit == [255, 255, 255, 255], f"H stroke should be white, got {hit}"
+    # H4'' anti-aliased contract: ink lands in the H region with partial
+    # alpha at glyph edges (bilinear coverage — no hard 255-only blocks).
+    ink = [p for p in (_px(ctx, x, y) for x in range(0, 12) for y in range(0, 14))
+           if p[3] > 0]
+    assert ink, "H glyph should leave ink"
+    assert max(p[3] for p in ink) >= 180, f"stroke interior should be near-solid, max alpha {max(p[3] for p in ink)}"
+    partial = [p for p in ink if 0 < p[3] < 250]
+    assert partial, "anti-aliasing: some edge pixels should carry partial alpha"
     # Blank region right of the glyphs
     assert _px(ctx, 30, 5) == [0, 0, 0, 0]
 

@@ -946,6 +946,12 @@ impl Session {
                         if let Some(mut rt) = self.runtimes.get(&tab_id).cloned() {
                             for _ in 0..4 {
                                 let _ = rt.drain_timers();
+                                // Timer callbacks may append scripts (the CF
+                                // turnstile api.js is appended from a timer
+                                // continuation in the chl_page flow); drain
+                                // them or the challenge stalls with the
+                                // script queued but never fetched.
+                                let _ = rt.drain_injected_scripts_public();
                                 let nav =
                                     rt.eval("globalThis.__WR_NAVIGATED || ''").unwrap_or_default();
                                 let pending = rt
@@ -1098,6 +1104,30 @@ impl Session {
             }
             if let Ok(mut rt) = self.get_or_create_runtime(&result.final_url) {
                 self.configure_runtime(&rt);
+                // Cross-origin isolation (COOP+COEP): a real Chrome that
+                // receives `cross-origin-opener-policy: same-origin` PLUS
+                // `cross-origin-embedder-policy: require-corp|credentialless`
+                // flips window.crossOriginIsolated to true and enables
+                // performance.measureUserAgentSpecificMemory. Cloudflare's
+                // challenge platform sends exactly these headers and then
+                // checks the flag — a realm that got the headers but reports
+                // false is classified "Browser not supported". Mirror the
+                // browser's header-driven decision BEFORE page scripts run.
+                let coop = result
+                    .headers
+                    .get("cross-origin-opener-policy")
+                    .map(|v| v.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let coep = result
+                    .headers
+                    .get("cross-origin-embedder-policy")
+                    .map(|v| v.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let cross_origin_isolated = coop.contains("same-origin")
+                    && (coep.contains("require-corp") || coep.contains("credentialless"));
+                let _ = rt.eval(&format!(
+                    "globalThis.__setCrossOriginIsolated && __setCrossOriginIsolated({cross_origin_isolated}); true"
+                ));
                 // Response cookies are visible to the page BEFORE its
                 // scripts run — a real browser applies Set-Cookie at
                 // response time. Challenge sensors read _abck/bm_sz from
@@ -2108,6 +2138,10 @@ impl Session {
             &matched.url,
             Some(std::sync::Arc::new(self.network.clone())),
         )?;
+        // A frame realm is a child window: `window.parent` is the postMessage
+        // bridge, not the window itself. Set before any document boots so the
+        // window-relationship pass sees it.
+        let _ = rt.engine.eval("globalThis.__WR_IS_FRAME = true; true");
         self.configure_runtime(&rt);
         // Same-origin frame storage sharing (S4 parity): seed localStorage if same origin as parent
         let parent_origin = crate::shell::get_origin(&self.current_tab().url);

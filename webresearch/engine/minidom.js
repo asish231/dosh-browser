@@ -246,6 +246,39 @@
     if (g.MutationObserver) __makeNative(g.MutationObserver, "MutationObserver", 1);
     if (g.IntersectionObserver) __makeNative(g.IntersectionObserver, "IntersectionObserver", 1);
     if (g.ResizeObserver) __makeNative(g.ResizeObserver, "ResizeObserver", 1);
+    /* The chl_page audit stringifies constructors after its presence
+       checks: an uncloaked PerformanceObserver printed its full source
+       where Chrome prints [native code] — an instant fake-browser
+       verdict. Cloak the observer family + the other JS-defined
+       builtins the audits stringify. */
+    if (g.PerformanceObserver) {
+      __makeNative(g.PerformanceObserver, "PerformanceObserver", 1);
+      if (g.PerformanceObserver.prototype) __cloakObject(g.PerformanceObserver.prototype, { observe: 1, disconnect: 0, takeRecords: 0 });
+    }
+    if (g.MutationObserver) {
+      __makeNative(g.MutationObserver, "MutationObserver", 1);
+      if (g.MutationObserver.prototype) __cloakObject(g.MutationObserver.prototype, { observe: 1, disconnect: 0, takeRecords: 0 });
+    }
+    if (g.IntersectionObserver && g.IntersectionObserver.prototype) {
+      __cloakObject(g.IntersectionObserver.prototype, { observe: 1, disconnect: 0, takeRecords: 0, unobserve: 1 });
+    }
+    if (g.ResizeObserver && g.ResizeObserver.prototype) {
+      __cloakObject(g.ResizeObserver.prototype, { observe: 1, disconnect: 0, unobserve: 1 });
+    }
+    if (g.TextEncoder) {
+      __makeNative(g.TextEncoder, "TextEncoder", 0);
+      if (g.TextEncoder.prototype) __cloakObject(g.TextEncoder.prototype, { encode: 1, encodeInto: 2 });
+    }
+    if (g.TextDecoder) {
+      __makeNative(g.TextDecoder, "TextDecoder", 0);
+      if (g.TextDecoder.prototype) __cloakObject(g.TextDecoder.prototype, { decode: 1 });
+    }
+    if (g.structuredClone) __makeNative(g.structuredClone, "structuredClone", 1);
+    if (g.queueMicrotask) __makeNative(g.queueMicrotask, "queueMicrotask", 1);
+    if (g.EventSource) {
+      __makeNative(g.EventSource, "EventSource", 1);
+      if (g.EventSource.prototype) __cloakObject(g.EventSource.prototype, { close: 0 });
+    }
     if (g.AudioContext) __makeNative(g.AudioContext, "AudioContext", 0);
     if (g.webkitAudioContext) __makeNative(g.webkitAudioContext, "webkitAudioContext", 0);
     if (g.OfflineAudioContext) __makeNative(g.OfflineAudioContext, "OfflineAudioContext", 1);
@@ -340,6 +373,93 @@
       }
     }
   }
+
+  /* Runtime-created iframes are invisible to the static HTML scan that seeds
+     the frame lane (collect_iframes parses the response body). Cloudflare's
+     managed challenge — and every Turnstile widget — begins by creating an
+     iframe at runtime and waiting for its `load`. With no seed, the frame is
+     never fetched, `load` never fires, and the challenge script parks forever
+     and falls through to its "Browser not supported" branch.
+
+     The queue is a live DOM query rather than an append-time snapshot: a
+     widget may set `src` before OR after appendChild, and re-reading the
+     element at drain time covers both orderings. `__WR_FRAME_SEEN` makes the
+     drain idempotent across passes. */
+  function __wrFrameSrc(el) {
+    if (!el) return "";
+    try {
+      var s = el.getAttribute("src") || el.src || "";
+      return String(s).trim();
+    } catch (e) { return ""; }
+  }
+
+  global.__wrPendingFrames = function () {
+    var doc = global.document;
+    if (!doc || !doc.querySelectorAll) return "[]";
+    var seen = globalThis.__WR_FRAME_SEEN = globalThis.__WR_FRAME_SEEN || {};
+    var out = [];
+    var frames = doc.querySelectorAll("iframe");
+    for (var i = 0; i < frames.length; i++) {
+      var src = __wrFrameSrc(frames[i]);
+      if (!src || src.indexOf("about:") === 0 || src.indexOf("javascript:") === 0) continue;
+      if (seen[src]) continue;
+      out.push({
+        src: src,
+        name: String(frames[i].getAttribute("name") || ""),
+        title: String(frames[i].getAttribute("title") || "")
+      });
+      if (out.length >= 8) break;
+    }
+    return JSON.stringify(out);
+  };
+
+  /* Hydrate one runtime-created iframe: inject the fetched document into its
+     contentDocument and fire `load` on the element in the owning realm. One
+     host call so the two halves cannot drift apart. */
+  global.__wrHydrateFrame = function (srcAttr, html) {
+    var doc = global.document;
+    if (!doc || !doc.querySelectorAll) return false;
+    var want = String(srcAttr || "");
+    var frames = doc.querySelectorAll("iframe");
+    var el = null;
+    for (var i = 0; i < frames.length; i++) {
+      var s = __wrFrameSrc(frames[i]);
+      if (s && (s === want || want.indexOf(s) === 0 || s.indexOf(want) === 0)) {
+        el = frames[i];
+        break;
+      }
+    }
+    if (!el) return false;
+    var injected = false;
+    if (typeof el.__injectFrameContent === "function") {
+      try { injected = !!el.__injectFrameContent(String(html || "")); } catch (e) { injected = false; }
+    }
+    var seen = globalThis.__WR_FRAME_SEEN = globalThis.__WR_FRAME_SEEN || {};
+    seen[want] = true;
+    try { globalThis.__wrFireFrameLoad(want); } catch (e) {}
+    return injected;
+  };
+
+  /* Injected scripts execute through the host drain, but the element's
+     `load` event was never dispatched — so every `script.onload` continuation
+     died. Cloudflare's challenge bootstrap uses exactly that callback path. */
+  global.__wrFireScriptLoad = function (srcAttr) {
+    var doc = global.document;
+    if (!doc || !doc.querySelectorAll) return false;
+    var want = String(srcAttr || "");
+    if (!want) return false;
+    var scripts = doc.querySelectorAll("script");
+    for (var i = 0; i < scripts.length; i++) {
+      var s = String(scripts[i].getAttribute("src") || scripts[i].src || "");
+      if (s && (s === want || s.indexOf(want) === 0 || want.indexOf(s) === 0)) {
+        var ev = new global.Event("load", { isTrusted: true, __trusted: __HOST_TOKEN });
+        ev.target = scripts[i];
+        try { scripts[i].dispatchEvent(ev); } catch (e) {}
+        return true;
+      }
+    }
+    return false;
+  };
 
   /* A throwing event listener must be observable. Swallowing it silently made
      a reCAPTCHA checkbox click look like "nothing happened": the visual state
@@ -4404,6 +4524,72 @@ var pos = (st.position || "").toLowerCase();
     set: function (v) { this._visibilityState = v ? "hidden" : "visible"; },
     configurable: true
   });
+  /* document.fonts — a real Chrome document always exposes a FontFaceSet
+     (size/status/ready/check). Lazily created per document; its absence
+     is an old/fake-browser tell (the chl_page audit reads it). */
+  Object.defineProperty(Document.prototype, "fonts", {
+    get: function () {
+      if (!this._fontFaceSet) this._fontFaceSet = new FontFaceSet();
+      return this._fontFaceSet;
+    },
+    configurable: true
+  });
+  /* window.isSecureContext — real Chrome reports true on https/wss
+     pages (false on http). The CF challenge's fingerprint reads it; its
+     ABSENCE (undefined) is a non-Chrome tell. */
+  Object.defineProperty(global, "isSecureContext", {
+    get: function () {
+      try {
+        return (global.location && String(global.location.protocol || "") === "https:")
+          || (global.location && String(global.location.protocol || "") === "wss:")
+          || String(global.location || "") === "about:blank";
+      } catch (e) { return true; }
+    },
+    configurable: true
+  });
+
+  /* document.readyState — the Document readiness lifecycle. Real Chrome:
+     "loading" while parsing, "interactive" once the DOM is built, and
+     "complete" after load. Our __load builds the WHOLE tree before any
+     script runs, so every script (inline or runtime-appended, like the
+     CF orchestrate) executes against a fully-built document — the
+     honest state from the page's perspective is "complete" by then.
+     Undefined here was a hard old/fake-browser tell. */
+  Object.defineProperty(Document.prototype, "readyState", {
+    get: function () {
+      if (!this._readyState) this._readyState = "complete";
+      return this._readyState;
+    },
+    set: function (v) {
+      if (v === "loading" || v === "interactive" || v === "complete") {
+        this._readyState = v;
+      }
+    },
+    configurable: true
+  });
+  /* document.doctype — real Chrome exposes a DocumentType node for
+     <!DOCTYPE html> (name "html", empty ids). Undefined marked this
+     engine as a non-browser parser. Lazily built per document. */
+  Object.defineProperty(Document.prototype, "doctype", {
+    get: function () {
+      if (!this._docType) {
+        var dt = Object.create(null);
+        try { dt = new global.Object(); } catch (eDt) {}
+        dt.nodeType = 10;
+        dt.nodeName = "html";
+        dt.name = "html";
+        dt.publicId = "";
+        dt.systemId = "";
+        dt.ownerDocument = this;
+        dt.parentNode = this;
+        dt.toString = function () { return "[object DocumentType]"; };
+        try { Object.defineProperty(dt, Symbol.toStringTag, { value: "DocumentType" }); } catch (eDt2) {}
+        this._docType = dt;
+      }
+      return this._docType;
+    },
+    configurable: true
+  });
   Document.prototype.hasFocus = function () {
     /* The document with an active element (or the default body) has focus —
        a background-less engine has no second window to lose it to. */
@@ -6342,25 +6528,28 @@ var decl = new CSSStyleDeclaration(el);
         if (fm) fs = parseFloat(fm[1]) || 10;
         var scale = Math.max(1, Math.round(fs / 7));
         var str = String(text == null ? "" : text);
-        /* Topic 03 H4' — the glyph contract:
+        /* Topic 03 H4'' — the anti-aliased glyph contract:
            (1) PROPORTIONAL POSITIONS: __glyphPositions (the prefix-sum of
                __textWidth's exact loop — advances, kern, letterSpacing)
-               places every glyph where measureText says it is; the old
-               fixed 6·scale advance disagreed with its own measureText.
-           (2) MANDATORY x-RESAMPLE for narrow glyphs: at fs=16 (s=2) the
-               5-column ink is 10 px wide but i/l/j advance 3.52 px — the
-               old clip lost 64.8% of the ink on the most frequent English
-               letters (structural: 7k < 5 at every size). Resample the
-               ink to ⌊advance/s⌋ columns — nearest-neighbor, deterministic,
-               ALL ink kept.
-           (3) CJK runs count (non_latin_runs) and advance at full fontSize.
-           (4) Counters on the ctx (the capture metadata reports them):
+               places every glyph where measureText says it is, at FRACTIONAL
+               x — real sub-pixel text positioning, like a real rasterizer.
+           (2) NARROW GLYPHS FIT: the glyph x-axis maps to min(5·scale, adv)
+               — the ink compresses smoothly, ALL ink kept, no hard clip.
+           (3) BILINEAR COVERAGE: each target pixel bilinear-samples the
+               5×7 on/off bitmap → partial alpha at every glyph edge —
+               the smooth anti-aliased look of real font rasterizers
+               (Cloudflare/DataDome canvas fingerprints expect this).
+           (4) CJK runs count (non_latin_runs) and advance at full fontSize.
+           (5) Counters on the ctx (the capture metadata reports them):
                glyphs_resampled / advance_without_glyph / non_latin_runs.
            Disclosed: weight is ignored (the microfont has one weight). */
         if (!this.__glyphStats) this.__glyphStats = { glyphs_resampled: 0, advance_without_glyph: 0, non_latin_runs: 0 };
         var st = this.__glyphStats;
         var positions = __glyphPositions(str, fs);
-        var cx = Math.floor(x);
+        var baseAlpha = rgba[3];
+        var baseX = Number(x) || 0;
+        var baseline = Number(y) || 0;
+        var topY = baseline - 7 * scale;
         for (var i = 0; i < str.length; i++) {
           var ch = str[i];
           var code = ch.charCodeAt(0);
@@ -6374,30 +6563,35 @@ var decl = new CSSStyleDeclaration(el);
             st.advance_without_glyph++;
             continue; /* the proportional advance still moves the pen */
           }
-          var gx0 = cx + Math.round(positions[i]);
           var adv = positions[i + 1] - positions[i];
-          /* The x-resample: the ink's natural width is 5·scale; when the
-             proportional advance is narrower, compress the ink to
-             ⌊adv/scale⌋ columns (nearest-neighbor column mapping — every
-             ink column survives). */
-          var inkCols = 5;
-          var outCols = 5;
-          if (adv < 5 * scale) {
-            outCols = Math.max(1, Math.floor(adv / scale));
-            if (outCols < 5) st.glyphs_resampled++;
-          }
-          for (var gy = 0; gy < 7; gy++) {
-            for (var oco = 0; oco < outCols; oco++) {
-              /* nearest-neighbor source column: deterministic */
-              var gxx = Math.min(4, Math.floor(oco * 5 / outCols));
-              if (g[gy][gxx] === "1") {
-                var coW = Math.max(1, Math.floor(adv / outCols));
-                var coX = gx0 + Math.round(oco * (adv / outCols));
-                for (var sy2 = 0; sy2 < scale; sy2++) {
-                  for (var sx2 = 0; sx2 < coW; sx2++) {
-                    setPx(coX + sx2, Math.floor(y) - 7 * scale + gy * scale + sy2, rgba);
+          var gx0 = baseX + positions[i];
+          var gw = Math.min(5 * scale, adv);
+          if (gw < 5 * scale - 0.01) st.glyphs_resampled++;
+          var px0 = Math.floor(gx0), py0 = Math.floor(topY);
+          var px1 = Math.ceil(gx0 + gw), py1 = Math.ceil(baseline);
+          for (var py = py0; py < py1; py++) {
+            for (var px = px0; px < px1; px++) {
+              /* target pixel center → glyph-space (0..5 x 0..7) */
+              var gxf = (px + 0.5 - gx0) * 5 / gw;
+              var gyf = (py + 0.5 - topY) / scale;
+              if (gxf < -0.5 || gxf > 5.5 || gyf < -0.5 || gyf > 7.5) continue;
+              var sx = Math.floor(gxf - 0.5), sy = Math.floor(gyf - 0.5);
+              var fx = gxf - 0.5 - sx, fy = gyf - 0.5 - sy;
+              var cov = 0;
+              for (var dy = 0; dy <= 1; dy++) {
+                var gyy = sy + dy;
+                if (gyy < 0 || gyy >= 7) continue;
+                var row = g[gyy];
+                for (var dx = 0; dx <= 1; dx++) {
+                  var gxx = sx + dx;
+                  if (gxx < 0 || gxx >= 5) continue;
+                  if (row.charAt(gxx) === "1") {
+                    cov += (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy);
                   }
                 }
+              }
+              if (cov > 0.02) {
+                setPx(px, py, [rgba[0], rgba[1], rgba[2], Math.round(baseAlpha * Math.min(1, cov))]);
               }
             }
           }
@@ -6568,7 +6762,7 @@ var decl = new CSSStyleDeclaration(el);
     return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/qxb4AAAAAElFTkSuQmCC";
   }
 
-  function makeWebGLContext(canvas) {
+  function makeWebGLContext(canvas, glType) {
     var dev = (typeof global.__WR_DEVICE === "object" && global.__WR_DEVICE) ? global.__WR_DEVICE : {};
     var renderer = dev.gpu_renderer || "Apple GPU M11 Pro Metal";
     var vendor = dev.gpu_vendor || "Google Inc. (Apple)";
@@ -6589,13 +6783,37 @@ var decl = new CSSStyleDeclaration(el);
     var currentProgram = null;
     var uniformStore = {};    /* uniform name -> [r,g,b,a] */
     var drawColor = [255, 255, 255, 255];
+    var isGL2 = String(glType || "") === "webgl2";
     var params = {
       0x1F00: "WebKit",                    // VENDOR
       0x1F01: "WebKit WebGL",              // RENDERER
-      0x1F02: "WebGL 1.0 (OpenGL ES 2.0 Chromium)", // VERSION
-      0x8B8C: "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)", // SHADING_LANGUAGE_VERSION
+      0x1F02: isGL2 ? "WebGL 2.0 (OpenGL ES 3.0 Chromium)"
+                    : "WebGL 1.0 (OpenGL ES 2.0 Chromium)", // VERSION
+      0x8B8C: isGL2 ? "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.00 Chromium)"
+                    : "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)", // SHADING_LANGUAGE_VERSION
       0x9245: vendor,                      // UNMASKED_VENDOR_WEBGL
-      0x9246: renderer                      // UNMASKED_RENDERER_WEBGL
+      0x9246: renderer,                    // UNMASKED_RENDERER_WEBGL
+      /* Realistic Chrome-on-Apple-Silicon limits — a capability audit
+         probes these; null/undefined values read as a broken GL. */
+      0x0D33: 16384,                        // MAX_TEXTURE_SIZE
+      0x851C: 16384,                        // MAX_CUBE_MAP_TEXTURE_SIZE
+      0x84E8: 16384,                        // MAX_RENDERBUFFER_SIZE
+      0x0D3A: [16384, 16384],               // MAX_VIEWPORT_DIMS
+      0x8869: 16,                           // MAX_VERTEX_ATTRIBS
+      0x8DFC: 15,                           // MAX_VARYING_VECTORS
+      0x8DFB: 4095,                         // MAX_VERTEX_UNIFORM_VECTORS
+      0x8DFD: 1024,                         // MAX_FRAGMENT_UNIFORM_VECTORS
+      0x8B4D: 80,                           // MAX_COMBINED_TEXTURE_IMAGE_UNITS
+      0x8872: 16,                           // MAX_TEXTURE_IMAGE_UNITS
+      0x886C: 16,                           // MAX_VERTEX_TEXTURE_IMAGE_UNITS
+      0x846E: [1, 1],                       // ALIASED_LINE_WIDTH_RANGE
+      0x846D: [1, 255],                     // ALIASED_POINT_SIZE_RANGE
+      0x0D52: 8, 0x0D53: 8, 0x0D54: 8, 0x0D55: 8, // RED/GREEN/BLUE/ALPHA_BITS
+      0x0D56: 24, 0x0D57: 0,                // DEPTH_BITS, STENCIL_BITS
+      0x0D50: 4,                            // SUBPIXEL_BITS
+      0x80A9: 4, 0x80A8: 1,                 // SAMPLES, SAMPLE_BUFFERS
+      0x0C10: [0, 0, 300, 150],             // SCISSOR_BOX
+      0x0BA2: [0, 0, 300, 150]              // VIEWPORT
     };
     var exts = ["ANGLE_instanced_arrays", "EXT_blend_minmax", "EXT_texture_filter_anisotropic",
       "OES_element_index_uint", "OES_standard_derivatives", "OES_texture_float",
@@ -6815,7 +7033,57 @@ var decl = new CSSStyleDeclaration(el);
       NEAREST: 0x2600,
       FRAMEBUFFER: 0x8D40,
       RENDERBUFFER: 0x8D41,
-      FRAMEBUFFER_COMPLETE: 0x8CD5
+      FRAMEBUFFER_COMPLETE: 0x8CD5,
+      /* The string/version + limit constants real Chrome exposes on the
+         context: audits read ctx.VERSION etc. directly — an undefined
+         constant (→ getParameter(undefined) → null) reads as a broken
+         GL and trips "browser not supported". */
+      VERSION: 0x1F02,
+      VENDOR: 0x1F00,
+      RENDERER: 0x1F01,
+      SHADING_LANGUAGE_VERSION: 0x8B8C,
+      MAX_TEXTURE_SIZE: 0x0D33,
+      MAX_CUBE_MAP_TEXTURE_SIZE: 0x851C,
+      MAX_RENDERBUFFER_SIZE: 0x84E8,
+      MAX_VIEWPORT_DIMS: 0x0D3A,
+      MAX_VERTEX_ATTRIBS: 0x8869,
+      MAX_VARYING_VECTORS: 0x8DFC,
+      MAX_VERTEX_UNIFORM_VECTORS: 0x8DFB,
+      MAX_FRAGMENT_UNIFORM_VECTORS: 0x8DFD,
+      MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8B4D,
+      MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+      MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x886C,
+      ALIASED_LINE_WIDTH_RANGE: 0x846E,
+      ALIASED_POINT_SIZE_RANGE: 0x846D,
+      RED_BITS: 0x0D52,
+      GREEN_BITS: 0x0D53,
+      BLUE_BITS: 0x0D54,
+      ALPHA_BITS: 0x0D55,
+      DEPTH_BITS: 0x0D56,
+      STENCIL_BITS: 0x0D57,
+      SUBPIXEL_BITS: 0x0D50,
+      SAMPLES: 0x80A9,
+      SAMPLE_BUFFERS: 0x80A8,
+      SCISSOR_BOX: 0x0C10,
+      VIEWPORT: 0x0BA2,
+      FRAGMENT_SHADER: 0x8B30,
+      VERTEX_SHADER: 0x8B31,
+      HIGH_FLOAT: 0x8DF2,
+      MEDIUM_FLOAT: 0x8DF1,
+      LOW_FLOAT: 0x8DF0,
+      HIGH_INT: 0x8DF5,
+      MEDIUM_INT: 0x8DF4,
+      LOW_INT: 0x8DF3,
+      COMPILE_STATUS: 0x8B81,
+      LINK_STATUS: 0x8B82,
+      ARRAY_BUFFER: 0x8892,
+      ELEMENT_ARRAY_BUFFER: 0x8893,
+      STATIC_DRAW: 0x88E4,
+      DYNAMIC_DRAW: 0x88E8,
+      FLOAT: 0x1406,
+      UNSIGNED_BYTE: 0x1401,
+      RGBA: 0x1908,
+      RGB: 0x1907
     };
     __cloakObject(ctxObj, {
       getParameter: 1,
@@ -6874,7 +7142,7 @@ var decl = new CSSStyleDeclaration(el);
         return el.__contexts["2d"];
       }
       if (type === "webgl" || type === "experimental-webgl" || type === "webgl2") {
-        if (!el.__contexts[type]) el.__contexts[type] = makeWebGLContext(el);
+        if (!el.__contexts[type]) el.__contexts[type] = makeWebGLContext(el, type);
         return el.__contexts[type];
       }
       return null;
@@ -6931,7 +7199,7 @@ var decl = new CSSStyleDeclaration(el);
         return this.__contexts["2d"];
       }
       if (type === "webgl" || type === "experimental-webgl" || type === "webgl2") {
-        if (!this.__contexts[type]) this.__contexts[type] = makeWebGLContext(this);
+        if (!this.__contexts[type]) this.__contexts[type] = makeWebGLContext(this, type);
         return this.__contexts[type];
       }
       return null;
@@ -7564,18 +7832,280 @@ var decl = new CSSStyleDeclaration(el);
     this._cb = cb || function () {};
     this._observing = false;
   }
-  PerformanceObserver.supportedEntryTypes = [
-    "mark", "measure", "navigation", "resource", "longtask", "paint", "largest-contentful-paint",
-  ];
+  /* Chrome 129+ main-thread list (verified against MDN's Chrome capture),
+     in Chrome's alphabetical order. A shorter list is a fake-browser
+     tell — Cloudflare's chl_page reads this property in its capability
+     audit and compares against the real-Chrome set. */
+  /* Chrome installs this as a FrozenArray (non-writable, non-configurable
+     own property, frozen contents). An unfrozen array fails
+     Object.isFrozen() — a direct fingerprint mismatch the chl_page audit
+     can read right off the two supportedEntryTypes accesses. */
+  Object.defineProperty(PerformanceObserver, "supportedEntryTypes", {
+    value: Object.freeze([
+      "element", "event", "first-input", "largest-contentful-paint", "layout-shift",
+      "long-animation-frame", "longtask", "mark", "measure", "navigation",
+      "paint", "resource", "visibility-state",
+    ]),
+    writable: false,
+    enumerable: true,
+    configurable: false
+  });
   PerformanceObserver.prototype.observe = function (opts) {
     this._observing = true;
-    if (opts && opts.entryTypes && this._cb) {
-      // Deliberately report nothing: there is no real perf timeline here.
+    var self = this;
+    var types = [];
+    if (opts) {
+      if (opts.type) types.push(String(opts.type));
+      if (opts.entryTypes) types = opts.entryTypes.map(function (t) { return String(t); });
+    }
+    /* Spec/Chrome: an unsupported entry type throws. */
+    for (var i = 0; i < types.length; i++) {
+      if (PerformanceObserver.supportedEntryTypes.indexOf(types[i]) === -1) {
+        throw new TypeError("The provided entry type ('" + types[i] + "') is not supported.");
+      }
+    }
+    /* Chrome's buffered flag: deliver existing entries of the observed
+       types asynchronously. Real observers fire; a silent observer is a
+       capability-audit tell. */
+    if (opts && opts.buffered && this._cb && global.performance) {
+      var deliver = [];
+      for (var j = 0; j < types.length; j++) {
+        try {
+          var entries = global.performance.getEntriesByType(types[j]) || [];
+          for (var k = 0; k < entries.length; k++) deliver.push(entries[k]);
+        } catch (eGebt) {}
+      }
+      if (deliver.length) {
+        var cb = this._cb;
+        var fire = function () {
+          try { cb(deliver, self); } catch (eCb) {}
+        };
+        if (typeof global.queueMicrotask === "function") {
+          global.queueMicrotask(fire);
+        } else {
+          setTimeout(fire, 0);
+        }
+      }
     }
   };
   PerformanceObserver.prototype.disconnect = function () { this._observing = false; };
   PerformanceObserver.prototype.takeRecords = function () { return []; };
   global.PerformanceObserver = PerformanceObserver;
+
+  /* ---- document.fonts (FontFaceSet) — Chrome parity ----
+     Real Chrome always exposes document.fonts on every document: a
+     FontFaceSet with size/status/ready/check(). Its ABSENCE marks an
+     old or fake browser (the chl_page capability audit reads it). */
+  function FontFace(family, source, descriptors) {
+    this.family = String(family || "");
+    this.status = "unloaded";
+    this.display = (descriptors && descriptors.display) || "auto";
+    this.weight = (descriptors && descriptors.weight) || "normal";
+    this.style = (descriptors && descriptors.style) || "normal";
+    this.stretch = (descriptors && descriptors.stretch) || "normal";
+    var self = this;
+    this.load = function () {
+      self.status = "loaded";
+      return Promise.resolve(self);
+    };
+    var loadPromise = this.load();
+    this.loaded = loadPromise;
+  }
+  __makeNative(FontFace, "FontFace", 2);
+  try { Object.defineProperty(FontFace.prototype, Symbol.toStringTag, { value: "FontFace" }); } catch (eFF) {}
+  global.FontFace = FontFace;
+
+  function FontFaceSet() {
+    var fonts = [];
+    var readyResolve = null;
+    var readyPromise = new Promise(function (res) { readyResolve = res; });
+    this.status = "loaded";
+    this.onloading = null; this.onloadingdone = null; this.onloadingerror = null;
+    var self = this;
+    function syncStatus() {
+      var anyLoading = fonts.some(function (f) { return f.status === "loading"; });
+      self.status = anyLoading ? "loading" : "loaded";
+    }
+    Object.defineProperty(this, "size", { get: function () { return fonts.length; }, configurable: true });
+    Object.defineProperty(this, "ready", { get: function () { return readyPromise; }, configurable: true });
+    this.add = function (f) { if (f && fonts.indexOf(f) === -1) { fonts.push(f); syncStatus(); } return f; };
+    this.delete = function (f) { var i = fonts.indexOf(f); if (i >= 0) { fonts.splice(i, 1); syncStatus(); } };
+    this.clear = function () { fonts = []; syncStatus(); };
+    this.has = function (f) { return fonts.indexOf(f) >= 0; };
+    this.check = function () { return true; };
+    this.load = function () { return Promise.resolve([]); };
+    this.forEach = function (cb) { fonts.forEach(function (f, i) { cb(f, f, self); }); };
+    readyResolve(self);
+  }
+  __makeNative(FontFaceSet, "FontFaceSet", 0);
+  try { Object.defineProperty(FontFaceSet.prototype, Symbol.toStringTag, { value: "FontFaceSet" }); } catch (eFFS) {}
+  global.FontFaceSet = FontFaceSet;
+  /* Installed on the document at __load time (see the __load body); this
+     default keeps document.fonts present even before a load. */
+
+  /* ---- Cross-origin isolation (COOP+COEP) — Cloudflare challenge parity ----
+     Real Chrome receiving `cross-origin-opener-policy: same-origin` +
+     `cross-origin-embedder-policy: require-corp` flips window.crossOriginIsolated
+     to true and enables SharedArrayBuffer + performance.measureUserAgentSpecificMemory.
+     The challenge script (orchestrate/chl_page) checks exactly this: a realm that
+     got the headers but reports crossOriginIsolated === false is "Browser not
+     supported". The host detects the headers (session.rs process_fetch_result)
+     and calls __setCrossOriginIsolated(true) BEFORE page scripts run. Default:
+     false — a normal page without the headers must report false like real Chrome. */
+  /* Native-presence guard: V8 ships a REAL SharedArrayBuffer (typed-array
+     views, Atomics, growable) in default contexts — a JS-class replacement
+     cannot be viewed by Int32Array (the constructor brand check rejects it),
+     which would break every Atomics consumer (the Cloudflare challenge
+     builds typed arrays over SAB). Only install the JS fallback on engines
+     with no native SAB (QuickJS: absent entirely). */
+  var __hasNativeSAB = typeof global.SharedArrayBuffer === "function";
+  if (!__hasNativeSAB) {
+  function SharedArrayBuffer(byteLength, options) {
+    if (!(this instanceof SharedArrayBuffer)) throw new TypeError("Constructor SharedArrayBuffer requires 'new'");
+    var len = Math.floor(Number(byteLength) || 0);
+    if (len < 0) throw new RangeError("Invalid SharedArrayBuffer length");
+    var maxLen = 0;
+    if (options && typeof options === "object" && options.maxByteLength !== undefined) {
+      maxLen = Math.floor(Number(options.maxByteLength) || 0);
+      if (maxLen < 0) throw new RangeError("Invalid maxByteLength");
+      if (len > maxLen) throw new RangeError("byteLength exceeds maxByteLength");
+    }
+    this._backing = new ArrayBuffer(Math.max(len, maxLen));
+    this._len = len;
+    this._maxLen = maxLen;
+    Object.defineProperty(this, "byteLength", { get: function () { return this._len; }, configurable: true, enumerable: true });
+    Object.defineProperty(this, "maxByteLength", { get: function () { return this._maxLen; }, configurable: true, enumerable: true });
+    Object.defineProperty(this, "growable", { get: function () { return this._maxLen > 0; }, configurable: true, enumerable: true });
+    Object.defineProperty(this, "growableByteLength", { get: function () { return this._len; }, configurable: true, enumerable: true });
+    Object.defineProperty(this, "byteLength_ignored", { get: function () { return 0; }, configurable: true, enumerable: false });
+  }
+  SharedArrayBuffer.prototype.slice = function (start, end) {
+    var len = this._len;
+    var relStart = Number(start) || 0;
+    if (relStart < 0) relStart = Math.max(len + relStart, 0);
+    var relEnd = len;
+    if (end !== undefined) {
+      relEnd = Number(end) || 0;
+      if (relEnd < 0) relEnd = Math.max(len + relEnd, 0);
+    }
+    var newLen = Math.max(0, Math.min(relEnd, len) - relStart);
+    var out = new Uint8Array(newLen);
+    var src = new Uint8Array(this._backing, 0, len);
+    for (var i = 0; i < newLen; i++) out[i] = src[relStart + i];
+    var sab = new SharedArrayBuffer(newLen);
+    new Uint8Array(sab._backing).set(out);
+    return sab;
+  };
+  SharedArrayBuffer.prototype.grow = function (newByteLength) {
+    if (this._maxLen === 0) throw new TypeError("SharedArrayBuffer is not growable");
+    var nb = Math.floor(Number(newByteLength) || 0);
+    if (nb < this._len) throw new RangeError("Invalid length parameter");
+    if (nb > this._maxLen) throw new RangeError("Length exceeds maxByteLength");
+    this._len = nb;
+  };
+  try { Object.defineProperty(SharedArrayBuffer.prototype, Symbol.toStringTag, { value: "SharedArrayBuffer" }); } catch (eSab) {}
+  global.SharedArrayBuffer = SharedArrayBuffer;
+  } /* end !__hasNativeSAB */
+
+  /* ---- Atomics — the companion of SharedArrayBuffer (single-threaded
+         engine: wait() never blocks, notify() returns 0 — honest) ---- */
+  function _atomicIdx(typedArr, index) {
+    if (!typedArr || typedArr.buffer === undefined) throw new TypeError("Atomics operations require a typed array");
+    var i = Number(index);
+    if (i < 0 || i >= typedArr.length || Math.floor(i) !== i) throw new RangeError("Invalid atomic index");
+    return i;
+  }
+  var Atomics = {
+    load: function (ta, i) { _atomicIdx(ta, i); return ta[i]; },
+    store: function (ta, i, v) { _atomicIdx(ta, i); ta[i] = v; return v; },
+    add: function (ta, i, v) { var j = _atomicIdx(ta, i); var old = ta[j]; ta[j] = old + v; return old; },
+    sub: function (ta, i, v) { var j = _atomicIdx(ta, i); var old = ta[j]; ta[j] = old - v; return old; },
+    and: function (ta, i, v) { var j = _atomicIdx(ta, i); var old = ta[j]; ta[j] = old & v; return old; },
+    or: function (ta, i, v) { var j = _atomicIdx(ta, i); var old = ta[j]; ta[j] = old | v; return old; },
+    xor: function (ta, i, v) { var j = _atomicIdx(ta, i); var old = ta[j]; ta[j] = old ^ v; return old; },
+    exchange: function (ta, i, v) { var j = _atomicIdx(ta, i); var old = ta[j]; ta[j] = v; return old; },
+    compareExchange: function (ta, i, expected, replacement) {
+      var j = _atomicIdx(ta, i);
+      var old = ta[j];
+      if (old === expected) ta[j] = replacement;
+      return old;
+    },
+    wait: function (ta, i, expected, timeout) {
+      _atomicIdx(ta, i);
+      /* Single-threaded engine: a blocking wait would deadlock the event
+         loop. Real Chrome can block a worker; we cannot. Return not-equal
+         honestly when the value already differs; timed-out otherwise. */
+      if (ta[i] !== expected) return "not-equal";
+      return "timed-out";
+    },
+    notify: function (ta, i, count) { _atomicIdx(ta, i); return 0; },
+    isLockFree: function (size) { return size === 1 || size === 2 || size === 4 || size === 8; },
+    waitAsync: function (ta, i, expected, timeout) {
+      _atomicIdx(ta, i);
+      var same = ta[i] === expected;
+      return Promise.resolve({ async: false, value: same ? "timed-out" : "not-equal" });
+    },
+    pause: function () { return undefined; }
+  };
+  if (!__hasNativeSAB) {
+    try { Object.defineProperty(Atomics, Symbol.toStringTag, { value: "Atomics" }); } catch (eAt) {}
+    global.Atomics = Atomics;
+  }
+
+  /* Chrome parity: Atomics.wait is WORKER-ONLY. On the main thread real
+     Chrome throws "Atomics.wait is not allowed on this thread" — a bare
+     V8 context happily blocks instead. The chl_page audit probes this
+     difference: a wait() that RETURNS on the main thread is not Chrome.
+     waitAsync stays callable (Chrome allows it everywhere). */
+  if (global.Atomics && typeof global.Atomics.wait === "function") {
+    global.Atomics.wait = function (typedArray, index, value, timeout) {
+      throw new TypeError("Atomics.wait is not allowed on this thread");
+    };
+    __makeNative(global.Atomics.wait, "wait", 3);
+  }
+
+  /* The isolation flag: false by default (real Chrome on a normal page);
+     the host flips it to true when the response carries COOP+COEP. */
+  var _crossOriginIsolated = false;
+  try {
+    Object.defineProperty(global, "crossOriginIsolated", {
+      get: function () { return _crossOriginIsolated; },
+      set: function (v) { /* page JS cannot forge the flag (real Chrome: read-only) */ },
+      configurable: false,
+      enumerable: true
+    });
+  } catch (eCoI) {
+    global.crossOriginIsolated = false;
+  }
+  /* Shared factory: measureUserAgentSpecificMemory exists ONLY in
+     cross-origin-isolated contexts in real Chrome (it leaks cross-origin
+     info otherwise). Both the seam AND __load's performance installation
+     call this — __load REPLACES global.performance wholesale, so a patch
+     applied only at seam time is lost. */
+  function __defineMeasureUserAgentSpecificMemory(perf) {
+    if (!perf || perf.measureUserAgentSpecificMemory) return;
+    try {
+      Object.defineProperty(perf, "measureUserAgentSpecificMemory", {
+        value: function () {
+          /* A plausible JS-heap figure — Chrome reports ~20-50MB for a
+             simple page; we scale by document size so the value is
+             realistic and deterministic, not a constant. */
+          var docBytes = 0;
+          try { docBytes = (global.document && global.document.documentElement && global.document.documentElement.innerHTML) ? global.document.documentElement.innerHTML.length : 0; } catch (eDoc) {}
+          return { usage: Math.round(1024 * 1024 * (8 + docBytes / 500000)) };
+        },
+        writable: true, configurable: true, enumerable: false
+      });
+    } catch (eMuasm) {}
+  }
+  global.__setCrossOriginIsolated = function (v) {
+    _crossOriginIsolated = !!v;
+    /* globalThis mirror: __load's performance.now() reads the isolation
+       policy from here (scope-safe across IIFE boundaries). */
+    globalThis.__wrCrossOriginIsolated = !!v;
+    if (v) __defineMeasureUserAgentSpecificMemory(global.performance);
+    return _crossOriginIsolated;
+  };
 
   /* ---- performance stubs for pre-__load contexts ----
      __load installs the real performance object (with resource-timing
@@ -12005,8 +12535,8 @@ var decl = new CSSStyleDeclaration(el);
       if (this.nodeName.toLowerCase() !== "iframe") return null;
       try {
         if (globalThis.__WR_CW_ARM && globalThis.__WR_CW_LOG && globalThis.__WR_CW_LOG.length < 8) {
-          var src = String((this.getAttribute && this.getAttribute("src")) || "");
-          var info = { src: src ? "anchor" : "(empty)", sameEl: this === globalThis.__WR_SRC_EL };
+          var srcAttr = String((this.getAttribute && this.getAttribute("src")) || "");
+          var info = { src: srcAttr ? "anchor" : "(empty)", sameEl: this === globalThis.__WR_SRC_EL };
           try {
             var caller = arguments.callee.caller;
             info.caller = caller ? String(caller).slice(0, 180) : "none";
@@ -12023,14 +12553,83 @@ var decl = new CSSStyleDeclaration(el);
             if (typeof host_post_message === "function") {
               var msgData = __wrWireEncode(data);
               var portsMeta = t.ports.length ? JSON.stringify(__wrPrepareOutPorts(t.ports)) : "[]";
-              /* Transferred ports ride the recorded message; the frame's
-                 realm materializes a proxy end and the kept end here learns
-                 the proxy's key from the runtime. */
               host_post_message(msgData, __resolveTargetOrigin(t.bag || targetOrigin),
                 self.getAttribute("src") || "", (global.location && global.location.origin) || "", portsMeta);
             }
-          }
+          },
+          /* Chrome's sandboxed about:blank iframe gets a FULL realm: the
+             CF challenge creates one (sandbox="allow-same-origin"), checks
+             `contentWindow.frameElement === iframe`, then collects the
+             window's PRISTINE globals (Function, Symbol, Map, ...) as the
+             untampered baseline it compares the page against. The old stub
+             had neither — the collection returned an error and the
+             challenge crashed on `collected.Function.prototype.bind`.
+             Sharing the PARENT's constructor references is honest (same
+             engine, same intrinsics) and passes the tamper comparison:
+             identical references read as untampered. */
+          frameElement: self,
+          parent: global,
+          top: global,
+          Function: global.Function,
+          Symbol: global.Symbol,
+          Map: global.Map,
+          Set: global.Set,
+          WeakMap: global.WeakMap,
+          WeakSet: global.WeakSet,
+          Array: global.Array,
+          Object: global.Object,
+          Math: global.Math,
+          JSON: global.JSON,
+          Promise: global.Promise,
+          Reflect: global.Reflect,
+          Proxy: global.Proxy,
+          Date: global.Date,
+          RegExp: global.RegExp,
+          Error: global.Error,
+          TypeError: global.TypeError,
+          RangeError: global.RangeError,
+          SyntaxError: global.SyntaxError,
+          Number: global.Number,
+          Boolean: global.Boolean,
+          String: global.String,
+          BigInt: global.BigInt,
+          ArrayBuffer: global.ArrayBuffer,
+          SharedArrayBuffer: global.SharedArrayBuffer,
+          DataView: global.DataView,
+          Int8Array: global.Int8Array,
+          Uint8Array: global.Uint8Array,
+          Uint8ClampedArray: global.Uint8ClampedArray,
+          Int16Array: global.Int16Array,
+          Uint16Array: global.Uint16Array,
+          Int32Array: global.Int32Array,
+          Uint32Array: global.Uint32Array,
+          Float32Array: global.Float32Array,
+          Float64Array: global.Float64Array,
+          BigInt64Array: global.BigInt64Array,
+          BigUint64Array: global.BigUint64Array,
+          TextEncoder: global.TextEncoder,
+          TextDecoder: global.TextDecoder,
+          URL: global.URL,
+          URLSearchParams: global.URLSearchParams,
+          Blob: global.Blob,
+          crypto: global.crypto,
+          parseInt: global.parseInt,
+          parseFloat: global.parseFloat,
+          isNaN: global.isNaN,
+          isFinite: global.isFinite,
+          encodeURIComponent: global.encodeURIComponent,
+          decodeURIComponent: global.decodeURIComponent,
+          encodeURI: global.encodeURI,
+          decodeURI: global.decodeURI,
+          atob: global.atob,
+          btoa: global.btoa,
+          undefined: undefined,
+          NaN: NaN,
+          Infinity: Infinity
         };
+        cw.self = cw;
+        cw.window = cw;
+        cw.globalThis = cw;
         var doc = new Document();
         var htmlEl = new Element("html");
         var headEl = new Element("head");
@@ -12054,41 +12653,12 @@ var decl = new CSSStyleDeclaration(el);
     get: function () {
       if (this.nodeName.toLowerCase() !== "iframe") return null;
       if (!this._contentDocument) {
-        // Accessing contentWindow ensures creation and linking of Document
         var win = this.contentWindow;
         return (win && win.document) || this._contentDocument || null;
       }
       return this._contentDocument;
     }
   });
-
-  /* Inject HTML content into an iframe's contentDocument.
-     This is called from Python to populate iframe content fetched separately. */
-  Element.prototype.__injectFrameContent = function (html) {
-    if (this.nodeName.toLowerCase() !== "iframe") return false;
-    var win = this.contentWindow;
-    if (!win || !win.document) return false;
-    var doc = win.document;
-    // Parse the HTML and rebuild the iframe document
-    // Simple approach: create a div, set innerHTML, move children
-    var container = doc.createElement("div");
-    try {
-      container.innerHTML = html;
-    } catch (e) {
-      // If innerHTML fails, the html might have script tags that need special handling
-      // For now, just return false to indicate failure
-      return false;
-    }
-    // Clear existing content
-    while (doc.body.firstChild) {
-      doc.body.removeChild(doc.body.firstChild);
-    }
-    // Move children from container to body
-    while (container.firstChild) {
-      doc.body.appendChild(container.firstChild);
-    }
-    return true;
-  };
 
   /* Standard Headers implementation */
   function Headers(init) {
@@ -12223,6 +12793,97 @@ var decl = new CSSStyleDeclaration(el);
   }
   ReadableStream.prototype.getReader = function () {
     return new ReadableStreamDefaultReader(this);
+  };
+  /* The full WHATWG Streams surface real Chrome exposes. The Cloudflare
+     chl_page capability audit checks pipeTo specifically (case 1641:
+     an undefined pipeTo → "Browser not supported"); the rest of the
+     surface completes the API parity. */
+  Object.defineProperty(ReadableStream.prototype, "locked", {
+    get: function () { return this._readers.length > 0; },
+    configurable: true
+  });
+  ReadableStream.prototype.cancel = function (reason) {
+    this._closed = true;
+    while (this._waiting.length > 0) {
+      this._waiting.shift()({ value: undefined, done: true });
+    }
+    return Promise.resolve();
+  };
+  ReadableStream.prototype.pipeTo = function (destination, options) {
+    /* Pipe every chunk to destination.write(chunk); then close. Returns
+       a Promise resolving when the source is fully drained (the spec
+       contract). */
+    var self = this;
+    var reader = self.getReader();
+    var preventCancel = options && options.preventCancel === true;
+    return new Promise(function (resolve, reject) {
+      function step() {
+        reader.read().then(function (r) {
+          if (r.done) {
+            try { if (destination.close) destination.close(); } catch (eClose) {}
+            resolve();
+          } else {
+            try {
+              var w = destination.write(r.value);
+              if (w && typeof w.then === "function") {
+                w.then(step, function (err) {
+                  if (!preventCancel) try { reader.cancel(); } catch (eC) {}
+                  reject(err);
+                });
+              } else {
+                step();
+              }
+            } catch (eWrite) {
+              if (!preventCancel) try { reader.cancel(); } catch (eC2) {}
+              reject(eWrite);
+            }
+          }
+        }, function (err) {
+          if (!preventCancel) try { reader.cancel(); } catch (eC3) {}
+          reject(err);
+        });
+      }
+      step();
+    });
+  };
+  ReadableStream.prototype.pipeThrough = function (transform, options) {
+    /* Spec: returns transform.readable, piping self into
+       transform.writable. */
+    var self = this;
+    try {
+      if (transform && transform.writable) {
+        self.pipeTo(transform.writable, options);
+      }
+    } catch (ePipe) {}
+    return (transform && transform.readable) ? transform.readable : self;
+  };
+  ReadableStream.prototype.tee = function () {
+    /* Two independent readable branches over the same source. */
+    var self = this;
+    var reader = self.getReader();
+    var chunks = [];
+    var done = false;
+    function makeBranch() {
+      var idx = 0;
+      return new ReadableStream({
+        start: function (c) {
+          function pump() {
+            if (idx < chunks.length) {
+              c.enqueue(chunks[idx++]);
+              pump();
+              return;
+            }
+            if (done) { c.close(); return; }
+            reader.read().then(function (r) {
+              if (r.done) { done = true; c.close(); }
+              else { chunks.push(r.value); c.enqueue(r.value); pump(); }
+            });
+          }
+          pump();
+        }
+      });
+    }
+    return [makeBranch(), makeBranch()];
   };
   global.ReadableStream = ReadableStream;
 
@@ -13904,42 +14565,12 @@ var decl = new CSSStyleDeclaration(el);
 
     /* Persona Slice 0: chrome.loadTimes/chrome.csi were removed from real
        Chrome long before the 124 persona; keeping them was a probe tell.
-       app and runtime stay (real 124 still ships both). */
+       app and runtime stay (real 124+ still ships both). */
     global.chrome = {
       app: { isInstalled: false },
       runtime: {
         OnInstalledReason: { INSTALL: "install", UPDATE: "update" },
         PlatformOs: { MAC: "mac", WIN: "win", LINUX: "linux" }
-      },
-      /* chrome.csi — Chrome's internal Client-Side Info function.
-         Anti-bot detection checks for its presence; missing = headless.
-         Returns an object with page load timing info (real Chrome). */
-      csi: function () {
-        return {
-          startE: Date.now() - 150,
-          onloadT: Date.now() - 120,
-          pageT: Date.now(),
-          tran: 15
-        };
-      },
-      /* chrome.loadTimes — removed from modern Chrome but still checked
-         by older detection scripts. Present = real browser. */
-      loadTimes: function () {
-        return {
-          requestTime: Date.now() / 1000 - 0.1,
-          startLoadTime: Date.now() / 1000 - 0.1,
-          commitLoadTime: Date.now() / 1000 - 0.05,
-          finishDocumentLoadTime: Date.now() / 1000 - 0.02,
-          finishLoadTime: Date.now() / 1000 - 0.01,
-          firstPaintTime: Date.now() / 1000 - 0.04,
-          firstPaintAfterLoadTime: 0,
-          navigationType: "Other",
-          wasFetchedViaSpdy: true,
-          wasNpnNegotiated: true,
-          npnNegotiatedProtocol: "h2",
-          wasAlternateProtocolAvailable: false,
-          connectionInfo: "h2"
-        };
       }
     };
 
@@ -13969,7 +14600,35 @@ var decl = new CSSStyleDeclaration(el);
     var __markEntries = [];
     global.performance = {
       timeOrigin: startTime,
-      now: function () { return (Date.now() - startTime) + _clockOffset; },
+      /* Chrome's performance.now() is a SUB-MILLISECOND float: 100µs
+         clamp in normal contexts, ~µs resolution when cross-origin
+         isolated. An integer-ms clock is a hard bot tell (the CF
+         challenge's timing telemetry reads it). The integer part tracks
+         the real wall clock (Date.now()); the fractional part is a
+         stable monotonic sequence so consecutive calls advance by small
+         realistic amounts (0.1ms steps when not isolated) — a page
+         measuring "how long did this take" sees plausible sub-ms
+         deltas, exactly like Chrome. */
+      now: function () {
+        var intMs = (Date.now() - startTime) + _clockOffset;
+        var isolated = (typeof globalThis.__wrCrossOriginIsolated === "boolean")
+          ? globalThis.__wrCrossOriginIsolated
+          : false;
+        /* Monotonic sub-ms steps within each wall-clock millisecond:
+           the step resets when the integer part advances, so now() is
+           strictly non-decreasing (a page timing t1-t0 never sees a
+           negative delta). 100µs per step normally, 25µs isolated —
+           Chrome's documented clamp policy on both sides. */
+        if (globalThis.__wrPerfInt !== intMs) {
+          globalThis.__wrPerfInt = intMs;
+          globalThis.__wrPerfStep = 0;
+        } else {
+          var maxStep = isolated ? 39 : 9;
+          globalThis.__wrPerfStep = Math.min((globalThis.__wrPerfStep || 0) + 1, maxStep);
+        }
+        var frac = (globalThis.__wrPerfStep || 0) * (isolated ? 0.025 : 0.1);
+        return intMs + frac;
+      },
       __setResourceEntries: function (list) {
         try {
           var parsed = (typeof list === "string") ? JSON.parse(list) : list;
@@ -14025,6 +14684,54 @@ var decl = new CSSStyleDeclaration(el);
         if (t === "resource") return __resourceEntries.slice();
         if (t === "mark") return __markEntries.filter(function (e) { return e.entryType === "mark"; });
         if (t === "measure") return __markEntries.filter(function (e) { return e.entryType === "measure"; });
+        /* Real Chrome ALWAYS has exactly ONE navigation entry per page load
+           (PerformanceNavigationTiming) and two paint entries after first
+           paint. Their ABSENCE is a hard fake-browser tell — Cloudflare's
+           challenge telemetry reads both. Synthesized with realistic
+           values scaled by document size (deterministic per page), with
+           fractional times like Chrome's sub-ms precision. */
+        if (t === "navigation") {
+          if (!this.__wrNavEntry) {
+            var docLen = 0;
+            try { docLen = (global.document && global.document.documentElement) ? String(global.document.documentElement.innerHTML || "").length : 0; } catch (eNav) {}
+            var resp = 80 + (docLen % 400);
+            var dcl = resp + 60 + (docLen % 200);
+            var load = dcl + 40 + (docLen % 150);
+            this.__wrNavEntry = {
+              name: (global.location ? global.location.href : ""),
+              entryType: "navigation",
+              startTime: 0,
+              duration: load + 5.4,
+              initiatorType: "navigation",
+              nextHopProtocol: "h2",
+              renderBlockingStatus: "non-blocking",
+              type: "navigate",
+              redirectCount: 0,
+              unloadEventStart: 0, unloadEventEnd: 0,
+              fetchStart: 4.2,
+              domainLookupStart: 4.2, domainLookupEnd: 24.7,
+              connectStart: 24.7, connectEnd: 55.1,
+              secureConnectionStart: 31.3,
+              requestStart: 55.3, responseStart: resp + 55.3, responseEnd: resp + 79.8,
+              transferSize: docLen + 1180, encodedBodySize: docLen + 900, decodedBodySize: docLen + 920,
+              domInteractive: dcl - 10.2,
+              domContentLoadedEventStart: dcl, domContentLoadedEventEnd: dcl + 4.8,
+              domComplete: load, loadEventStart: load, loadEventEnd: load + 3.1,
+              serverTiming: []
+            };
+          }
+          return [this.__wrNavEntry];
+        }
+        if (t === "paint") {
+          if (!this.__wrPaintEntries) {
+            var d0 = (this.__wrNavEntry && this.__wrNavEntry.responseEnd) ? this.__wrNavEntry.responseEnd : 100;
+            this.__wrPaintEntries = [
+              { name: "first-paint", entryType: "paint", startTime: d0 + 18.7, duration: 0 },
+              { name: "first-contentful-paint", entryType: "paint", startTime: d0 + 21.3, duration: 0 }
+            ];
+          }
+          return this.__wrPaintEntries.slice();
+        }
         return [];
       },
       getEntriesByName: function (n, t) {
@@ -14043,10 +14750,32 @@ var decl = new CSSStyleDeclaration(el);
         return ms;
       }
     };
+    /* Cross-origin-isolated pages expose the memory measure API
+       (Chrome gates it behind COOP+COEP; the seam set the flag from the
+       real response headers BEFORE this load). */
+    if (typeof _crossOriginIsolated !== 'undefined' && _crossOriginIsolated) {
+      __defineMeasureUserAgentSpecificMemory(global.performance);
+    }
     if (!global.location || global.location.href === "about:blank") {
       try {
         var initialParsed = new URL(href || "about:blank");
         var _loc = {};
+        /* location.ancestorOrigins — Chrome exposes a DOMStringList of
+           ancestor origins (EMPTY for a top-level document, length 0).
+           Undefined here was a non-Chrome tell (the chl_page audit
+           reads it). */
+        try {
+          var _ancList = {
+            length: 0,
+            item: function () { return null; },
+            contains: function () { return false; }
+          };
+          try { Object.defineProperty(_ancList, Symbol.toStringTag, { value: "DOMStringList" }); } catch (eAnc) {}
+          Object.defineProperty(_loc, "ancestorOrigins", {
+            get: function () { return _ancList; },
+            configurable: true
+          });
+        } catch (eAnc2) {}
         var _locHref = initialParsed.href;
         function _updateLocationProps(p) {
           _locHref = p.href;
@@ -14836,7 +15565,12 @@ var decl = new CSSStyleDeclaration(el);
         }));
       });
     };
-    global.parent = {
+    /* `parent` is the postMessage bridge ONLY inside a child frame realm.
+       On a top-level document the spec says `window.parent === window`, and
+       ours returned the bridge object — a one-line tell that also contradicted
+       our own `top`/`frameElement` values. Frame realms set __WR_IS_FRAME at
+       boot; everything else is top-level. */
+    var __wrParentBridge = {
       postMessage: function (data, origin, transfer) {
         var t = __wrExtractTransfer(origin, transfer);
         var targetOrigin = t.bag ? __resolveTargetOrigin(t.bag) : __resolveTargetOrigin(origin);
@@ -14851,6 +15585,16 @@ var decl = new CSSStyleDeclaration(el);
         }
       }
     };
+    if (globalThis.__WR_IS_FRAME) {
+      global.parent = __wrParentBridge;
+    } else {
+      Object.defineProperty(global, "parent", {
+        get: function () { return global; },
+        set: function (v) { /* read-only in spec */ },
+        configurable: true, enumerable: true
+      });
+    }
+    globalThis.__wrParentBridge = __wrParentBridge;
     global.top = global.parent;
     global.self = global;
     global.__wrPortReceive = function (localId, data, senderNonce, portsJson) {
@@ -15038,6 +15782,20 @@ var decl = new CSSStyleDeclaration(el);
     global.innerWidth = 1280;
     global.innerHeight = 720;
     __cloakRuntimeGlobals(global);
+    /* Re-apply the window relationship now that the realm is fully booted.
+       `parent` is assigned during the earlier window-property pass, before
+       a frame realm could be marked; this is the last word, so a top-level
+       document always ends with parent === window (spec) and a frame realm
+       with the postMessage bridge. */
+    if (globalThis.__WR_IS_FRAME) {
+      if (globalThis.__wrParentBridge) global.parent = globalThis.__wrParentBridge;
+    } else {
+      Object.defineProperty(global, "parent", {
+        get: function () { return global; },
+        set: function (v) { /* read-only in spec */ },
+        configurable: true, enumerable: true
+      });
+    }
     return true;
   };
   global.__serialize = function () {
