@@ -547,7 +547,7 @@ async def _route_port_msgs(
         try:
             _, out = await run_scripts(
                 doc.html, doc.url, client, force=True,
-                messages=batch, ctx=fctx,
+                messages=batch, ctx=fctx, is_frame=True,
             )
             routed += len(batch)
             doc.js_info.setdefault("post_messages", []).extend(
@@ -638,7 +638,7 @@ async def frame_message_roundtrip(
                 try:
                     _, out = await run_scripts(
                         doc.html, doc.url, client, force=True,
-                        messages=inbox, ctx=fctx,
+                        messages=inbox, ctx=fctx, is_frame=True,
                     )
                     summary["frame_inbound"] += len(inbox)
                     # Ports transferred parent->frame: rewire the parent's kept
@@ -921,6 +921,7 @@ async def load_frames(
                         headers=frame_headers,
                         messages=frame_inbox,
                         storage_seed=frame_seed,
+                        is_frame=True,
                     )
                     document.js_info.update(frame_js)
                     # Ports transferred parent->frame at load: rewire the parent's

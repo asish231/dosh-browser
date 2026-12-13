@@ -104,8 +104,10 @@ async def _main():
     pnonce = pctx.eval("String(globalThis.__WR_CTX_KEY || '')")
     assert pnonce, "context nonce must be injected"
 
-    # 2. Frame realm.
-    _, frame_info = await run_scripts(FRAME_HTML, FRAME_URL, client, force=True)
+    # 2. Frame realm. is_frame=True: this realm IS a child frame, so
+    #    window.parent is the postMessage bridge (a top-level document has
+    #    parent === window per spec).
+    _, frame_info = await run_scripts(FRAME_HTML, FRAME_URL, client, force=True, is_frame=True)
     fctx = frame_info["ctx"]
     fnonce = fctx.eval("String(globalThis.__WR_CTX_KEY || '')")
     assert fnonce and fnonce != pnonce, "frames need their own realm nonce"

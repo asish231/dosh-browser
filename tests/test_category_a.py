@@ -236,7 +236,7 @@ class CategoryATests(unittest.TestCase):
         async def run_child():
             client = httpx.AsyncClient()
             inbox = [{"data": "payload_test", "origin": "https://parent.example.com"}]
-            out, info = await run_scripts(child_html, "https://child.example.com/", client, force=True, messages=inbox)
+            out, info = await run_scripts(child_html, "https://child.example.com/", client, force=True, messages=inbox, is_frame=True)
             self.assertIn("Received: payload_test", out)
             # Verify child posted message back to parent
             child_msgs = [m for m in info["post_messages"] if m.get("target") == "parent"]

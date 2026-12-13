@@ -539,6 +539,7 @@ async def run_scripts(
     history_length: int = 1,
     frames: list | None = None,
     frame_contexts: dict | None = None,
+    is_frame: bool = False,
 ) -> tuple[str, dict]:
     """Execute page scripts against mini-DOM. Returns (html, info).
     
@@ -1350,6 +1351,10 @@ async def run_scripts(
         ctx.eval(f"globalThis.__WR_UA = {json.dumps(ua)};")
         ctx.eval("globalThis.__WR_MODS = {};")
         ctx.eval(f"globalThis.__WR_DEVICE = {json.dumps(_device_block())};")
+        # Child-frame realms get the parent bridge; top-level documents get
+        # parent === window (spec). Set before __load so the
+        # window-relationship pass sees it.
+        ctx.eval("globalThis.__WR_IS_FRAME = " + ("true" if is_frame else "false") + ";")
         # One nonce per JavaScript context. Cross-realm MessagePort transfers
         # address endpoints as "<nonce>:<localId>"; the port tables are
         # realm-local, so the nonce qualifies them globally.

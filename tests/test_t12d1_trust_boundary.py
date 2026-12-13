@@ -219,11 +219,16 @@ def test_anti_fingerprint_surface_is_small():
     assert bad == ""
     # The host seam is disclosed and bounded (70 at the time of the freeze;
     # ceiling with headroom so read-only additions don't trip the tripwire).
+    # Raised 90 -> 100 (2026-12-13) for the Cloudflare challenge lane: the
+    # runtime-frame drain added __wrPendingFrames / __wrHydrateFrame and the
+    # injected-script drain added __wrFireScriptLoad. All three are
+    # host-invoked only (the host calls them; page JS gets no new action
+    # surface) and none of them mints a trusted event.
     n = ctx.eval(
         "Object.getOwnPropertyNames(globalThis).filter(function (k) {"
         "  return k.indexOf('__') === 0;}).length"
     )
-    assert n < 90, f"__-global surface grew to {n} — audit the host seam"
+    assert n < 100, f"__-global surface grew to {n} — audit the host seam"
 
 
 # ----------------------------------------------------------------- item 10

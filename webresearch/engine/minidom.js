@@ -8067,6 +8067,10 @@ var decl = new CSSStyleDeclaration(el);
   /* The isolation flag: false by default (real Chrome on a normal page);
      the host flips it to true when the response carries COOP+COEP. */
   var _crossOriginIsolated = false;
+  /* The postMessage bridge for child-frame realms. Module scope: `parent`
+     must be re-applied at the end of __load, and publishing this on
+     globalThis would widen the disclosed host-seam surface for no reader. */
+  var __wrParentBridgeRef = null;
   try {
     Object.defineProperty(global, "crossOriginIsolated", {
       get: function () { return _crossOriginIsolated; },
@@ -15594,7 +15598,10 @@ var decl = new CSSStyleDeclaration(el);
         configurable: true, enumerable: true
       });
     }
-    globalThis.__wrParentBridge = __wrParentBridge;
+    /* Module-scope, NOT a global: the bridge is re-applied at the end of
+       __load, and publishing it on globalThis would widen the disclosed
+       host-seam surface for no reader. */
+    __wrParentBridgeRef = __wrParentBridge;
     global.top = global.parent;
     global.self = global;
     global.__wrPortReceive = function (localId, data, senderNonce, portsJson) {
@@ -15788,7 +15795,7 @@ var decl = new CSSStyleDeclaration(el);
        document always ends with parent === window (spec) and a frame realm
        with the postMessage bridge. */
     if (globalThis.__WR_IS_FRAME) {
-      if (globalThis.__wrParentBridge) global.parent = globalThis.__wrParentBridge;
+      if (__wrParentBridgeRef) global.parent = __wrParentBridgeRef;
     } else {
       Object.defineProperty(global, "parent", {
         get: function () { return global; },
