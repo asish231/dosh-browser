@@ -393,12 +393,50 @@
     } catch (e) { return ""; }
   }
 
+  /* Shadow-tree iframe collector: a real browser loads iframes inside
+     shadow trees (open OR closed) exactly like light-DOM ones. The CF
+     turnstile widget appends its challenge iframe into a CLOSED shadow
+     root — querySelectorAll never traverses shadow trees (spec), so the
+     light-DOM query below starved the frame lane and the widget waited
+     for a load that never came. This is HOST-side engine code: walking
+     the internal _shadow slots is the loader's own business, invisible
+     to page scripts. */
+  function __wrCollectIframesDeep(node, out, depth) {
+    if (!node || depth > 6) return out;
+    var kids = node.children ? node.children : [];
+    for (var i = 0; i < kids.length; i++) {
+      var el = kids[i];
+      if (String(el.nodeName).toLowerCase() === "iframe") out.push(el);
+      __wrCollectIframesDeep(el, out, depth + 1);
+      if (el._shadow && el._shadow.children) {
+        __wrCollectIframesDeep(el._shadow, out, depth + 1);
+      }
+    }
+    return out;
+  }
+  function __wrAllIframes() {
+    var doc = global.document;
+    var out = [];
+    if (doc && doc.body) __wrCollectIframesDeep(doc.body, out, 0);
+    // Frames outside body (rare, e.g. appended to documentElement)
+    if (doc && doc.documentElement && doc.documentElement !== doc.body) {
+      var dk = doc.documentElement.children || [];
+      for (var j = 0; j < dk.length; j++) {
+        if (dk[j] !== doc.body) {
+          __wrCollectIframesDeep(dk[j], out, 0);
+          if (dk[j]._shadow && dk[j]._shadow.children) __wrCollectIframesDeep(dk[j]._shadow, out, 0);
+        }
+      }
+    }
+    return out;
+  }
+
   global.__wrPendingFrames = function () {
     var doc = global.document;
     if (!doc || !doc.querySelectorAll) return "[]";
     var seen = globalThis.__WR_FRAME_SEEN = globalThis.__WR_FRAME_SEEN || {};
     var out = [];
-    var frames = doc.querySelectorAll("iframe");
+    var frames = __wrAllIframes();
     for (var i = 0; i < frames.length; i++) {
       var src = __wrFrameSrc(frames[i]);
       if (!src || src.indexOf("about:") === 0 || src.indexOf("javascript:") === 0) continue;
@@ -420,7 +458,7 @@
     var doc = global.document;
     if (!doc || !doc.querySelectorAll) return false;
     var want = String(srcAttr || "");
-    var frames = doc.querySelectorAll("iframe");
+    var frames = __wrAllIframes();
     var el = null;
     for (var i = 0; i < frames.length; i++) {
       var s = __wrFrameSrc(frames[i]);
@@ -557,10 +595,8 @@
      Both the onload property and addEventListener('load') handlers run,
      each exactly once, like a real browser. */
   global.__wrFireFrameLoad = function (srcAttr) {
-    var doc = global.document;
-    if (!doc || !doc.querySelectorAll) return false;
-    var frames = doc.querySelectorAll("iframe");
     var want = String(srcAttr || "");
+    var frames = __wrAllIframes();
     var el = null;
     for (var i = 0; i < frames.length; i++) {
       var s = (frames[i].getAttribute && frames[i].getAttribute("src")) || "";
@@ -5041,7 +5077,12 @@ var pos = (st.position || "").toLowerCase();
       var dotCls = __splitClassTokens(tok.slice(1)).map(__cssUnescapeIdent);
       return __classTokensMatch(dotCls, el.className);
     }
-    var m = tok.match(/^([a-z0-9-]+)?(?:#([a-zA-Z0-9_\\.-]+))?((?:\.(?:\\.|[a-zA-Z0-9_-])+)*)(?:\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\]]*)["']?)?\])?$/i);
+    /* Attribute selectors with the FULL CSS operator set: =, ^=, $=,
+       *=, ~=, |=. The old pattern matched only =, so [id^=cf-chl-widget]
+       fell through to the tag-name fallback and matched NOTHING —
+       turnstile's own widget queries use ^= exactly (cf-chl-widget-<id>).
+       m[4]=attr, m[5]=operator, m[6]=value. */
+    var m = tok.match(/^([a-z0-9-]+)?(?:#([a-zA-Z0-9_\\.-]+))?((?:\.(?:\\.|[a-zA-Z0-9_-])+)*)(?:\[([a-zA-Z0-9_-]+)(?:([\^$*~|]?)=["']?([^"'\]]*)["']?)?\])?$/i);
     if (!m) return el.nodeName === tok.toLowerCase();
     if (m[1] && el.nodeName !== m[1].toLowerCase()) return false;
     if (m[2]) {
@@ -5054,7 +5095,17 @@ var pos = (st.position || "").toLowerCase();
     }
     if (m[4]) {
       if (!el.hasAttribute(m[4])) return false;
-      if (m[5] != null && el.getAttribute(m[4]) !== m[5]) return false;
+      var aOp = m[5] || "";
+      var aWant = m[6];
+      if (aWant != null) {
+        var aHave = String(el.getAttribute(m[4]));
+        if (aOp === "") { if (aHave !== aWant) return false; }
+        else if (aOp === "^") { if (!aWant || aHave.indexOf(aWant) !== 0) return false; }
+        else if (aOp === "$") { if (!aWant || aHave.slice(-aWant.length) !== aWant) return false; }
+        else if (aOp === "*") { if (aHave.indexOf(aWant) < 0) return false; }
+        else if (aOp === "~") { if (__splitClassTokens(aHave).indexOf(aWant) < 0) return false; }
+        else if (aOp === "|") { if (aHave !== aWant && aHave.indexOf(aWant + "-") !== 0) return false; }
+      }
     }
     return true;
   }
@@ -12641,7 +12692,53 @@ var decl = new CSSStyleDeclaration(el);
         cw.self = cw;
         cw.window = cw;
         cw.globalThis = cw;
+        /* The full EXECUTION surface a real about:blank same-origin iframe
+           carries. The CF challenge's VM program runs its interactive
+           stage INSIDE this realm: it needs eval (to install the per-load
+           decryptor factory), the timer family (its stage scheduling),
+           document.write (code injection into the frame), and the rAF/idle
+           lanes. The old stub had none of these — the VM's eval threw a
+           silent TypeError, the fo telemetry POST never fired, and the
+           challenge parked on "Performing security verification" forever.
+           Same-engine references (the timer queue is shared, the same
+           origin's contract) — exactly what a real same-origin about:blank
+           child realm exposes. */
+        cw.eval = global.eval;
+        cw.setTimeout = global.setTimeout;
+        cw.clearTimeout = global.clearTimeout;
+        cw.setInterval = global.setInterval;
+        cw.clearInterval = global.clearInterval;
+        cw.requestAnimationFrame = global.requestAnimationFrame;
+        cw.cancelAnimationFrame = global.cancelAnimationFrame;
+        cw.requestIdleCallback = global.requestIdleCallback;
+        cw.queueMicrotask = global.queueMicrotask;
+        cw.addEventListener = global.addEventListener;
+        cw.removeEventListener = global.removeEventListener;
+        cw.dispatchEvent = global.dispatchEvent;
+        cw.getComputedStyle = global.getComputedStyle;
+        cw.matchMedia = global.matchMedia;
+        cw.performance = global.performance;
+        cw.console = global.console;
+        cw.navigator = global.navigator;
+        cw.location = { href: "about:blank", origin: "null", protocol: "about:", host: "", hostname: "", port: "", pathname: "blank", search: "", hash: "", toString: function () { return "about:blank"; } };
         var doc = new Document();
+        doc.write = function (markup) {
+          /* Minimal same-origin document.write: parse and append to body. */
+          try {
+            var parsed = global.DOMParser ? new DOMParser().parseFromString(String(markup || ""), "text/html") : null;
+            if (parsed && parsed.body) {
+              var kids = parsed.body.childNodes ? Array.prototype.slice.call(parsed.body.childNodes) : [];
+              for (var wi = 0; wi < kids.length; wi++) doc.body.appendChild(kids[wi]);
+            } else {
+              var d = global.document.createElement("div");
+              d.innerHTML = String(markup || "");
+              var dk = d.childNodes ? Array.prototype.slice.call(d.childNodes) : [];
+              for (var wj = 0; wj < dk.length; wj++) doc.body.appendChild(dk[wj]);
+            }
+          } catch (eWrite) {}
+          return undefined;
+        };
+        doc.writeln = function (markup) { doc.write(String(markup == null ? "" : markup) + "\n"); };
         var htmlEl = new Element("html");
         var headEl = new Element("head");
         var bodyEl = new Element("body");
