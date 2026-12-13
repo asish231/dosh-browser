@@ -4645,6 +4645,12 @@ var pos = (st.position || "").toLowerCase();
     return true;
   };
   Document.prototype.createElement = function (tag, options) {
+    /* TEMPORARY diagnostic: the CF VM stage's exit path creates a SECOND
+       iframe; this log pins whether the VM ran. */
+    try {
+      globalThis.__wrCeLog = globalThis.__wrCeLog || [];
+      if (globalThis.__wrCeLog.length < 200) globalThis.__wrCeLog.push(String(tag));
+    } catch (eCeLog) {}
     var tagLower = String(tag).toLowerCase();
     var isOption = options && options.is ? String(options.is).toLowerCase() : null;
     var ctor = customRegistry[tagLower] || (isOption ? customRegistry[isOption] : null);
@@ -5253,14 +5259,21 @@ var pos = (st.position || "").toLowerCase();
   global.setTimeout = function (fn, ms) {
     var id = __timerSeq++;
     var delay = Number(ms) || 0;
-    timers.push({ id: id, fn: fn, ms: delay, due: __timerNow + delay });
+    /* HTML spec: setTimeout(fn, delay, ...args) passes the trailing
+       arguments to the callback on fire. The old 2-param signature
+       silently DROPPED them — the CF challenge hands its fo-POST URL to
+       the yO callback as a timer arg (setTimeout(yO, 0, Vjb[1], ikb)),
+       so every stage-machine continuation received `undefined`. */
+    var tArgs = arguments.length > 2 ? Array.prototype.slice.call(arguments, 2) : null;
+    timers.push({ id: id, fn: fn, ms: delay, due: __timerNow + delay, args: tArgs });
     return id;
   };
   global.clearTimeout = function (id) { __timerDrop(id); };
   global.setInterval = function (fn, ms) {
     var id = __timerSeq++;
     var delay = Number(ms) || 0;
-    timers.push({ id: id, fn: fn, ms: delay, due: __timerNow + delay, repeat: true });
+    var iArgs = arguments.length > 2 ? Array.prototype.slice.call(arguments, 2) : null;
+    timers.push({ id: id, fn: fn, ms: delay, due: __timerNow + delay, repeat: true, args: iArgs });
     return id;
   };
   global.clearInterval = function (id) { __timerDrop(id); };
@@ -5353,7 +5366,10 @@ var pos = (st.position || "").toLowerCase();
         timers.push(t);
         return;
       }
-      try { t.fn(); } catch (e) {}
+      try {
+        if (t.args) { t.fn.apply(null, t.args); }
+        else { t.fn(); }
+      } catch (e) {}
       if (t.repeat && !__timerDead[t.id] && timers.length < 2000) {
         t.due = __timerNow + t.ms;
         timers.push(t);
@@ -12618,6 +12634,31 @@ var decl = new CSSStyleDeclaration(el);
               host_post_message(msgData, __resolveTargetOrigin(t.bag || targetOrigin),
                 self.getAttribute("src") || "", (global.location && global.location.origin) || "", portsMeta);
             }
+            /* Chromium parity (LocalDOMWindow::postMessage): calling
+               postMessage ON the iframe's window targets THAT window —
+               the message event must dispatch on the iframe realm's OWN
+               registry, asynchronously (the spec's task-queue step). The
+               old code only fed the host frame lane, which has no
+               registered realm for runtime-created iframes — the CF VM
+               program's parent->iframe handshake never completed and the
+               interactive stage spin-waited forever. */
+            var senderOrigin = (global.location && global.location.origin) || "";
+            var tOrig = String(targetOrigin || "*");
+            if (tOrig !== "*" && tOrig !== "/" && tOrig !== "null"
+                && tOrig !== "about:blank" && tOrig !== senderOrigin) {
+              return; /* spec: origin mismatch — the event does not fire */
+            }
+            Promise.resolve().then(function () {
+              try {
+                var ev = new global.MessageEvent("message", {
+                  data: data,
+                  origin: senderOrigin,
+                  source: global,
+                  isTrusted: true
+                });
+                cw.dispatchEvent(ev);
+              } catch (eMsg) {}
+            });
           },
           /* Chrome's sandboxed about:blank iframe gets a FULL realm: the
              CF challenge creates one (sandbox="allow-same-origin"), checks
@@ -12712,9 +12753,27 @@ var decl = new CSSStyleDeclaration(el);
         cw.cancelAnimationFrame = global.cancelAnimationFrame;
         cw.requestIdleCallback = global.requestIdleCallback;
         cw.queueMicrotask = global.queueMicrotask;
-        cw.addEventListener = global.addEventListener;
-        cw.removeEventListener = global.removeEventListener;
-        cw.dispatchEvent = global.dispatchEvent;
+        /* The iframe realm's OWN event registry (Chromium: each frame's
+           LocalDOMWindow has its own listener map). Wiring the parent's
+           addEventListener here made iframe-scoped message listeners land
+           in the parent registry — the CF VM handshake's in-frame listener
+           never saw its messages. */
+        var __frameListeners = {};
+        cw.addEventListener = function (type, fn) {
+          (__frameListeners[String(type)] = __frameListeners[String(type)] || []).push(fn);
+        };
+        cw.removeEventListener = function (type, fn) {
+          var arr = __frameListeners[String(type)] || [];
+          var ix = arr.indexOf(fn);
+          if (ix >= 0) arr.splice(ix, 1);
+        };
+        cw.dispatchEvent = function (ev) {
+          var arr = (__frameListeners[ev && ev.type] || []).slice();
+          for (var di = 0; di < arr.length; di++) {
+            try { arr[di](ev); } catch (eDisp) {}
+          }
+          return true;
+        };
         cw.getComputedStyle = global.getComputedStyle;
         cw.matchMedia = global.matchMedia;
         cw.performance = global.performance;
@@ -12752,6 +12811,26 @@ var decl = new CSSStyleDeclaration(el);
         cw.document = doc;
         self._contentDocument = doc;
         this._contentWindow = cw;
+        /* about:blank load semantics: a real browser fires `load` on the
+           iframe element once its initial blank document is ready. A
+           src-less iframe never enters the fetch/hydrate lane (no src to
+           fetch), so its load never fired here — challenge stage machines
+           waiting on the frame's load event parked forever. Fires once,
+           asynchronously (the spec queues it), with the same trusted
+           event the hydrate lane uses. */
+        var __blankSrc = String(self.getAttribute && self.getAttribute("src") || "");
+        if (!__blankSrc || __blankSrc === "about:blank") {
+          if (!self.__wrBlankLoadFired) {
+            self.__wrBlankLoadFired = true;
+            Promise.resolve().then(function () {
+              try {
+                var evLoad = new global.Event("load", { isTrusted: true, __trusted: __HOST_TOKEN });
+                evLoad.target = self;
+                self.dispatchEvent(evLoad);
+              } catch (eLoad) {}
+            });
+          }
+        }
       }
       return this._contentWindow;
     }
@@ -13768,6 +13847,15 @@ var decl = new CSSStyleDeclaration(el);
   XMLHttpRequest.LOADING = 3;
   XMLHttpRequest.DONE = 4;
   XMLHttpRequest.prototype.open = function (method, url) {
+    /* Engine-level network lane log (host-side debug): every XHR the page
+       opens, in order. The CF fo POST's absence vs presence is the final
+       gate of the challenge flow. */
+    try {
+      globalThis.__wrXhrLog = globalThis.__wrXhrLog || [];
+      if (globalThis.__wrXhrLog.length < 100) {
+        globalThis.__wrXhrLog.push(String(method) + " " + String(url).slice(0, 130));
+      }
+    } catch (eXhrLog) {}
     this._method = String(method || "GET");
     this._url = String(url || "");
     this._headers = {};

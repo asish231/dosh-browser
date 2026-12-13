@@ -1637,6 +1637,15 @@ impl Runtime {
                                 src_json = src_json,
                             ));
                             let eval_res = self.engine.eval(&fetched_code);
+                            // TEMPORARY diagnostic (see run_scripts): key-count
+                            // trace for _cf_chl_opt after each injected script.
+                            if eval_res.is_ok() {
+                                let lbl: String = final_url.chars().take(44).collect();
+                                let _ = self.engine.eval(&format!(
+                                    "(function(){{ try {{ globalThis.__wrOptLog = globalThis.__wrOptLog || []; var o = globalThis._cf_chl_opt; globalThis.__wrOptLog.push('D:{}' + ':' + (typeof o !== 'undefined' && o ? String(Object.keys(o).length) : 'no-obj') + ':' + (o && o.cRay ? 'ray-ok' : (o ? 'no-ray' : '-'))); }} catch (e) {{}} }})(); true",
+                                    lbl
+                                ));
+                            }
                             if let Err(e) = &eval_res {
                                 let msg = e.to_string();
                                 let js = format!(
@@ -1789,6 +1798,18 @@ impl Runtime {
                     if is_module {
                         mod_count += 1;
                     }
+                    // TEMPORARY diagnostic: the CF challenge's _cf_chl_opt
+                    // loses ~20 keys between script phases — this logs the
+                    // key count after every executed script to find the drop.
+                    let script_label: String = if script_url.is_empty() {
+                        "inline".to_string()
+                    } else {
+                        script_url.chars().take(44).collect()
+                    };
+                    let _ = self.engine.eval(&format!(
+                        "(function(){{ try {{ globalThis.__wrOptLog = globalThis.__wrOptLog || []; var o = globalThis._cf_chl_opt; globalThis.__wrOptLog.push('{}' + ':' + (typeof o !== 'undefined' && o ? String(Object.keys(o).length) : 'no-obj') + ':' + (o && o.cRay ? 'ray-ok' : (o ? 'no-ray' : '-'))); }} catch (e) {{}} }})(); true",
+                        script_label
+                    ));
                     // Charge the eval's wall time to the ledger (executed work)
                     if let Ok(h) = self.seam.0.nav_ledger.lock() {
                         h.charge(
