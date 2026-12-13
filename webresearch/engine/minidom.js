@@ -5505,6 +5505,13 @@ var pos = (st.position || "").toLowerCase();
       }
     };
     this._replace = function (query) { this._p = __spParse(query); this._dirty = false; };
+    /* URLSearchParams is ITERABLE per spec: `for (const [k,v] of params)`
+       and spread both work. Only entries() carried a Symbol.iterator, so
+       iterating the params object itself threw "p is not iterable" — which
+       silently killed Cloudflare Turnstile's api.js init (it iterates
+       B.params to validate the query string BEFORE scheduling its onload
+       callback, so the whole challenge never started). */
+    this[Symbol.iterator] = function () { return this.entries(); };
     this.toString = function () {
       var out = [];
       for (var k in this._p) {
@@ -13953,6 +13960,14 @@ var decl = new CSSStyleDeclaration(el);
       hardwareConcurrency: 8,
       deviceMemory: 8,
       maxTouchPoints: 0,
+      /* Real Chrome navigator properties that probes read directly. Each has
+         a truthful value for this engine: there is a built-in PDF viewer
+         (the plugin list declares one), the user has expressed no tracking
+         preference, and GPC is off. Leaving them undefined is a zero-support
+         axis no real Chrome population exhibits. */
+      pdfViewerEnabled: true,
+      doNotTrack: null,
+      globalPrivacyControl: false,
       cookieEnabled: true,
       onLine: true,
       xr: undefined,
@@ -14754,6 +14769,18 @@ var decl = new CSSStyleDeclaration(el);
         return ms;
       }
     };
+    /* performance.memory — real Chrome ships it (deprecated but present),
+       and Cloudflare's challenge probes it. The host publishes the engine's
+       ACTUAL heap envelope as __WR_HEAP at boot; without that figure we
+       leave the property absent rather than invent one. */
+    if (globalThis.__WR_HEAP) {
+      try {
+        Object.defineProperty(global.performance, "memory", {
+          get: function () { return globalThis.__WR_HEAP; },
+          configurable: true, enumerable: true
+        });
+      } catch (eMem) {}
+    }
     /* Cross-origin-isolated pages expose the memory measure API
        (Chrome gates it behind COOP+COEP; the seam set the flag from the
        real response headers BEFORE this load). */

@@ -96,6 +96,13 @@ pub struct ScriptTag {
     pub r#type: String,
     pub integrity: String,
     pub defer: bool,
+    /// `async` is NOT the same as `defer`: a deferred script keeps document
+    /// order, an async script runs as soon as it arrives and may execute
+    /// BEFORE later inline scripts. Folding the two together ran Cloudflare's
+    /// async Turnstile api.js ahead of the inline script that defines its
+    /// `?onload=` callback, so api.js's first callback lookup failed and the
+    /// challenge never started.
+    pub r#async: bool,
     pub nonce: String,
 }
 
@@ -111,6 +118,7 @@ pub fn extract_scripts(html: &str) -> Vec<ScriptTag> {
             let mut integrity = String::new();
             let mut nonce = String::new();
             let mut defer = false;
+            let mut is_async = false;
 
             if let Some(data) = elem.as_element() {
                 let attrs = data.attributes.borrow();
@@ -126,8 +134,11 @@ pub fn extract_scripts(html: &str) -> Vec<ScriptTag> {
                 if let Some(n) = attrs.get("nonce") {
                     nonce = n.to_string();
                 }
-                if attrs.contains("defer") || attrs.contains("async") {
+                if attrs.contains("defer") {
                     defer = true;
+                }
+                if attrs.contains("async") {
+                    is_async = true;
                 }
             }
 
@@ -144,6 +155,7 @@ pub fn extract_scripts(html: &str) -> Vec<ScriptTag> {
                 r#type,
                 integrity,
                 defer,
+                r#async: is_async,
                 nonce,
             });
         }

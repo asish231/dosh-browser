@@ -947,6 +947,27 @@ impl Runtime {
         engine.eval("globalThis.__WR_HISTORY_LENGTH = 1; true")?;
         engine.eval("globalThis.__WR_HOST_LOG_TAKES_LEVEL = true; true")?;
 
+        // performance.memory — real Chrome exposes it (deprecated but present)
+        // and Cloudflare's challenge probes it. Report the engine's ACTUAL
+        // heap envelope, never a fabricated figure: jsHeapSizeLimit is the
+        // granted limit, totalJSHeapSize the live heap, usedJSHeapSize the
+        // live heap too (V8 does not split committed/used at this seam, so
+        // the honest answer is the same number for both rather than a guess).
+        if let Ok(rep) = engine.get_heap_report() {
+            let limit = if rep.granted_bytes > 0 {
+                rep.granted_bytes
+            } else if rep.requested_limit_bytes > 0 {
+                rep.requested_limit_bytes
+            } else {
+                rep.total_heap_bytes.max(rep.used_heap_bytes)
+            };
+            let used = rep.used_heap_bytes.max(1);
+            let total = rep.total_heap_bytes.max(used);
+            let _ = engine.eval(&format!(
+                "globalThis.__WR_HEAP = {{ jsHeapSizeLimit: {limit}, totalJSHeapSize: {total}, usedJSHeapSize: {used} }}; true"
+            ));
+        }
+
         let ua = crate::persona::PERSONA_UA;
         engine.eval(&format!("globalThis.__WR_UA = {}; true", json!(ua)))?;
         // Coherence: the host's REAL local timezone (see local_time_zone).
@@ -1660,13 +1681,26 @@ impl Runtime {
         let scripts = tree::extract_scripts(html);
         let mut classic = Vec::new();
         let mut deferred = Vec::new();
+        let mut async_scripts = Vec::new();
 
         for s in scripts {
             let st = s.r#type.to_lowercase();
             if st.contains("ld+json") || st.contains("json") || st.contains("importmap") {
                 continue;
             }
-            if s.defer || st == "module" {
+            // Execution order per HTML spec: classic inline/blocking scripts
+            // run in document order first; `defer` and module scripts run
+            // after parsing in document order; `async` scripts run as soon as
+            // they arrive, which in a static parse means AFTER the parsing
+            // pass — never ahead of the inline scripts that follow them.
+            //
+            // Cloudflare's challenge depends on this: its async Turnstile
+            // api.js reads `?onload=<name>` and looks the callback up on
+            // window. Running it before the inline script that defines that
+            // callback made the lookup fail, so the challenge never started.
+            if s.r#async && !s.defer {
+                async_scripts.push(s);
+            } else if s.defer || st == "module" {
                 deferred.push(s);
             } else {
                 classic.push(s);
@@ -1677,7 +1711,11 @@ impl Runtime {
         let mut ran_count = 0;
         let mut mod_count = 0;
         let mut skipped_by_budget = 0u64;
-        for s in classic.into_iter().chain(deferred.into_iter()) {
+        for s in classic
+            .into_iter()
+            .chain(deferred.into_iter())
+            .chain(async_scripts.into_iter())
+        {
             if ran_count >= MAX_SCRIPTS {
                 break;
             }
