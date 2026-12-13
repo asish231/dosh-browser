@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "dosh": {
+      "command": "/Users/asishsharma/dosh-browser/target/release/dosh",
+      "args": ["mcp"],
+      "env": {
+        "WR_TLS": "parity",
+        "WR_FETCH_EXTERNAL_SCRIPTS": "1"
+      }
+    }
+  }
+}

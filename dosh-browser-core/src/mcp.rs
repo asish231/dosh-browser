@@ -393,6 +393,124 @@ pub fn get_tools_list() -> Value {
                     "goal": { "type": "string", "description": "What to collect or investigate, e.g. 'collect all tokens for this chat API'" }
                 }
             }
+        },
+        {
+            "name": "browser_video",
+            "description": "Download a video from a legitimate platform (direct media URL, HLS/DASH manifest, or platform page). Streams through the session transport (cookies honored), hashes the output (sha256), refuses DRM subscription services and known piracy mirrors. Absent yt-dlp is reported as a missing capability, never faked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Video URL: direct media file, HLS/DASH manifest, or platform page URL" },
+                    "dest_dir": { "type": "string", "description": "Absolute destination directory for the download" },
+                    "format": { "type": "string", "description": "Preferred format (e.g. mp4)" },
+                    "max_bytes": { "type": "integer", "description": "Optional byte cap for the download" },
+                    "timeout": { "type": "integer", "description": "Optional timeout in seconds" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "browser_video_stream",
+            "description": "Parse an HLS/DASH video manifest: lists variants, resolutions, and segments; optionally downloads segments (byte-exact MPEG-TS, sha256-hashed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "The HLS (.m3u8) or DASH (.mpd) manifest URL" },
+                    "download": { "type": "boolean", "description": "Download the segments (default false)" },
+                    "max_segments": { "type": "integer", "description": "Cap on segments to download" },
+                    "dest_dir": { "type": "string", "description": "Absolute destination directory for segments" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "browser_video_capture",
+            "description": "Monitor a loaded page's network traffic for video streams: finds HLS/DASH manifests, media segments, and video files the page actually requested (byte-exact capture, sha256-hashed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Page URL to open and monitor (default: the current tab)" },
+                    "download": { "type": "boolean", "description": "Download the discovered streams (default false)" },
+                    "dest_dir": { "type": "string", "description": "Absolute destination directory" }
+                }
+            }
+        },
+        {
+            "name": "browser_video_transcript",
+            "description": "Download a video's transcript/subtitles when the platform serves them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Video URL" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "browser_screenshot",
+            "description": "Save the engine's computed layout as an SVG diagram: real boxes, colors, text, drawn-canvas pixels embedded as spec-complete PNG data URLs, top-layer/::backdrop rendering. Honest limits: Latin-only text metrics, URL images not inlined, type=hidden paints nothing, passwords paint dots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dest_dir": { "type": "string", "description": "Absolute destination directory for the SVG file" },
+                    "frame": { "type": "boolean", "description": "Include frame layout regions (default false)" }
+                }
+            }
+        },
+        {
+            "name": "browser_console",
+            "description": "The Console panel: per-realm console entries (log/info/warn/error) with caused_by links to the actions that produced them. Filters by level, paginates with after/limit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "after": { "type": "integer", "description": "Return entries after this index" },
+                    "level": { "type": "string", "enum": ["log", "info", "warn", "error"], "description": "Minimum level filter" },
+                    "limit": { "type": "integer", "description": "Max entries to return" }
+                }
+            }
+        },
+        {
+            "name": "browser_cookies",
+            "description": "The live cookie jar for the current session (read from the resident runtime, not stale response headers). values=raw returns full values for inspection; default redacts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "values": { "type": "string", "enum": ["raw"], "description": "Pass 'raw' to include full cookie values" }
+                }
+            }
+        },
+        {
+            "name": "browser_caps",
+            "description": "Per-page capability manifest: live counts of controls/frames/dialogs/tabs plus every unavailable capability WITH its reason — the honest 'what can I do here' surface. The agent never plans against invisible gaps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "browser_watch",
+            "description": "The real mutation stream: arm a host-side MutationObserver on the current document (enable=true), then drain DOM deltas (after/limit) instead of re-reading pages. Records are host-side only and reset on navigation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enable": { "type": "boolean", "description": "true: arm the observer; false: disconnect (retained records stay)" },
+                    "after": { "type": "integer", "description": "Drain records after this index" },
+                    "limit": { "type": "integer", "description": "Max records to return" }
+                }
+            }
+        },
+        {
+            "name": "browser_wait",
+            "description": "Wait for a condition on the live page: URL substring, page text, an action ref, or network idle — timeout-bounded (default 5s, max 30s). Pumps timers and drains appended scripts while waiting (challenge continuations and SPA hydration complete).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Wait until the tab URL contains this substring" },
+                    "text": { "type": "string", "description": "Wait until the page HTML contains this text" },
+                    "ref": { "type": "string", "description": "Wait until this action ref exists on the page" },
+                    "timeout": { "type": "number", "description": "Seconds before giving up (default 5, max 30)" }
+                }
+            }
         }
     ])
 }
@@ -432,6 +550,13 @@ pub async fn handle_mcp_message(
             let params = req.params.unwrap_or(Value::Null);
             let name = params["name"].as_str().unwrap_or("");
             let arguments = &params["arguments"];
+            // S14 (argument plumbing): the tool arms below read params.get(...)
+            // — with `params` bound to the OUTER {name, arguments} envelope those
+            // reads returned None and every argumented tool silently received
+            // empty strings (page.eval's expr, video's url, ...). Shadowing
+            // params with the arguments object fixes every arm in one line;
+            // `name` was already extracted above.
+            let params = arguments;
 
             // S13 remediation: the match now yields Result<String, String>.
             // Ok = tool output (normal content); Err = tool failure
@@ -743,6 +868,101 @@ pub async fn handle_mcp_message(
                         .await
                         .map(|res| serde_json::to_string_pretty(&res).unwrap_or_default())
                         .map_err(|e| format!("Assist error: {}", e))
+                }
+                "browser_video" => {
+                    let url = params.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+                    let mut args = json!({ "url": url });
+                    if let Some(d) = params.get("dest_dir").and_then(|v| v.as_str()) { args["dest_dir"] = json!(d); }
+                    if let Some(f) = params.get("format").and_then(|v| v.as_str()) { args["format"] = json!(f); }
+                    if let Some(m) = params.get("max_bytes").and_then(|v| v.as_u64()) { args["max_bytes"] = json!(m); }
+                    if let Some(t) = params.get("timeout").and_then(|v| v.as_u64()) { args["timeout"] = json!(t); }
+                    let mut sess = session.lock().await;
+                    execute_command("video", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_video_stream" => {
+                    let url = params.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+                    let mut args = json!({ "url": url });
+                    if let Some(d) = params.get("download").and_then(|v| v.as_bool()) { args["download"] = json!(d); }
+                    if let Some(m) = params.get("max_segments").and_then(|v| v.as_u64()) { args["max_segments"] = json!(m); }
+                    if let Some(dd) = params.get("dest_dir").and_then(|v| v.as_str()) { args["dest_dir"] = json!(dd); }
+                    let mut sess = session.lock().await;
+                    execute_command("video.stream", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_video_capture" => {
+                    let mut args = json!({});
+                    if let Some(u) = params.get("url").and_then(|v| v.as_str()) { args["url"] = json!(u); }
+                    if let Some(d) = params.get("download").and_then(|v| v.as_bool()) { args["download"] = json!(d); }
+                    if let Some(dd) = params.get("dest_dir").and_then(|v| v.as_str()) { args["dest_dir"] = json!(dd); }
+                    let mut sess = session.lock().await;
+                    execute_command("video.capture", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_video_transcript" => {
+                    let url = params.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+                    let args = json!({ "url": url });
+                    let mut sess = session.lock().await;
+                    execute_command("video.transcript", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_screenshot" => {
+                    let mut args = json!({});
+                    if let Some(d) = params.get("dest_dir").and_then(|v| v.as_str()) { args["dest_dir"] = json!(d); }
+                    if let Some(f) = params.get("frame").and_then(|v| v.as_bool()) { args["frame"] = json!(f); }
+                    let mut sess = session.lock().await;
+                    execute_command("screenshot", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_console" => {
+                    let mut args = json!({});
+                    if let Some(a) = params.get("after").and_then(|v| v.as_i64()) { args["after"] = json!(a); }
+                    if let Some(l) = params.get("level").and_then(|v| v.as_str()) { args["level"] = json!(l); }
+                    if let Some(m) = params.get("limit").and_then(|v| v.as_u64()) { args["limit"] = json!(m); }
+                    let mut sess = session.lock().await;
+                    execute_command("console", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_cookies" => {
+                    let mut args = json!({});
+                    if let Some(v) = params.get("values").and_then(|v| v.as_str()) { args["values"] = json!(v); }
+                    let mut sess = session.lock().await;
+                    execute_command("cookies", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_caps" => {
+                    let mut sess = session.lock().await;
+                    execute_command("caps", &json!({}), &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_watch" => {
+                    let mut args = json!({});
+                    if let Some(e) = params.get("enable").and_then(|v| v.as_bool()) { args["enable"] = json!(e); }
+                    if let Some(a) = params.get("after").and_then(|v| v.as_i64()) { args["after"] = json!(a); }
+                    if let Some(l) = params.get("limit").and_then(|v| v.as_u64()) { args["limit"] = json!(l); }
+                    let mut sess = session.lock().await;
+                    execute_command("watch", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
+                }
+                "browser_wait" => {
+                    let mut args = json!({});
+                    if let Some(u) = params.get("url").and_then(|v| v.as_str()) { args["url"] = json!(u); }
+                    if let Some(t) = params.get("text").and_then(|v| v.as_str()) { args["text"] = json!(t); }
+                    if let Some(r) = params.get("ref").and_then(|v| v.as_str()) { args["ref"] = json!(r); }
+                    if let Some(to) = params.get("timeout").and_then(|v| v.as_f64()) { args["timeout"] = json!(to); }
+                    let mut sess = session.lock().await;
+                    execute_command("wait", &args, &mut sess, &store).await
+                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                        .map_err(|e| e.to_string())
                 }
                 _ => {
                     if name.starts_with("browser_") {

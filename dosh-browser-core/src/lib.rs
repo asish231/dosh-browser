@@ -1,3 +1,4 @@
+#![recursion_limit = "1024"]
 // src/lib.rs
 // Pure-Rust dosh-browser core crate.
 

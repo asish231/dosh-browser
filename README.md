@@ -209,40 +209,98 @@ dosh status
 
 ## Model Context Protocol (MCP) Setup
 
-DOSH natively supports the **Model Context Protocol (MCP)** over stdio: `dosh mcp` exposes the browser to any MCP-capable assistant (Claude Desktop, Cursor, and others).
+DOSH natively supports the **Model Context Protocol (MCP)** over stdio: `dosh mcp` exposes the browser to any MCP-capable assistant (Claude Code/Desktop, Cursor, Codex, and others). **43 schema-validated tools** cover navigation, the DevTools parity panels, video, and the durable task framework.
 
-### Configuration (`claude_desktop_config.json` or `cursor_config.json`)
+### Configuration
+
+The binary must be built with the TLS-parity lane (`cargo build --release --features tls-parity`), and the two environment variables arm the Chrome-146 parity transport and external script fetching (challenge flows need both):
 
 ```json
 {
   "mcpServers": {
     "dosh": {
-      "command": "dosh",
-      "args": ["mcp"]
+      "command": "/path/to/dosh-browser/target/release/dosh",
+      "args": ["mcp"],
+      "env": {
+        "WR_TLS": "parity",
+        "WR_FETCH_EXTERNAL_SCRIPTS": "1"
+      }
     }
   }
 }
 ```
 
-### Available MCP Tools
+Global registrations for the common coding CLIs:
+
+| CLI | Config file |
+| :--- | :--- |
+| Claude Code (user scope) | `~/.claude.json` → `mcpServers.dosh` |
+| Cursor (global) | `~/.cursor/mcp.json` → `mcpServers.dosh` |
+| Codex | `~/.codex/config.toml` → `[mcp_servers.dosh]` + `[mcp_servers.dosh.env]` |
+| Any repo | `.mcp.json` in the project root |
+
+### Available MCP Tools (43)
+
+**Navigation & reading**
 
 | MCP Tool | Description |
 | :--- | :--- |
-| `browser_navigate` | Navigate to a URL, execute client-side JS in V8, and return structured Page view. |
-| `browser_actions` | Retrieve the complete operable control surface with content-addressed `ref` markers. |
-| `browser_click` | Click an element by reference (`ref: "e1"`). |
-| `browser_type` | Type text into an input or contenteditable element with humanized cadence. |
-| `browser_search` | Search the web with automatic fallback; returns clean markdown hits. |
-| `browser_acd` | Extract the full Agent Content Document (ACD 2.0) with micro-ML semantic tags. |
+| `browser_navigate` / `browser_goto` | Navigate to a URL, execute client-side JS in V8, return the structured Page view. |
+| `browser_actions` | The complete operable control surface with content-addressed `ref` markers. |
+| `browser_acd` | Full Agent Content Document (ACD 2.0) with micro-ML semantic tags. |
 | `browser_query` | Query page content blocks by semantic category or keyword. |
-| `browser_slice` | Slice a specific range of blocks (e.g. `b1` to `b20`) for focused token budgets. |
-| `browser_wasm` | Inspect and throttle Liftoff WASM fuel traps (`wasm.fuel`), anti-tarpit defense. |
-| `browser_clock` | Freeze or advance the deterministic virtual host clock (`clock.set`, `clock.advance`). |
-| `browser_gate` | Dynamically toggle runtime capability gates (`eval`, `wasm`, `net`). |
-| `browser_heap` | Inspect V8 128MB pruned heap metrics and GC pauses. |
-| `browser_shell` | Execute any of the 87 terminal commands directly. |
+| `browser_slice` | Slice a block range (e.g. `b1`..`b20`) for focused token budgets. |
+| `browser_read` | Diff-first reading: re-reads only changed blocks (hash-addressed). |
+| `browser_search` | Web search with automatic fallback; clean markdown hits. |
+| `browser_wait` | Wait for a URL/text/action-ref condition — pumps timers + appended scripts while waiting (SPA hydration and challenge continuations complete). |
+| `browser_login` / `browser_login_wall` | Credential-driven login with honest verdicts; login-wall detection. |
+| `browser_submit_otp` | Submit OTP codes at checkpoint pages. |
 
-The Python companion lane runs its own MCP server (`dosh -p mcp`) with an extended tool set — uploads, downloads, video, CAPTCHA, OTP, tab management, and stealth state.
+**DevTools parity (Console / Elements / Sources / Network / Security / Debugger / Profiler)**
+
+| MCP Tool | Description |
+| :--- | :--- |
+| `browser_page_eval` | The real page-realm console: evaluates in the live V8 context, deep JSON-safe inspection; promises auto-resolve. |
+| `browser_dom_tree` / `browser_dom_styles` | Elements panel: depth-bounded DOM outline; computed styles. |
+| `browser_sources_list` / `browser_sources_get` | Sources panel: every loaded script/stylesheet; read bodies (beautify=true runs the native formatter). |
+| `browser_js_beautify` | Native Rust JS pretty-printer (tokens never renamed/reordered). |
+| `browser_net_export` / `browser_net_search` | Network panel: HAR 1.2 export (bodies opt-in, secrets redacted); full-text search across URLs/headers/bodies. |
+| `browser_security_overview` | Transport fingerprint, HSTS, mixed content, cookie security flags. |
+| `browser_console` | Per-realm console entries with `caused_by` action links; level filter + pagination. |
+| `browser_cookies` | The live cookie jar (resident runtime, not stale headers). |
+| `browser_watch` | Real mutation stream: arm a host-side MutationObserver, drain DOM deltas instead of re-reading. |
+| `browser_caps` | Per-page capability manifest — everything unavailable, WITH its reason. |
+
+**Video & media**
+
+| MCP Tool | Description |
+| :--- | :--- |
+| `browser_video` | Download a video from a legitimate platform: direct media, HLS/DASH manifest, or platform page. Session cookies honored, sha256 output, DRM/piracy refused by policy. |
+| `browser_video_stream` | Parse an HLS/DASH manifest: variants, resolutions, segments; optional byte-exact segment download. |
+| `browser_video_capture` | Monitor a loaded page's network for video streams (manifests, segments, media files); optional download. |
+| `browser_video_transcript` | Download a video's transcript/subtitles. |
+| `browser_screenshot` | The engine's computed layout as an SVG diagram (real boxes/colors/text; drawn canvases embed true PNG pixels). |
+
+**Durable task framework**
+
+| MCP Tool | Description |
+| :--- | :--- |
+| `browser_task_create` / `browser_task_list` / `browser_task_status` | Durable tasks binding a goal to a live session. |
+| `browser_task_attach` / `browser_task_checkpoint` / `browser_task_complete` / `browser_task_record` | tmux-style lineage: attach from any process, checkpoint, complete, flow-record as replayable skill. |
+
+**Engine control**
+
+| MCP Tool | Description |
+| :--- | :--- |
+| `browser_wasm` | Inspect and throttle WASM fuel traps, anti-tarpit defense. |
+| `browser_clock` | Freeze or advance the deterministic virtual host clock. |
+| `browser_gate` | Toggle runtime capability gates (`eval`, `wasm`, `net`). |
+| `browser_heap` | V8 128MB pruned heap metrics and GC pauses. |
+| `browser_idb` | IndexedDB databases/stores/keys/values from the live realm. |
+| `browser_assist` | In-session DevTools agent walkthrough; unified cURL replay referencing secrets by name only. |
+| `browser_shell` | Execute any of the 131 terminal commands directly. |
+
+The Python companion lane runs its own MCP server (`dosh -p mcp`) with an extended tool set — uploads, downloads, CAPTCHA, OTP, tab management, and stealth state.
 
 ---
 

@@ -32,3 +32,4 @@ research_repos/*/
 # Staged for the native fork build (re-vendor with doshgentv8/build_native.sh)
 doshgentv8/vendor/
 doshgentv8/.perch/
+.perch/
