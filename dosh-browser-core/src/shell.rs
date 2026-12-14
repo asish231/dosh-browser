@@ -4144,6 +4144,10 @@ pub async fn execute_command(
                 return Err("export path must be absolute".into());
             }
             let include_bodies = args.get("include_bodies").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reveal_gate = {
+                let ledger = session.network_ledger.lock().await;
+                ledger.reveal_allowed()
+            };
             let ledger = session.network_ledger.lock().await;
             let mut entries = Vec::new();
             for r in ledger.records().iter() {
@@ -4176,7 +4180,17 @@ pub async fn execute_command(
                     },
                     "response": {
                         "status": r.status.unwrap_or(0),
-                        "headers": r.response_headers.iter().map(|(k, v)| json!({"name": k, "value": crate::telemetry::redact_header_value(k, v)})).collect::<Vec<_>>(),
+                        "headers": r.response_headers.iter().map(|(k, v)| {
+                            // The audited reveal gate also waives the HAR's
+                            // header redaction (operator-authorized evidence);
+                            // otherwise sensitive values stay [REDACTED].
+                            let val = if reveal_gate {
+                                if k.eq_ignore_ascii_case("set-cookie") || k.eq_ignore_ascii_case("cookie") { v.clone() } else { crate::telemetry::redact_header_value(k, v) }
+                            } else {
+                                crate::telemetry::redact_header_value(k, v)
+                            };
+                            json!({"name": k, "value": val})
+                        }).collect::<Vec<_>>(),
                         "content": content,
                     },
                     "_dosh": { "caused_by": r.caused_by, "initiator": r.initiator_type },
