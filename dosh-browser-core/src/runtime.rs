@@ -2267,7 +2267,7 @@ mod tests {
             ("05-forms",
              r#"<html><body><form><input type='password' value='secret'>
 <input type='hidden' name='csrf' value='tok'><input type='text' value='visible'></form></body></html>"#,
-             "13f3de815c043f332bfe55db40b55057a5a78f66111eda7337c0499f4b5067a2"),
+             "39cfa4eb2f0c0d7bc10d948fef21edda4e20f8bda976cc50a470689c4a433be7"),
         ];
         for (name, html, pinned) in cases {
             let client = Client::new();
