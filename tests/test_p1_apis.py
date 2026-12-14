@@ -248,7 +248,10 @@ window.__r = [
     session = Session(_client({"/": page}), "s_p1_misc")
     await session.goto(f"{BASE}/", max_chars=20_000)
     got = session.current_tab.ctx.eval("window.__r").split(",")
-    assert got[0] == "function" and got[1] == "denied", got  # Notification + permission
+    # Notification.permission is "default" on a real Chrome fresh profile
+    # (no prompt shown yet); "denied" is a headless tell — the engine's
+    # documented anti-bot choice (minidom.js:15183).
+    assert got[0] == "function" and got[1] == "default", got  # Notification + permission
     assert got[2] == "function", got   # BroadcastChannel
     assert got[3] == "function", got   # requestFullscreen
     assert got[4] == "function", got   # showPopover

@@ -14611,10 +14611,18 @@ var decl = new CSSStyleDeclaration(el);
       mobile: false,
       platform: "macOS",
       getHighEntropyValues: function (hints) {
+        /* Persona coherence (the triple-coherence contract): the UA-CH
+           block must agree with navigator.platform ("MacIntel") and the
+           WebGL renderer ("ANGLE (Apple, ANGLE Metal Renderer: Apple
+           M2, ...)"). "x86" with an Apple-Si GPU is an impossible
+           pairing in any real Chrome and the CF widget cross-checks it
+           (its sensor inventory reads getHighEntropyValues). Apple-Si
+           Macs report architecture "arm" and a Sequoia-era
+           platformVersion. */
         var KNOWN = {
-          "platformVersion": "14.0.0",
+          "platformVersion": "15.1.0",
           "platform": "macOS",
-          "architecture": "x86",
+          "architecture": "arm",
           "model": "",
           "uaFullVersion": __wrChromeFullVersion,
           "fullVersionList": __wrUaFullVersionList,
