@@ -365,7 +365,8 @@ impl NetworkEngine {
     }
 
     pub async fn set_cookie(&self, cookie_str: &str, url: &Url) {
-        self.cookie_jar.add_cookie_str(cookie_str, url);
+        let sanitized = Self::sanitize_cookie_for_jar(cookie_str);
+        self.cookie_jar.add_cookie_str(&sanitized, url);
         self.record_ordered_cookie(cookie_str, url).await;
     }
 
@@ -427,6 +428,28 @@ impl NetworkEngine {
     /// the §5.4-ordered ones so the parity lane never DROPS a cookie the
     /// default lane would send (a challenge-minted aws-waf-token /
     /// datadome cookie silently vanishing is exactly that class).
+    /// Strip attributes reqwest's RFC 6265 parser does not know
+    /// (`Partitioned`, `Priority`): one unknown attribute makes the parser
+    /// REJECT the whole Set-Cookie string silently — the CF challenge's
+    /// `cf_clearance=...; Path=/; Secure; SameSite=None; Partitioned` never
+    /// reached the jar this way, so the cleared request re-challenged.
+    /// The attributes still live in the seam store (the page-visible jar);
+    /// this only sanitizes the HTTP-lane copy.
+    pub fn sanitize_cookie_for_jar(raw: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for (i, seg) in raw.split(';').enumerate() {
+            let t = seg.trim();
+            if i > 0 {
+                let name = t.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
+                if name == "partitioned" || name == "priority" {
+                    continue;
+                }
+            }
+            parts.push(t);
+        }
+        parts.join("; ")
+    }
+
     pub async fn cookie_header_for(&self, url: &Url) -> Option<String> {
         let host = url.host_str().unwrap_or("").to_lowercase();
         let path = url.path().to_string();

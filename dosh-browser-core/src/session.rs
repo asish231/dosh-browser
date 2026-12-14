@@ -542,7 +542,8 @@ impl Session {
                     let stripped = strip_expiry_attrs(&cookie_str);
                     cookie_str = format!("{stripped}; Expires={}", format_http_date(*exp));
                 }
-                self.network.cookie_jar.add_cookie_str(&cookie_str, &url);
+                let sanitized = crate::network::NetworkEngine::sanitize_cookie_for_jar(&cookie_str);
+                self.network.cookie_jar.add_cookie_str(&sanitized, &url);
             }
             // Expired seam cookies: remove from the seam jar AND the HTTP jar.
             if !expired_names.is_empty() {
@@ -579,7 +580,8 @@ impl Session {
                         }
                         _ => format!("{n}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT"),
                     };
-                    self.network.cookie_jar.add_cookie_str(&deletion, &url);
+                    let del_clean = crate::network::NetworkEngine::sanitize_cookie_for_jar(&deletion);
+                self.network.cookie_jar.add_cookie_str(&del_clean, &url);
                 }
             }
 

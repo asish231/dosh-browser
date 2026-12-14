@@ -12605,12 +12605,33 @@ var decl = new CSSStyleDeclaration(el);
       })(root);
     }
   };
+  /* ShadowRoot — real Chrome exposes the class and attachShadow() returns
+     an instance. api.js's watchcat heartbeat gates on
+     `state.shadow instanceof ShadowRoot`; with the global undefined the
+     instanceof throws inside the 900ms interval, our timer drain's
+     try/catch swallows it, the "meow" handshake never posts, and the
+     turnstile widget waits forever. */
+  function ShadowRoot() {
+    throw new TypeError("Illegal constructor");
+  }
+  ShadowRoot.prototype = Object.create(Element.prototype, {
+    constructor: { value: ShadowRoot, configurable: true, writable: true }
+  });
+  try { Object.defineProperty(ShadowRoot.prototype, Symbol.toStringTag, { value: "ShadowRoot" }); } catch (eSR) {}
+  __makeNative(ShadowRoot, "ShadowRoot", 0);
+  global.ShadowRoot = ShadowRoot;
+
   Element.prototype.attachShadow = function (init) {
     if (!this._shadow) {
       var s = new Element("#shadow-root", {}, []);
       s.nodeType = 11;
       s.host = this;
       s.mode = (init && init.mode) || "open";
+      /* The returned root must be a ShadowRoot instance (Chrome contract)
+         while keeping every Element method: ShadowRoot.prototype inherits
+         Element.prototype, so the chain preserves appendChild,
+         querySelector, and friends. */
+      try { Object.setPrototypeOf(s, ShadowRoot.prototype); } catch (eProto) {}
       s.getElementById = function (id) {
         var found = null;
         collectElements(this, false).forEach(function (el) {

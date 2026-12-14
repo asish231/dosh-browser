@@ -1674,6 +1674,31 @@ pub async fn execute_command(
             let want_raw = mode.as_deref() == Some("raw");
             let origin = get_origin(&session.current_tab().url);
             let jar = session.current_cookies();
+            // Diagnostic: what the HTTP lane would fold into the next request
+            // (the parity cookie fold — sealed values redacted to lengths).
+            let http_fold = {
+                let tab_url = session.current_tab().url.clone();
+                match url::Url::parse(&tab_url) {
+                    Ok(u) => session
+                        .network
+                        .cookie_header_for(&u)
+                        .await
+                        .map(|h| {
+                            h.split(';')
+                                .map(|p| {
+                                    let t = p.trim();
+                                    match t.split_once('=') {
+                                        Some((n, v)) => format!("{n}=<{}b>", v.len()),
+                                        None => t.to_string(),
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        })
+                        .unwrap_or_else(|| "(none)".to_string()),
+                    Err(_) => "(bad-url)".to_string(),
+                }
+            };
             if want_raw {
                 let mut ledger = session.network_ledger.lock().await;
                 if !ledger.reveal_allowed() {
@@ -1717,7 +1742,8 @@ pub async fn execute_command(
                 "origin": origin,
                 "count": cookies.len(),
                 "cookies": cookies,
-                "note": "live session cookie jar; values are never echoed (lengths only with values=true; real values require values=raw + the audited reveal gate)"
+                "http_fold": http_fold,
+                "note": "live session cookie jar; http_fold is exactly what the next request would send (lengths only); values are never echoed (real values require values=raw + the audited reveal gate)"
             }))
         }
         "cookies.set" | "auth.import" => {
