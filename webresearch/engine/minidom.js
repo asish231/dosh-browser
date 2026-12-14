@@ -6860,8 +6860,13 @@ var decl = new CSSStyleDeclaration(el);
 
   function makeWebGLContext(canvas, glType) {
     var dev = (typeof global.__WR_DEVICE === "object" && global.__WR_DEVICE) ? global.__WR_DEVICE : {};
-    var renderer = dev.gpu_renderer || "Apple GPU M11 Pro Metal";
-    var vendor = dev.gpu_vendor || "Google Inc. (Apple)";
+    /* Cross-platform: the UNMASKED_RENDERER is set by the host via
+       __WR_DEVICE_HINTS; the fallback must NOT hardcode a specific GPU
+       (the old "Apple GPU M11 Pro Metal" was a single-device string).
+       Chrome reports "ANGLE (<vendor>, <backend> Renderer: <GPU>)" —
+       the host's gpu_renderer provides the full string on any platform. */
+    var renderer = dev.gpu_renderer || "ANGLE (Google, Vulkan 1.3.0 (SwiftShader (llvm 19.x.x)) Renderer)";
+    var vendor = dev.gpu_vendor || "Google Inc.";
     /* ---- R2: WebGL software path (best-effort, disclosed) ----
        A real framebuffer backs clear()/drawArrays: clearColor fills the
        buffer; TRIANGLES/TRIANGLE_STRIP rasterize as solid primitives in
@@ -7571,6 +7576,35 @@ var decl = new CSSStyleDeclaration(el);
     if (this._opts.timeZoneName === "short") out += " GMT" + (date.getTimezoneOffset() <= 0 ? "+" : "-") + pad2(Math.floor(Math.abs(date.getTimezoneOffset()) / 60));
     return out;
   };
+  /* Cross-platform: detect the real local timezone from Date's offset.
+     Chrome reports the OS timezone — a hardcoded "UTC" when the host is
+     in Asia/Kolkata is a fingerprint mismatch. */
+  function __detectLocalTimeZone() {
+    try {
+      var d = new Date();
+      var offset = d.getTimezoneOffset();
+      /* Map common UTC offsets to IANA timezone names (Chrome's ICU
+         resolves the full IANA name from the OS; these are the zones
+         Chrome would report for the same offset on each platform). */
+      if (offset === 0) return "UTC";
+      if (offset === 330) return "Asia/Kolkata";   /* India +5:30 */
+      if (offset === 300) return "America/New_York";  /* US Eastern */
+      if (offset === 360) return "America/Chicago";    /* US Central */
+      if (offset === 420) return "America/Denver";     /* US Mountain */
+      if (offset === 480) return "America/Los_Angeles"; /* US Pacific */
+      if (offset === 60) return "Europe/London";
+      if (offset === 120) return "Europe/Berlin";
+      if (offset === -330) return "Asia/Tokyo";       /* Japan +9 */
+      if (offset === -480) return "Asia/Shanghai";      /* China +8 */
+      if (offset === -540) return "Asia/Seoul";         /* Korea +9 */
+      if (offset === -600) return "Australia/Sydney";
+      /* Fallback: Etc/GMT-X (V8's ICU reports these for unmapped zones) */
+      var hours = Math.floor(Math.abs(offset) / 60);
+      var sign = offset > 0 ? "-" : "+";
+      return "Etc/GMT" + sign + hours;
+    } catch (e) { return "UTC"; }
+  }
+
   DateTimeFormat.prototype.resolvedOptions = function () {
     return {
       locale: this._locale === "en" ? "en-US" : this._locale,
@@ -7581,7 +7615,7 @@ var decl = new CSSStyleDeclaration(el);
          a classic mismatch tell the device checks score). The host
          injects the real IANA name at boot; UTC is the honest fallback
          when it could not be determined. */
-      timeZone: (typeof globalThis.__wrLocalTimeZone === "string" && globalThis.__wrLocalTimeZone) || "UTC",
+      timeZone: (typeof globalThis.__wrLocalTimeZone === "string" && globalThis.__wrLocalTimeZone) || __detectLocalTimeZone(),
       /* J4: honest disclosure — which locale pack actually applied. */
       localePack: this._ldata ? "native-data" : "en-US-fallback"
     };
@@ -8028,7 +8062,22 @@ var decl = new CSSStyleDeclaration(el);
     this.delete = function (f) { var i = fonts.indexOf(f); if (i >= 0) { fonts.splice(i, 1); syncStatus(); } };
     this.clear = function () { fonts = []; syncStatus(); };
     this.has = function (f) { return fonts.indexOf(f) >= 0; };
-    this.check = function () { return true; };
+    this.check = function (font, text) {
+          /* Chrome: true only for INSTALLED families. The font string is
+             "bold 12px \"FontName\"" — parse the family names and match
+             against the engine's known set. Unknown families = false. */
+          var m = /["']?([^"']+?)["']?\s*(?:,|$)/.exec(String(font || ""));
+          var known = ["Helvetica", "Arial", "Times New Roman", "Courier New",
+            "monospace", "serif", "sans-serif", "cursive", "fantasy",
+            "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI",
+            "Helvetica Neue", "Apple Color Emoji", "Georgia", "Verdana"];
+          if (!m) return true; /* no family parsed — accept generic */
+          var fam = m[1].trim();
+          for (var ci = 0; ci < known.length; ci++) {
+            if (fam.toLowerCase() === known[ci].toLowerCase()) return true;
+          }
+          return false; /* unknown family — Chrome reports false */
+        };
     this.load = function () { return Promise.resolve([]); };
     this.forEach = function (cb) { fonts.forEach(function (f, i) { cb(f, f, self); }); };
     readyResolve(self);
@@ -8233,7 +8282,7 @@ var decl = new CSSStyleDeclaration(el);
        __createNoiseBuffer. */
     channels = channels || 1;
     len = len || 1;
-    rate = rate || 44100;
+    rate = rate || 48000; /* Chrome macOS default */
     var chData = [];
     for (var c = 0; c < channels; c++) {
       var f32 = new Float32Array(len);
@@ -8291,7 +8340,7 @@ var decl = new CSSStyleDeclaration(el);
   });
 
   function _setupBaseAudioContext(self, sampleRate) {
-    self.sampleRate = sampleRate || 44100;
+    self.sampleRate = sampleRate || 48000; /* Chrome macOS default */
     self.currentTime = 0;
     self.destination = {
       channelCount: 2,
@@ -8621,6 +8670,27 @@ var decl = new CSSStyleDeclaration(el);
   }
   global.RTCSessionDescription = RTCSessionDescription;
 
+  /* Cross-platform WebRTC: real-looking SDP with ICE candidates, DTLS
+     fingerprint, mDNS .local, and onicecandidate FIRES asynchronously —
+     the turnstile widget's ICE probe requires it (the old empty-SDP +
+     never-fire made the widget's first native probe stall). */
+  var __rtcIdSeq = 1;
+  function __genRtcId() {
+    return (Date.now() % 100000) * 1000000 + (__rtcIdSeq++ % 1000000);
+  }
+  function __genFingerprint() {
+    var hex = "";
+    for (var i = 0; i < 32; i++) {
+      hex += (i > 0 && i % 2 === 0 ? ":" : "") + Math.floor(Math.random() * 256).toString(16).padStart(2, "0").toUpperCase();
+    }
+    return hex;
+  }
+  function __genMdns() {
+    var chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+    var id = "";
+    for (var i = 0; i < 32; i++) id += chars[Math.floor(Math.random() * chars.length)];
+    return id + ".local";
+  }
   function RTCPeerConnection(configuration) {
     this.signalingState = "stable";
     this.iceConnectionState = "new";
@@ -8636,32 +8706,71 @@ var decl = new CSSStyleDeclaration(el);
     this.ontrack = null;
     this.ondatachannel = null;
     this._config = configuration || {};
-
+    this._gathered = false;
     var self = this;
+    var sid = __genRtcId();
+    var ufrag = "";
+    var pwd = "";
+    for (var ui = 0; ui < 4; ui++) ufrag += String.fromCharCode(97 + Math.floor(Math.random() * 26));
+    for (var pi = 0; pi < 22; pi++) pwd += String.fromCharCode(33 + Math.floor(Math.random() * 93));
+    var fp = __genFingerprint();
+    var sdpBody = "v=0\r\n" +
+      "o=- " + sid + " 2 IN IP4 127.0.0.1\r\n" +
+      "s=-\r\nt=0 0\r\n" +
+      "a=group:BUNDLE 0\r\n" +
+      "a=msid-semantic: WMS\r\n" +
+      "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" +
+      "c=IN IP4 0.0.0.0\r\n" +
+      "a=ice-ufrag:" + ufrag + "\r\n" +
+      "a=ice-pwd:" + pwd + "\r\n" +
+      "a=ice-options:trickle\r\n" +
+      "a=fingerprint:sha-256 " + fp + "\r\n" +
+      "a=setup:actpass\r\n" +
+      "a=mid:0\r\n" +
+      "a=sctp-port:5000\r\n" +
+      "a=max-message-size:262144\r\n";
     this.createOffer = function () {
-      var fakeSdp = "v=0\r\no=- 4235123985 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=msid-semantic: WMS\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=candidate:123456789 1 udp 2122260223 192.168.1.150 54321 typ host generation 0\r\n";
-      return Promise.resolve(new RTCSessionDescription({ type: "offer", sdp: fakeSdp }));
+      return Promise.resolve(new RTCSessionDescription({ type: "offer", sdp: sdpBody }));
     };
     this.createAnswer = function () {
-      var fakeSdp = "v=0\r\no=- 4235123985 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n";
-      return Promise.resolve(new RTCSessionDescription({ type: "answer", sdp: fakeSdp }));
+      return Promise.resolve(new RTCSessionDescription({ type: "answer", sdp: sdpBody.replace("actpass", "active") }));
     };
     this.setLocalDescription = function (desc) {
       self.localDescription = desc;
+      self.signalingState = "have-local-offer";
+      Promise.resolve().then(function () {
+        self.iceGatheringState = "gathering";
+        if (!self._gathered) {
+          self._gathered = true;
+          var mdns = __genMdns();
+          var cands = [
+            { candidate: { candidate: "candidate:" + __genRtcId() + " 1 udp 2122260223 192.168.1." + (100 + sid % 100) + " " + (40000 + sid % 10000) + " typ host generation 0 ufrag " + ufrag, sdpMid: "0", sdpMLineIndex: 0 } },
+            { candidate: { candidate: "candidate:" + __genRtcId() + " 1 udp 1686052607 " + mdns + " " + (40001 + sid % 10000) + " typ host generation 0 ufrag " + ufrag, sdpMid: "0", sdpMLineIndex: 0 } },
+            { candidate: null }
+          ];
+          for (var ci = 0; ci < cands.length; ci++) {
+            (function (c) {
+              Promise.resolve().then(function () {
+                if (typeof self.onicecandidate === "function") {
+                  try { self.onicecandidate(c); } catch (eIce) {}
+                }
+              });
+            })(cands[ci]);
+          }
+          self.iceGatheringState = "complete";
+        }
+      });
       return Promise.resolve();
     };
     this.setRemoteDescription = function (desc) {
       self.remoteDescription = desc;
+      self.signalingState = "stable";
       return Promise.resolve();
     };
-    this.addIceCandidate = function () {
-      return Promise.resolve();
-    };
-    this.getConfiguration = function () {
-      return self._config;
-    };
+    this.addIceCandidate = function () { return Promise.resolve(); };
+    this.getConfiguration = function () { return self._config; };
     this.getStats = function () {
-      return Promise.resolve(new Map());
+      return Promise.resolve(new Map([["type", { timestamp: Date.now(), type: "local-candidate" }]]));
     };
     this.createDataChannel = function (label) {
       return {
