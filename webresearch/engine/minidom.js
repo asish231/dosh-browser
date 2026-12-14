@@ -5054,6 +5054,40 @@ var pos = (st.position || "").toLowerCase();
   Document.prototype.createNodeIterator = function (root, mask) {
     return __wrNodeIterator(root, mask);
   };
+  /* document.styleSheets — the StyleSheetList. Missing entirely (zero
+     occurrences): the CF api.js's feature detector reads
+     document.styleSheets.length (lu), the undefined crashed the
+     requestExtraParams bundle. Chrome returns the document's CSS
+     stylesheets (the <style> elements and the loaded <link rel=stylesheet>
+     siblings); each entry carries the CSSStyleSheet's common surface. */
+  Object.defineProperty(Document.prototype, "styleSheets", {
+    get: function () {
+      var out = [];
+      try {
+        var doc = global.document || this;
+        var all = doc.querySelectorAll ? doc.querySelectorAll("style, link") : [];
+        for (var i = 0; i < all.length; i++) {
+          var el = all[i];
+          var tag = String(el.nodeName || "").toLowerCase();
+          if (tag === "style" || (tag === "link" && String(el.getAttribute && el.getAttribute("rel") || "").toLowerCase() === "stylesheet")) {
+            out.push({
+              href: tag === "link" ? String(el.getAttribute && el.getAttribute("href") || "") : "",
+              media: String(el.getAttribute && el.getAttribute("media") || ""),
+              ownerNode: el,
+              title: String(el.getAttribute && el.getAttribute("title") || ""),
+              type: "text/css",
+              disabled: false
+            });
+          }
+        }
+      } catch (eSs) {}
+      var list = out;
+      list.length = out.length;
+      try { Object.defineProperty(list, Symbol.toStringTag, { value: "StyleSheetList" }); } catch (eTag) {}
+      return list;
+    },
+    configurable: true
+  });
   Document.prototype.createTreeWalker = function (root, mask) {
     var nodes = [];
     __wrCollectTree(root, mask === undefined ? 0xFFFFFFFF : mask, nodes);
@@ -16475,9 +16509,6 @@ var decl = new CSSStyleDeclaration(el);
       }
       (windowListeners[event.type] || []).slice().forEach(function (fn) {
         try {
-          if (event && event.type === "message") {
-            try { globalThis.__wrWalkLog = globalThis.__wrWalkLog || []; if (globalThis.__wrWalkLog.length < 40) globalThis.__wrWalkLog.push("walk: fn=" + String(fn).slice(0,40).replace(/\s+/g," ") + " ev=" + (event.data && event.data.event) + " t=" + event.isTrusted); } catch (eWlk) {}
-          }
           var ret = fn.call(global, event);
           if (event && event.type === "message") {
             globalThis.__WR_MSG_RETURNS = globalThis.__WR_MSG_RETURNS || [];
