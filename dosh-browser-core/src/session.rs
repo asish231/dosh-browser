@@ -2358,13 +2358,23 @@ impl Session {
                     .find(|d| d.ref_id == ref_id)
                     .map(|d| d.seed_src.clone())
                     .unwrap_or_default();
-                let target_ok = e.target == "*"
-                    || (!e.target.is_empty()
-                        && !frame_url.is_empty()
-                        && (frame_url.contains(&e.target) || e.target.contains(&frame_url)))
-                    || (!e.target.is_empty()
-                        && !seed_src.is_empty()
-                        && seed_src.contains(&e.target));
+                // Match tolerantly: the entry target is the iframe's src
+                // ATTRIBUTE (query included); the stored frame url/seed may
+                // differ past the '?' after redirects. Compare query-stripped
+                // URLs and origin prefixes; a dropped entry is never retried.
+                let strip_q = |s: &str| -> String {
+                    s.split('?').next().unwrap_or(s).trim_end_matches('/').to_string()
+                };
+                let tgt = e.target.trim();
+                let tgt_base = strip_q(tgt);
+                let fur_base = strip_q(&frame_url);
+                let seed_base = strip_q(&seed_src);
+                let target_ok = tgt.is_empty()
+                    || tgt == "*"
+                    || (!tgt_base.is_empty()
+                        && ((!fur_base.is_empty() && (fur_base == tgt_base || fur_base.ends_with(&tgt_base) || tgt_base.ends_with(&fur_base)))
+                            || (!seed_base.is_empty() && (seed_base == tgt_base || seed_base.ends_with(&tgt_base) || tgt_base.ends_with(&seed_base)))))
+                    || (!frame_url.is_empty() && frame_url.contains(tgt));
                 if !target_ok {
                     continue;
                 }
