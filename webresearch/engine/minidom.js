@@ -402,7 +402,7 @@
      the internal _shadow slots is the loader's own business, invisible
      to page scripts. */
   function __wrCollectIframesDeep(node, out, depth) {
-    if (!node || depth > 6) return out;
+    if (!node || depth > 32) return out;
     var kids = node.children ? node.children : [];
     for (var i = 0; i < kids.length; i++) {
       var el = kids[i];
@@ -430,6 +430,24 @@
     }
     return out;
   }
+
+  /* All iframe srcs in the live DOM (shadow trees included) — the session's
+     frame lane reads this to boot real frame realms for RUNTIME-created
+     frames (the CF turnstile widget lives in a closed shadow root). */
+  global.__wrRuntimeFrameSrcs = function () {
+    var out = [];
+    var seen = {};
+    var frames = __wrAllIframes();
+    for (var i = 0; i < frames.length; i++) {
+      var s = __wrFrameSrc(frames[i]);
+      if (!s || s.indexOf("about:") === 0 || s.indexOf("javascript:") === 0) continue;
+      if (seen[s]) continue;
+      seen[s] = true;
+      out.push(s);
+      if (out.length >= 16) break;
+    }
+    return JSON.stringify(out);
+  };
 
   global.__wrPendingFrames = function () {
     var doc = global.document;
@@ -470,10 +488,14 @@
     if (!el) return false;
     var injected = false;
     if (typeof el.__injectFrameContent === "function") {
-      try { injected = !!el.__injectFrameContent(String(html || "")); } catch (e) { injected = false; }
+      try { injected = !!el.__injectFrameContent(html); } catch (e) { injected = false; }
     }
     var seen = globalThis.__WR_FRAME_SEEN = globalThis.__WR_FRAME_SEEN || {};
-    seen[want] = true;
+    /* Only mark seen when the content actually landed — the old code marked
+       seen even when __injectFrameContent was missing/failed, so a failed
+       hydration was never retried and the widget iframe stayed an empty
+       stub while looking "handled". */
+    if (injected) seen[want] = true;
     try { globalThis.__wrFireFrameLoad(want); } catch (e) {}
     return injected;
   };
@@ -12781,6 +12803,28 @@ var decl = new CSSStyleDeclaration(el);
         cw.navigator = global.navigator;
         cw.location = { href: "about:blank", origin: "null", protocol: "about:", host: "", hostname: "", port: "", pathname: "blank", search: "", hash: "", toString: function () { return "about:blank"; } };
         var doc = new Document();
+        /* Rust-side frame hydration lands here: __wrHydrateFrame calls this
+           with the parsed frame-document tree. It was REFERENCED but never
+           DEFINED — so fetched frame HTML never reached the contentDocument
+           (the widget iframe stayed an empty stub). Hydrate the tree into
+           the frame's document; appendChild on the script elements queues
+           them onto the injected-script lane, which the host drain runs. */
+        self.__injectFrameContent = function (treeJson) {
+          try {
+            var parsed = treeJson;
+            if (typeof parsed === "string") { try { parsed = JSON.parse(parsed); } catch (eP) { parsed = null; } }
+            if (!parsed) return false;
+            var kids = (parsed && parsed.t === "document") ? (parsed.c || []).map(hydrateOne) : hydrate(parsed);
+            kids = [].concat.apply([], kids).filter(Boolean);
+            while (doc.childNodes && doc.childNodes.length) { doc.removeChild(doc.childNodes[0]); }
+            kids.forEach(function (k) { doc.appendChild(k); });
+            doc.documentElement = doc.querySelector("html") || doc;
+            doc.head = doc.querySelector("head");
+            doc.body = doc.querySelector("body");
+            if (!doc.body) { doc.body = new Element("body", {}, []); doc.appendChild(doc.body); }
+            return true;
+          } catch (eInj) { return false; }
+        };
         doc.write = function (markup) {
           /* Minimal same-origin document.write: parse and append to body. */
           try {

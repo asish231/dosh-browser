@@ -2067,16 +2067,57 @@ impl Session {
     /// Ensure frame documents are fetched/hydrated for the current tab and
     /// return the loaded `FrameDocument` list (Audit P2-02).
     pub async fn ensure_frame_docs(&mut self) -> Vec<crate::frames::FrameDocument> {
-        if !self.frame_docs.is_empty() {
+        // Static seeds come from the parsed page HTML; RUNTIME seeds come
+        // from the live realm (iframes created by scripts — incl. inside
+        // shadow roots — are invisible to the static scan). The CF turnstile
+        // widget is exactly such a frame: without registering it here it
+        // never got a real frame realm and its verification never ran.
+        let mut seeds = self.discover_frame_seeds();
+        let mut known: std::collections::HashSet<String> = self
+            .frame_docs
+            .iter()
+            .map(|d| d.seed_src.clone())
+            .collect();
+        if let Some(rt) = self.runtimes.get(&self.current_tab().id.clone()) {
+            if let Ok(raw) = rt.engine.eval(
+                "globalThis.__wrRuntimeFrameSrcs ? globalThis.__wrRuntimeFrameSrcs() : '[]'",
+            ) {
+                if let Ok(srcs) = serde_json::from_str::<Vec<String>>(&raw) {
+                    let tab_url = self.current_tab().url.clone();
+                    for s in srcs {
+                        if s.is_empty() || known.contains(&s) {
+                            continue;
+                        }
+                        known.insert(s.clone());
+                        seeds.push(crate::frames::FrameSeed {
+                            parent_ref: "top".to_string(),
+                            parent_url: tab_url.clone(),
+                            depth: 1,
+                            src: s,
+                            srcdoc: String::new(),
+                            title: String::new(),
+                            name: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() {
             return self.frame_docs.clone();
         }
-        let seeds = self.discover_frame_seeds();
-        if seeds.is_empty() {
-            return Vec::new();
-        }
         let docs = crate::frames::load_frames_with_network(&self.network, &seeds, crate::frames::MAX_FRAMES).await;
-        self.frame_docs = docs.clone();
-        docs
+        // Merge: keep already-loaded docs, append the new ones.
+        let mut merged = self.frame_docs.clone();
+        let have: std::collections::HashSet<String> =
+            merged.iter().map(|d| d.seed_src.clone()).collect();
+        for d in docs {
+            if !d.seed_src.is_empty() && have.contains(&d.seed_src) {
+                continue;
+            }
+            merged.push(d);
+        }
+        self.frame_docs = merged.clone();
+        merged
     }
 
     /// Retrieve or create a resident V8 runtime for a specific child frame

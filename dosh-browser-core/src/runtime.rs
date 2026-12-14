@@ -1556,7 +1556,12 @@ impl Runtime {
                 continue;
             };
             let src_json = serde_json::to_string(src).unwrap_or_default();
-            let body_json = serde_json::to_string(&body).unwrap_or_default();
+            // Pass the PARSED tree (same shape __load consumes), not the raw
+            // HTML string: minidom's __injectFrameContent hydrates from the
+            // tree and the appendChild hook queues the frame's scripts.
+            let tree = crate::tree::html_to_tree(&body);
+            let body_json = serde_json::to_string(&tree)
+                .unwrap_or_else(|_| serde_json::to_string(&body).unwrap_or_default());
             let _ = self.engine.eval(&format!(
                 "if (typeof globalThis.__wrHydrateFrame === 'function') globalThis.__wrHydrateFrame({src_json}, {body_json}); true"
             ));
