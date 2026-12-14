@@ -456,6 +456,18 @@ impl HostSeam for SharedSeam {
                     if has_httponly {
                         return Ok(Some("false".to_string()));
                     }
+                    // Debug differential: when the server itself issued
+                    // cf_clearance (Set-Cookie on the token response), the
+                    // page's own document.cookie write of the same name can
+                    // overwrite it with a different value in the shared jar.
+                    // WR_CF_SERVER_CLEARANCE_ONLY rejects the JS write so the
+                    // server-authoritative value survives — the isolation test
+                    // for whether the overwrite poisons the clearance.
+                    if std::env::var("WR_CF_SERVER_CLEARANCE_ONLY").is_ok()
+                        && pc.name.eq_ignore_ascii_case("cf_clearance")
+                    {
+                        return Ok(Some("false".to_string()));
+                    }
                     // Record the origin (for cross-origin scoping)
                     let page_origin = {
                         let url = self.0.url.lock().map(|u| u.clone()).unwrap_or_default();
