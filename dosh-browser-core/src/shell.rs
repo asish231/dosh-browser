@@ -2199,7 +2199,27 @@ pub async fn execute_command(
                     // script continuations — the frame lane must drain too
                     // or the widget iframe never loads.
                     let _ = rt.drain_runtime_frames_public();
+                    // CRITICAL: the challenge's token handshake is a
+                    // frame->parent postMessage delivered by the SESSION-level
+                    // frame lifecycle (deliver_frame_messages), not the runtime
+                    // drain. Without advancing it during wait, a solved widget's
+                    // token never reaches the parent — the final clearance POST
+                    // never fires and the page parks at "Verification
+                    // successful. Waiting..." forever.
+                    session.run_frame_lifecycle().await;
                     rt.engine.pump_jobs();
+                    // A load-time navigation fired DURING the wait (the CF
+                    // challenge's success redirect: location.href/reload after
+                    // the token) lands in pending_load_navigation — nothing
+                    // followed it, so the clearance reload never happened and
+                    // the page parked at "Verification successful". Follow it
+                    // (induced budget, bounded) so the real page loads.
+                    if let Some(nav) = session.take_pending_load_navigation() {
+                        let nav_clone = nav.clone();
+                        drop(rt);
+                        let _ = session.goto_induced(&nav_clone, 200_000).await;
+                        break;
+                    }
                     if let Ok(serialized) = rt.serialize() {
                         if !serialized.is_empty() {
                             session.current_tab_mut().html = serialized;
