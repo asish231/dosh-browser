@@ -864,6 +864,13 @@ impl NetworkEngine {
                     }
                 }
                 let mut builder_p = pclient.request(current_method.clone(), current_url.clone());
+                // Chrome 146 wire order (measured against the peet echo
+                // with the reference curl_cffi chrome146 arm): without the
+                // map, explicit headers ride in insertion order and the
+                // navigation pair upgrade-insecure-requests/sec-fetch-user
+                // lands after `priority` — a shape no real Chrome sends.
+                builder_p = builder_p
+                    .orig_headers(crate::parity::parity::chrome146_header_order());
                 for (hk, hv) in hop_headers.iter() {
                     builder_p = builder_p.header(hk.clone(), hv.clone());
                 }

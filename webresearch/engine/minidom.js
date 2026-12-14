@@ -54,6 +54,13 @@
   var __SNAP_arrSlice = Array.prototype.slice;
   var __SNAP_arrForEach = Array.prototype.forEach;
   var __SNAP_arrSort = Array.prototype.sort;
+  var __SNAP_arrIsArray = Array.isArray;
+  var __SNAP_Proxy = Proxy;
+  var __SNAP_reflectGet = Reflect.get;
+  var __SNAP_reflectHas = Reflect.has;
+  var __SNAP_reflectOwnKeys = Reflect.ownKeys;
+  var __SNAP_reflectSet = Reflect.set;
+  var __SNAP_reflectDelete = Reflect.deleteProperty;
   var __SNAP_gOPD = Object.getOwnPropertyDescriptor;
   var __SNAP_getProto = Object.getPrototypeOf;
   var __SNAP_hasOwn = Object.prototype.hasOwnProperty;
@@ -362,6 +369,15 @@
     else return;
     for (var s = 0; s < scripts.length; s++) {
       var el = scripts[s];
+      /* Frames owned by the REAL frame-realm lane hydrate their DOM here
+         but execute their scripts in their own isolated realm (the session
+         registers a real realm for every runtime iframe). Executing the
+         frame's scripts HERE TOO ran a SECOND widget state machine in the
+         parent's context — two machines answered the parent's handshake
+         with colliding sequence numbers, the handshake never validated,
+         and turnstile tore the widget down and re-rendered it (31x) until
+         the edge minted a fallback clearance no client could replay. */
+      if (el.__wrFrameNoExec) continue;
       var info = {
         src: el.getAttribute("src") || "",
         text: el.textContent || "",
@@ -471,8 +487,11 @@
 
   /* Hydrate one runtime-created iframe: inject the fetched document into its
      contentDocument and fire `load` on the element in the owning realm. One
-     host call so the two halves cannot drift apart. */
-  global.__wrHydrateFrame = function (srcAttr, html) {
+     host call so the two halves cannot drift apart. `executeScripts=false`
+     hydrates the DOM ONLY — the frame's scripts run in its real frame realm
+     (the session registers one for every runtime iframe); executing them
+     here too ran a duplicate widget state machine in the parent's context. */
+  global.__wrHydrateFrame = function (srcAttr, html, executeScripts) {
     var doc = global.document;
     if (!doc || !doc.querySelectorAll) return false;
     var want = String(srcAttr || "");
@@ -488,7 +507,7 @@
     if (!el) return false;
     var injected = false;
     if (typeof el.__injectFrameContent === "function") {
-      try { injected = !!el.__injectFrameContent(html); } catch (e) { injected = false; }
+      try { injected = !!el.__injectFrameContent(html, executeScripts); } catch (e) { injected = false; }
     }
     var seen = globalThis.__WR_FRAME_SEEN = globalThis.__WR_FRAME_SEEN || {};
     /* Only mark seen when the content actually landed — the old code marked
@@ -576,9 +595,18 @@
     if (h.window === "frame") {
       var want = String(h.src || "");
       if (!want) return null;
-      var doc = global.document;
-      if (!doc || !doc.querySelectorAll) return null;
-      var frames = doc.querySelectorAll("iframe");
+      /* Shadow-piercing: the turnstile widget iframe lives in a (closed)
+         shadow root — the glass pane the orchestrate VM attaches. A
+         light-DOM querySelectorAll here returns [] while the widget's
+         messages keep arriving, so `event.source` resolved to null for
+         EVERY widget→parent message and the parent's turnstile listener
+         ignored them all ("Ignored message from unexpected source"),
+         the meow/food handshake never completed, and the widget was
+         torn down and re-rendered (31x) until a weak fallback clearance
+         was minted that the edge then refused on replay. The frame-boot
+         lane (__wrRuntimeFrameSrcs) always used __wrAllIframes(); the
+         sender resolver must use the same shadow-aware enumeration. */
+      var frames = __wrAllIframes();
       var wantCb = (want.match(/[?&]cb=([^&]*)/) || [undefined, ""])[1];
       var wantPath = String(want).replace(/^https?:\/\/[^/]+/i, "");
       var best = null;
@@ -2155,6 +2183,19 @@
     emptyScript: new TrustedScript(""),
     get defaultPolicy() { return __ttDefaultPolicy; },
     set defaultPolicy(p) { __ttDefaultPolicy = p || null; },
+    /* Chrome's TrustedTypePolicyFactory surface (WICG Trusted Types):
+       getPolicyNames() and isHTMLElement are part of the shipped API.
+       The CF challenge's widget reads the policy table after creating its
+       passthrough policies; a missing getPolicyNames threw inside the
+       widget's VM and the attestation never fired. */
+    getPolicyNames: function () {
+      var names = [];
+      for (var k in __ttPolicies) {
+        if (Object.prototype.hasOwnProperty.call(__ttPolicies, k)) names.push(k);
+      }
+      return names;
+    },
+    isHTMLElement: function (v) { return !!(v && v.nodeType === 1); },
     __violations: __ttViolations
   };
   (function __wrapEval() {
@@ -4479,10 +4520,10 @@ var pos = (st.position || "").toLowerCase();
   var __htmlCollectionRecords = new WeakMap();
   var __documentScriptsCollections = new WeakMap();
   function __htmlCollectionItems(receiver) {
-    var getItems = __htmlCollectionRecords.get(receiver);
+    var getItems = __SNAP_wmapGet.call(__htmlCollectionRecords, receiver);
     if (!getItems) throw new TypeError("Illegal invocation");
     var items = getItems();
-    return Array.isArray(items) ? items : [];
+    return __SNAP_arrIsArray(items) ? items : [];
   }
   function __htmlCollectionNamedItem(items, name) {
     if (!name) return null;
@@ -4501,8 +4542,8 @@ var pos = (st.position || "").toLowerCase();
       if (!el || el.nodeType !== 1) continue;
       var id = el.id != null ? String(el.id) : "";
       var name = el.getAttribute ? String(el.getAttribute("name") || "") : "";
-      if (id && names.indexOf(id) < 0) names.push(id);
-      if (name && names.indexOf(name) < 0) names.push(name);
+      if (id && __SNAP_arrIndexOf.call(names, id) < 0) __SNAP_arrPush.call(names, id);
+      if (name && __SNAP_arrIndexOf.call(names, name) < 0) __SNAP_arrPush.call(names, name);
     }
     return names;
   }
@@ -4534,32 +4575,37 @@ var pos = (st.position || "").toLowerCase();
   });
   function __createHTMLCollection(getItems) {
     var target = Object.create(HTMLCollection.prototype);
-    var collection = new Proxy(target, {
+    var collection = new __SNAP_Proxy(target, {
       get: function (object, property, receiver) {
         var items = __htmlCollectionItems(receiver);
         var index = __htmlCollectionIndex(property);
-        if (index >= 0) return items[index];
-        if (typeof property === "string" && !Reflect.has(object, property)) {
+        if (index >= 0 && index < items.length) return items[index];
+        if (typeof property === "string" && !__SNAP_reflectHas(object, property)) {
           var named = __htmlCollectionNamedItem(items, property);
           if (named) return named;
         }
-        return Reflect.get(object, property, receiver);
+        return __SNAP_reflectGet(object, property, receiver);
       },
       has: function (object, property) {
         var items = __htmlCollectionItems(collection);
         var index = __htmlCollectionIndex(property);
-        if (index >= 0) return index < items.length;
-        if (typeof property === "string" && !Reflect.has(object, property) &&
+        if (index >= 0 && index < items.length) return true;
+        if (typeof property === "string" && !__SNAP_reflectHas(object, property) &&
             __htmlCollectionNamedItem(items, property)) return true;
-        return Reflect.has(object, property);
+        return __SNAP_reflectHas(object, property);
       },
       ownKeys: function (object) {
         var items = __htmlCollectionItems(collection);
         var keys = [];
-        for (var i = 0; i < items.length; i++) keys.push(String(i));
+        for (var i = 0; i < items.length; i++) __SNAP_arrPush.call(keys, String(i));
+        var ownKeys = __SNAP_reflectOwnKeys(object);
+        for (var oi = 0; oi < ownKeys.length; oi++) {
+          if (__SNAP_arrIndexOf.call(keys, ownKeys[oi]) < 0) __SNAP_arrPush.call(keys, ownKeys[oi]);
+        }
         var names = __htmlCollectionPropertyNames(items);
         for (var ni = 0; ni < names.length; ni++) {
-          if (keys.indexOf(names[ni]) < 0 && !Reflect.has(object, names[ni])) keys.push(names[ni]);
+          if (__SNAP_arrIndexOf.call(keys, names[ni]) < 0 &&
+              !__SNAP_reflectHas(object, names[ni])) __SNAP_arrPush.call(keys, names[ni]);
         }
         return keys;
       },
@@ -4569,39 +4615,39 @@ var pos = (st.position || "").toLowerCase();
         if (index >= 0 && index < items.length) {
           return { value: items[index], writable: false, enumerable: true, configurable: true };
         }
-        if (typeof property === "string" && !Reflect.has(object, property)) {
+        if (typeof property === "string" && !__SNAP_reflectHas(object, property)) {
           var named = __htmlCollectionNamedItem(items, property);
           if (named) return { value: named, writable: false, enumerable: false, configurable: true };
         }
-        return Reflect.getOwnPropertyDescriptor(object, property);
+        return __SNAP_gOPD(object, property);
       },
       set: function (object, property, value, receiver) {
         var index = __htmlCollectionIndex(property);
-        if (index >= 0 || property === "length") return false;
-        if (typeof property === "string" && !Reflect.has(object, property) &&
+        if ((index >= 0 && index < __htmlCollectionItems(collection).length) || property === "length") return false;
+        if (typeof property === "string" && !__SNAP_reflectHas(object, property) &&
             __htmlCollectionNamedItem(__htmlCollectionItems(collection), property)) return false;
-        return Reflect.set(object, property, value, receiver);
+        return __SNAP_reflectSet(object, property, value, receiver);
       },
       deleteProperty: function (object, property) {
         var index = __htmlCollectionIndex(property);
-        if (index >= 0) return false;
-        if (typeof property === "string" && !Reflect.has(object, property) &&
+        if (index >= 0 && index < __htmlCollectionItems(collection).length) return false;
+        if (typeof property === "string" && !__SNAP_reflectHas(object, property) &&
             __htmlCollectionNamedItem(__htmlCollectionItems(collection), property)) return false;
-        return Reflect.deleteProperty(object, property);
+        return __SNAP_reflectDelete(object, property);
       }
     });
-    __htmlCollectionRecords.set(collection, getItems);
+    __SNAP_wmapSet.call(__htmlCollectionRecords, collection, getItems);
     return collection;
   }
   Object.defineProperty(Document.prototype, "scripts", {
     get: function () {
-      var collection = __documentScriptsCollections.get(this);
+      var collection = __SNAP_wmapGet.call(__documentScriptsCollections, this);
       if (!collection) {
         var doc = this;
         collection = __createHTMLCollection(function () {
           return doc.querySelectorAll("script");
         });
-        __documentScriptsCollections.set(this, collection);
+        __SNAP_wmapSet.call(__documentScriptsCollections, this, collection);
       }
       return collection;
     },
@@ -12897,6 +12943,16 @@ var decl = new CSSStyleDeclaration(el);
       var s = new Element("#shadow-root", {}, []);
       s.nodeType = 11;
       s.host = this;
+      /* The connectedness walk (isConnected/contains) is a parentNode
+         chain walk. Without parentNode the chain DIES at the shadow root:
+         every element inside a shadow tree reported isConnected === false.
+         Turnstile's watchcat heartbeat gates on `state.wrapper.isConnected`
+         (api.js Qo): a false reading marked the widget "missing" on every
+         900ms tick, so the parent tore it down and re-rendered it (31
+         observed renders) — the challenge never completed and the edge
+         minted only a fallback clearance no client could replay. Per
+         spec, a shadow tree's connectedness is its HOST's connectedness. */
+      s.parentNode = this;
       s.mode = (init && init.mode) || "open";
       /* The returned root must be a ShadowRoot instance (Chrome contract)
          while keeping every Element method: ShadowRoot.prototype inherits
@@ -12963,9 +13019,27 @@ var decl = new CSSStyleDeclaration(el);
                program's parent->iframe handshake never completed and the
                interactive stage spin-waited forever. */
             var senderOrigin = (global.location && global.location.origin) || "";
+            /* Spec (HTML postMessage step 8): targetOrigin is matched
+               against the TARGET window's origin — the RECEIVER's, not
+               the sender's. The parent's turnstile code replies
+               `meow` with targetOrigin 'https://challenges.cloudflare.com'
+               (the widget's origin); comparing that against the PARENT's
+               origin made every such message die in this gate, the widget
+               never received its meow, and it re-sent `food` 1452 times
+               while turnstile tore the widget down and re-rendered it.
+               The receiver here is the iframe itself: resolve its origin
+               from its src attribute. */
+            var frameOrigin = "";
+            try {
+              var __fsrc = String(self.getAttribute && self.getAttribute("src") || "");
+              if (__fsrc && __fsrc.indexOf("http") === 0 && global.URL) {
+                frameOrigin = new global.URL(__fsrc).origin;
+              }
+            } catch (eO) { frameOrigin = ""; }
             var tOrig = String(targetOrigin || "*");
             if (tOrig !== "*" && tOrig !== "/" && tOrig !== "null"
-                && tOrig !== "about:blank" && tOrig !== senderOrigin) {
+                && tOrig !== "about:blank"
+                && (!frameOrigin || tOrig !== frameOrigin)) {
               return; /* spec: origin mismatch — the event does not fire */
             }
             Promise.resolve().then(function () {
@@ -12974,9 +13048,25 @@ var decl = new CSSStyleDeclaration(el);
                   data: data,
                   origin: senderOrigin,
                   source: global,
+                  ports: (t && t.ports && t.ports.length)
+                    ? t.ports.filter(function (p) { return p instanceof MessagePort; })
+                    : [],
                   isTrusted: true
                 });
                 cw.dispatchEvent(ev);
+                /* The frame realm SHARES this JS context (the injected-
+                   script lane runs frame documents here), so in-frame
+                   listeners registered via window.addEventListener live
+                   in the GLOBAL registry — not on the cw. A real browser
+                   delivers the message to the iframe's window; in this
+                   shared-context model that means the global registry
+                   must also see it, or the widget never receives the
+                   parent's `meow` and the handshake stalls at hellos
+                   (the turnstile widget re-rendered 31x for exactly
+                   this reason). Parent-side listeners ignore the echo:
+                   the event's source is the PARENT window, which fails
+                   every `event.source === widgetWindow` guard. */
+                global.dispatchEvent(ev);
               } catch (eMsg) {}
             });
           },
@@ -13107,13 +13197,29 @@ var decl = new CSSStyleDeclaration(el);
            (the widget iframe stayed an empty stub). Hydrate the tree into
            the frame's document; appendChild on the script elements queues
            them onto the injected-script lane, which the host drain runs. */
-        self.__injectFrameContent = function (treeJson) {
+        self.__injectFrameContent = function (treeJson, executeScripts) {
           try {
             var parsed = treeJson;
             if (typeof parsed === "string") { try { parsed = JSON.parse(parsed); } catch (eP) { parsed = null; } }
             if (!parsed) return false;
             var kids = (parsed && parsed.t === "document") ? (parsed.c || []).map(hydrateOne) : hydrate(parsed);
             kids = [].concat.apply([], kids).filter(Boolean);
+            if (executeScripts === false) {
+              /* DOM-only hydration: the real frame realm owns script
+                 execution for this document. Mark every script element
+                 so the appendChild hook (__noteInjectedScripts) does not
+                 queue a duplicate machine into THIS realm. */
+              var markNoExec = function (node) {
+                if (!node) return;
+                if (node.childNodes && node.childNodes.length) {
+                  for (var mi = 0; mi < node.childNodes.length; mi++) markNoExec(node.childNodes[mi]);
+                }
+                if (String(node.nodeName || "").toLowerCase() === "script") {
+                  try { node.__wrFrameNoExec = true; } catch (eMk) {}
+                }
+              };
+              for (var ki = 0; ki < kids.length; ki++) markNoExec(kids[ki]);
+            }
             while (doc.childNodes && doc.childNodes.length) { doc.removeChild(doc.childNodes[0]); }
             kids.forEach(function (k) { doc.appendChild(k); });
             doc.documentElement = doc.querySelector("html") || doc;
@@ -15281,7 +15387,17 @@ var decl = new CSSStyleDeclaration(el);
         loadEventStart: startTime + 149,
         loadEventEnd: startTime + 150
       },
-      getEntries: function () { return __resourceEntries.slice().concat(__markEntries); },
+      getEntries: function () {
+        /* Chrome's getEntries() returns EVERY entry type — the navigation
+           entry FIRST (a real document always has exactly one), then
+           resource/mark/measure entries in order. Returning only the
+           resource+mark slices produced an EMPTY list for a freshly
+           loaded document with no subresources yet — a shape no real
+           Chrome produces, and one the CF widget's VM reads directly
+           (its timing telemetry iterates getEntries()). */
+        var nav = this.getEntriesByType("navigation");
+        return nav.concat(__resourceEntries.slice()).concat(__markEntries);
+      },
       getEntriesByType: function (t) {
         if (t === "resource") return __resourceEntries.slice();
         if (t === "mark") return __markEntries.filter(function (e) { return e.entryType === "mark"; });
@@ -16340,8 +16456,7 @@ var decl = new CSSStyleDeclaration(el);
         globalThis.__WR_WINDOW_MSGS = globalThis.__WR_WINDOW_MSGS || [];
         if (globalThis.__WR_WINDOW_MSGS.length < 12) {
           var matched = null;
-          var frames = (global.document && global.document.querySelectorAll)
-            ? global.document.querySelectorAll("iframe") : [];
+          var frames = __wrAllIframes();
           for (var fi = 0; fi < frames.length; fi++) {
             if (frames[fi].contentWindow === resolvedSource) {
               matched = fi;
@@ -16376,16 +16491,15 @@ var decl = new CSSStyleDeclaration(el);
          (window.frames["bframe"] → that iframe's contentWindow) plus a
          length. The bundle's channel machinery addresses frames by name
          through the parent's collection (parent.frames[name]); an empty
-         array made every such lookup undefined. */
+         array made every such lookup undefined. Shadow-aware: the widget
+         iframe lives in a shadow root, and the collection must see the
+         same set of frames the boot lane sees (__wrAllIframes). */
       get: function (_t, k) {
         if (k === "length") {
-          return (global.document && global.document.querySelectorAll)
-            ? global.document.querySelectorAll("iframe").length : 0;
+          return __wrAllIframes().length;
         }
         if (typeof k !== "string") return undefined;
-        var doc = global.document;
-        if (!doc || !doc.querySelectorAll) return undefined;
-        var iframes = doc.querySelectorAll("iframe");
+        var iframes = __wrAllIframes();
         for (var i = 0; i < iframes.length; i++) {
           var f = iframes[i];
           var nm = (f.getAttribute && (f.getAttribute("name") || f.getAttribute("id"))) || "";

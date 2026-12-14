@@ -1576,8 +1576,22 @@ impl Runtime {
             let tree = crate::tree::html_to_tree(&body);
             let body_json = serde_json::to_string(&tree)
                 .unwrap_or_else(|_| serde_json::to_string(&body).unwrap_or_default());
+            // SINGLE-EXECUTOR CONTRACT: a runtime iframe's scripts execute in
+            // its REAL frame realm (the session registers one for every
+            // runtime iframe — ensure_frame_docs is shadow-aware). Hydrating
+            // the DOM into the parent-side cw AND executing the scripts here
+            // ran a SECOND widget state machine in the parent's context: two
+            // machines answered the CF parent's meow/food handshake with
+            // colliding sequence numbers, the handshake never validated, and
+            // turnstile tore the widget down and re-rendered it (31 observed
+            // renders) until the edge minted a fallback clearance that no
+            // client — including byte-perfect curl_cffi chrome146 — could
+            // replay (verified: the minted cf_clearance 403s for curl_cffi
+            // too). executeScripts=false keeps the DOM shell + the element's
+            // `load` event (the parent gates on it) and leaves script
+            // execution to the real realm.
             let _ = self.engine.eval(&format!(
-                "if (typeof globalThis.__wrHydrateFrame === 'function') globalThis.__wrHydrateFrame({src_json}, {body_json}); true"
+                "if (typeof globalThis.__wrHydrateFrame === 'function') globalThis.__wrHydrateFrame({src_json}, {body_json}, false); true"
             ));
             self.engine.pump_jobs();
         }
