@@ -982,6 +982,8 @@ impl Runtime {
 
         let ua = crate::persona::PERSONA_UA;
         engine.eval(&format!("globalThis.__WR_UA = {}; true", json!(ua)))?;
+        let sec_ch_ua = crate::persona::PERSONA_SEC_CH_UA;
+        engine.eval(&format!("globalThis.__WR_SEC_CH_UA = {}; true", json!(sec_ch_ua)))?;
         // Coherence: the host's REAL local timezone (see local_time_zone).
         let tz = local_time_zone().unwrap_or_else(|| "UTC".to_string());
         engine.eval(&format!("globalThis.__wrLocalTimeZone = {}; true", json!(tz)))?;
@@ -2462,6 +2464,129 @@ mod tests {
         assert_eq!(res, "object");
         let res2 = rt.eval("document.querySelector('title').textContent").unwrap();
         assert_eq!(res2, "Test");
+    }
+
+    #[test]
+    fn test_runtime_navigator_webdriver_and_ua_data_match_persona() {
+        let client = Client::new();
+        let mut rt = Runtime::new(client, "https://duckduckgo.com/html/").unwrap();
+        rt.load_document(
+            include_str!("../../tests/fixtures/ddg_anomaly_challenge.html"),
+            "https://duckduckgo.com/html/",
+        )
+        .unwrap();
+
+        let raw = rt
+            .eval(r#"JSON.stringify({
+                constructor: typeof Navigator,
+                tag: Object.prototype.toString.call(navigator),
+                instance: typeof Navigator === "function" && navigator instanceof Navigator,
+                ownWebdriver: Object.prototype.hasOwnProperty.call(navigator, "webdriver"),
+                webdriver: navigator.webdriver,
+                readonly: typeof Navigator === "function" &&
+                    typeof Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver").set === "undefined",
+                getterReturnsFalseOnNavigator: Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver").get.call(navigator) === false,
+                prototypeGetterRejectsWrongReceiver: (function () {
+                    try { Navigator.prototype.webdriver; } catch (e) { return e instanceof TypeError; }
+                    return false;
+                })(),
+                legacyPrototypeGetterRejectsWrongReceiver: (function () {
+                    try { navigator.__proto__.webdriver; } catch (e) { return e instanceof TypeError; }
+                    return false;
+                })(),
+                illegalConstructor: (function () {
+                    if (typeof Navigator !== "function") return false;
+                    try { new Navigator(); } catch (e) { return e instanceof TypeError && e.message === "Illegal constructor"; }
+                    return false;
+                })(),
+                extensible: Object.isExtensible(navigator),
+                language: navigator.language,
+                hasPermissions: typeof navigator.permissions.query === "function",
+                challengeTitle: document.querySelector(".anomaly-modal__title").textContent,
+                brands: navigator.userAgentData.brands,
+                secChUa: globalThis.__WR_SEC_CH_UA
+            })"#)
+            .unwrap();
+        let got: Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(got["constructor"], "function");
+        assert_eq!(got["tag"], "[object Navigator]");
+        assert_eq!(got["instance"], true);
+        assert_eq!(got["ownWebdriver"], false);
+        assert_eq!(got["webdriver"], false);
+        assert_eq!(got["readonly"], true);
+        assert_eq!(got["getterReturnsFalseOnNavigator"], true);
+        assert_eq!(got["prototypeGetterRejectsWrongReceiver"], true);
+        assert_eq!(got["legacyPrototypeGetterRejectsWrongReceiver"], true);
+        assert_eq!(got["illegalConstructor"], true);
+        assert_eq!(got["extensible"], true);
+        assert_eq!(got["language"], "en-US");
+        assert_eq!(got["hasPermissions"], true);
+        assert_eq!(got["challengeTitle"], "Unfortunately, bots use DuckDuckGo too.");
+        assert_eq!(got["secChUa"], crate::persona::PERSONA_SEC_CH_UA);
+        assert_eq!(
+            got["brands"],
+            serde_json::json!([
+                {"brand": "Chromium", "version": "146"},
+                {"brand": "Not-A.Brand", "version": "24"},
+                {"brand": "Google Chrome", "version": "146"}
+            ])
+        );
+
+        let scripts: Value = serde_json::from_str(
+            &rt.eval(
+                r#"JSON.stringify((function () {
+                    var collection = document.scripts;
+                    var sameObject = collection === document.scripts;
+                    var node = document.createElement("script");
+                    node.id = "runtime-probe-script";
+                    document.head.appendChild(node);
+                    var afterAppend = collection.length;
+                    var indexed = collection[0] === node && collection.item(0) === node;
+                    var named = collection.namedItem("runtime-probe-script") === node &&
+                        collection["runtime-probe-script"] === node;
+                    document.head.removeChild(node);
+                    return {
+                        instance: collection instanceof HTMLCollection,
+                        tag: Object.prototype.toString.call(collection),
+                        sameObject: sameObject,
+                        afterAppend: afterAppend,
+                        indexed: indexed,
+                        named: named,
+                        afterRemove: collection.length,
+                        iterable: typeof collection[Symbol.iterator]
+                    };
+                })())"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scripts["instance"], true);
+        assert_eq!(scripts["tag"], "[object HTMLCollection]");
+        assert_eq!(scripts["sameObject"], true);
+        assert_eq!(scripts["afterAppend"], 1);
+        assert_eq!(scripts["indexed"], true);
+        assert_eq!(scripts["named"], true);
+        assert_eq!(scripts["afterRemove"], 0);
+        assert_eq!(scripts["iterable"], "undefined");
+
+        rt.eval(
+            "globalThis.__navigatorFullVersionList = null; navigator.userAgentData.getHighEntropyValues(['fullVersionList']).then(function (v) { globalThis.__navigatorFullVersionList = v.fullVersionList; });",
+        )
+        .unwrap();
+        rt.engine.pump_jobs();
+        let full: Value = serde_json::from_str(
+            &rt.eval("JSON.stringify(globalThis.__navigatorFullVersionList)").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            serde_json::json!([
+                {"brand": "Chromium", "version": "146.0.0.0"},
+                {"brand": "Not-A.Brand", "version": "24.0.0.0"},
+                {"brand": "Google Chrome", "version": "146.0.0.0"}
+            ])
+        );
     }
 
     #[test]

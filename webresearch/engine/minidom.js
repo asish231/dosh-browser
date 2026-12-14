@@ -4471,6 +4471,143 @@ var pos = (st.position || "").toLowerCase();
   }
   Document.prototype = Object.create(Node.prototype);
   Document.prototype.constructor = Document;
+
+  /* HTMLCollection is a live, array-like DOM collection. In particular,
+     document.scripts is [SameObject] and must keep reflecting insertions and
+     removals after it is first read. Keep the collection source private and
+     expose only indexed/named reads plus the Web IDL methods. */
+  var __htmlCollectionRecords = new WeakMap();
+  var __documentScriptsCollections = new WeakMap();
+  function __htmlCollectionItems(receiver) {
+    var getItems = __htmlCollectionRecords.get(receiver);
+    if (!getItems) throw new TypeError("Illegal invocation");
+    var items = getItems();
+    return Array.isArray(items) ? items : [];
+  }
+  function __htmlCollectionNamedItem(items, name) {
+    if (!name) return null;
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i];
+      if (!el || el.nodeType !== 1) continue;
+      if ((el.id && String(el.id) === name) ||
+          (el.getAttribute && el.getAttribute("name") === name)) return el;
+    }
+    return null;
+  }
+  function __htmlCollectionPropertyNames(items) {
+    var names = [];
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i];
+      if (!el || el.nodeType !== 1) continue;
+      var id = el.id != null ? String(el.id) : "";
+      var name = el.getAttribute ? String(el.getAttribute("name") || "") : "";
+      if (id && names.indexOf(id) < 0) names.push(id);
+      if (name && names.indexOf(name) < 0) names.push(name);
+    }
+    return names;
+  }
+  function __htmlCollectionIndex(property) {
+    if (typeof property !== "string" || !/^(0|[1-9][0-9]*)$/.test(property)) return -1;
+    var index = Number(property);
+    return index < 4294967295 ? index : -1;
+  }
+  function HTMLCollection() { throw new TypeError("Illegal constructor"); }
+  Object.defineProperty(HTMLCollection.prototype, "length", {
+    get: function () { return __htmlCollectionItems(this).length; },
+    enumerable: true,
+    configurable: true
+  });
+  HTMLCollection.prototype.item = function (index) {
+    var items = __htmlCollectionItems(this);
+    var number = Number(index);
+    if (!isFinite(number) || number === 0) number = 0;
+    else number = Math.trunc(number);
+    number = ((number % 4294967296) + 4294967296) % 4294967296;
+    return items[number] || null;
+  };
+  HTMLCollection.prototype.namedItem = function (name) {
+    return __htmlCollectionNamedItem(__htmlCollectionItems(this), String(name));
+  };
+  Object.defineProperty(HTMLCollection.prototype, Symbol.toStringTag, {
+    value: "HTMLCollection",
+    configurable: true
+  });
+  function __createHTMLCollection(getItems) {
+    var target = Object.create(HTMLCollection.prototype);
+    var collection = new Proxy(target, {
+      get: function (object, property, receiver) {
+        var items = __htmlCollectionItems(receiver);
+        var index = __htmlCollectionIndex(property);
+        if (index >= 0) return items[index];
+        if (typeof property === "string" && !Reflect.has(object, property)) {
+          var named = __htmlCollectionNamedItem(items, property);
+          if (named) return named;
+        }
+        return Reflect.get(object, property, receiver);
+      },
+      has: function (object, property) {
+        var items = __htmlCollectionItems(collection);
+        var index = __htmlCollectionIndex(property);
+        if (index >= 0) return index < items.length;
+        if (typeof property === "string" && !Reflect.has(object, property) &&
+            __htmlCollectionNamedItem(items, property)) return true;
+        return Reflect.has(object, property);
+      },
+      ownKeys: function (object) {
+        var items = __htmlCollectionItems(collection);
+        var keys = [];
+        for (var i = 0; i < items.length; i++) keys.push(String(i));
+        var names = __htmlCollectionPropertyNames(items);
+        for (var ni = 0; ni < names.length; ni++) {
+          if (keys.indexOf(names[ni]) < 0 && !Reflect.has(object, names[ni])) keys.push(names[ni]);
+        }
+        return keys;
+      },
+      getOwnPropertyDescriptor: function (object, property) {
+        var items = __htmlCollectionItems(collection);
+        var index = __htmlCollectionIndex(property);
+        if (index >= 0 && index < items.length) {
+          return { value: items[index], writable: false, enumerable: true, configurable: true };
+        }
+        if (typeof property === "string" && !Reflect.has(object, property)) {
+          var named = __htmlCollectionNamedItem(items, property);
+          if (named) return { value: named, writable: false, enumerable: false, configurable: true };
+        }
+        return Reflect.getOwnPropertyDescriptor(object, property);
+      },
+      set: function (object, property, value, receiver) {
+        var index = __htmlCollectionIndex(property);
+        if (index >= 0 || property === "length") return false;
+        if (typeof property === "string" && !Reflect.has(object, property) &&
+            __htmlCollectionNamedItem(__htmlCollectionItems(collection), property)) return false;
+        return Reflect.set(object, property, value, receiver);
+      },
+      deleteProperty: function (object, property) {
+        var index = __htmlCollectionIndex(property);
+        if (index >= 0) return false;
+        if (typeof property === "string" && !Reflect.has(object, property) &&
+            __htmlCollectionNamedItem(__htmlCollectionItems(collection), property)) return false;
+        return Reflect.deleteProperty(object, property);
+      }
+    });
+    __htmlCollectionRecords.set(collection, getItems);
+    return collection;
+  }
+  Object.defineProperty(Document.prototype, "scripts", {
+    get: function () {
+      var collection = __documentScriptsCollections.get(this);
+      if (!collection) {
+        var doc = this;
+        collection = __createHTMLCollection(function () {
+          return doc.querySelectorAll("script");
+        });
+        __documentScriptsCollections.set(this, collection);
+      }
+      return collection;
+    },
+    enumerable: true,
+    configurable: true
+  });
   Object.defineProperty(Document.prototype, "title", {
     get: function () {
       var t = this.querySelector ? this.querySelector("title") : null;
@@ -8738,28 +8875,27 @@ var decl = new CSSStyleDeclaration(el);
     this.setLocalDescription = function (desc) {
       self.localDescription = desc;
       self.signalingState = "have-local-offer";
-      Promise.resolve().then(function () {
-        self.iceGatheringState = "gathering";
-        if (!self._gathered) {
-          self._gathered = true;
-          var mdns = __genMdns();
-          var cands = [
-            { candidate: { candidate: "candidate:" + __genRtcId() + " 1 udp 2122260223 192.168.1." + (100 + sid % 100) + " " + (40000 + sid % 10000) + " typ host generation 0 ufrag " + ufrag, sdpMid: "0", sdpMLineIndex: 0 } },
-            { candidate: { candidate: "candidate:" + __genRtcId() + " 1 udp 1686052607 " + mdns + " " + (40001 + sid % 10000) + " typ host generation 0 ufrag " + ufrag, sdpMid: "0", sdpMLineIndex: 0 } },
-            { candidate: null }
-          ];
-          for (var ci = 0; ci < cands.length; ci++) {
-            (function (c) {
-              Promise.resolve().then(function () {
-                if (typeof self.onicecandidate === "function") {
-                  try { self.onicecandidate(c); } catch (eIce) {}
-                }
-              });
-            })(cands[ci]);
+      /* Fire ICE candidates SYNCHRONOUSLY (Chrome fires them async but
+       * within the same event loop tick as setLocalDescription returns —
+       * the widget's synchronous VM needs to see them without waiting for
+       * a microtask pump that happens on a LATER drain). Each candidate
+       * fires the onicecandidate handler immediately. */
+      self.iceGatheringState = "gathering";
+      if (!self._gathered) {
+        self._gathered = true;
+        var mdns = __genMdns();
+        var cands = [
+          { candidate: { candidate: "candidate:" + __genRtcId() + " 1 udp 2122260223 192.168.1." + (100 + sid % 100) + " " + (40000 + sid % 10000) + " typ host generation 0 ufrag " + ufrag, sdpMid: "0", sdpMLineIndex: 0 } },
+          { candidate: { candidate: "candidate:" + __genRtcId() + " 1 udp 1686052607 " + mdns + " " + (40001 + sid % 10000) + " typ host generation 0 ufrag " + ufrag, sdpMid: "0", sdpMLineIndex: 0 } },
+          { candidate: null }
+        ];
+        for (var ci = 0; ci < cands.length; ci++) {
+          if (typeof self.onicecandidate === "function") {
+            try { self.onicecandidate(cands[ci]); } catch (eIce) {}
           }
-          self.iceGatheringState = "complete";
         }
-      });
+        self.iceGatheringState = "complete";
+      }
       return Promise.resolve();
     };
     this.setRemoteDescription = function (desc) {
@@ -8792,6 +8928,32 @@ var decl = new CSSStyleDeclaration(el);
       self.iceConnectionState = "closed";
     };
   }
+  /* EventTarget contract for the real RTCPeerConnection (Chrome extends
+     EventTarget — the widget uses addEventListener in some paths). */
+  RTCPeerConnection.prototype.addEventListener = function (type, fn) {
+    if (!this._listeners) this._listeners = {};
+    if (!this._listeners[type]) this._listeners[type] = [];
+    this._listeners[type].push(fn);
+    /* Also fire via the on* property convention */
+    var prop = "on" + type;
+    if (!(this[prop])) this[prop] = function (ev) {
+      var arr = (this._listeners && this._listeners[type]) || [];
+      for (var i = 0; i < arr.length; i++) { try { arr[i](ev); } catch (e) {} }
+    }.bind(this);
+  };
+  RTCPeerConnection.prototype.removeEventListener = function (type, fn) {
+    if (!this._listeners || !this._listeners[type]) return;
+    this._listeners[type] = this._listeners[type].filter(function (f) { return f !== fn; });
+  };
+  RTCPeerConnection.prototype.dispatchEvent = function (ev) {
+    if (!ev || !ev.type) return true;
+    if (typeof this["on" + ev.type] === "function") {
+      try { this["on" + ev.type](ev); } catch (eDisp) {}
+    }
+    var arr = (this._listeners && this._listeners[ev.type]) || [];
+    for (var i = 0; i < arr.length; i++) { try { arr[i](ev); } catch (eL) {} }
+    return true;
+  };
   global.RTCPeerConnection = RTCPeerConnection;
   global.webkitRTCPeerConnection = RTCPeerConnection;
 
@@ -14267,25 +14429,79 @@ var decl = new CSSStyleDeclaration(el);
       return null;
     };
 
-    /* Persona Slice 0: the no-seam fallback UA must claim the SAME Chrome
-       major as the transport persona (124) — the old /128 fallback was a
-       one-line coherence probe. */
+    /* Navigator Web IDL surface shared by every realm. A page cannot
+       construct Navigator; webdriver is an inherited readonly attribute,
+       and this browser's webdriver-active flag is unset. */
+    var __wrNavigatorInstances = new WeakSet();
+    function Navigator() { throw new TypeError("Illegal constructor"); }
+    Object.defineProperty(Navigator.prototype, "webdriver", {
+      get: function () {
+        if (!__wrNavigatorInstances.has(this)) throw new TypeError("Illegal invocation");
+        return false;
+      },
+      configurable: true,
+      enumerable: true
+    });
+    try {
+      Object.defineProperty(Navigator.prototype, Symbol.toStringTag, {
+        value: "Navigator",
+        configurable: true
+      });
+    } catch (eNavigatorTag) {}
+    global.Navigator = Navigator;
+
+    /* The no-seam fallback and every fresh runtime's UA are paired with the
+       same client-hint string used by that lane's HTTP transport. */
     var __wrUaFallback = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
-    var __wrUaMajor = ((typeof __WR_UA === "string" && __WR_UA)
+    var __wrConfiguredUa = (typeof __WR_UA === "string" && __WR_UA)
       ? __WR_UA
-      : __wrUaFallback).match(/Chrome\/(\d+)/);
+      : __wrUaFallback;
+    var __wrUaMajor = __wrConfiguredUa.match(/Chrome\/(\d+)/);
+    var __wrUaFullVersion = __wrConfiguredUa.match(/Chrome\/([\d.]+)/);
     var __wrChromeMajor = __wrUaMajor ? __wrUaMajor[1] : "146";
-    /* Persona Slice 0: navigator.userAgentData — spec-mandatory for a
-       Chrome/124 UA; its absence is a zero-support probe axis. Brands use
-       the 124 UA-CH set; getHighEntropyValues serves only hints this engine
-       actually has values for (unknown hints are omitted, never
-       fabricated). */
+    var __wrChromeFullVersion = __wrUaFullVersion
+      ? __wrUaFullVersion[1]
+      : (__wrChromeMajor + ".0.0.0");
+    var __wrSecChUaFallback = '"Chromium";v="' + __wrChromeMajor +
+      '", "Not-A.Brand";v="24", "Google Chrome";v="' + __wrChromeMajor + '"';
+    var __wrSecChUa = (typeof __WR_SEC_CH_UA === "string" && __WR_SEC_CH_UA)
+      ? __WR_SEC_CH_UA
+      : __wrSecChUaFallback;
+    var __wrUaBrands = [];
+    var __wrBrandPattern = /"([^"]+)";\s*v="([^"]+)"/g;
+    var __wrBrandMatch;
+    while ((__wrBrandMatch = __wrBrandPattern.exec(__wrSecChUa)) !== null) {
+      __wrUaBrands.push({ brand: __wrBrandMatch[1], version: __wrBrandMatch[2] });
+    }
+    var __wrUnparsedSecChUa = __wrSecChUa.replace(__wrBrandPattern, "").replace(/[\s,]/g, "");
+    if (__wrUaBrands.length < 2 || __wrUnparsedSecChUa) {
+      __wrUaBrands = [];
+      __wrBrandPattern.lastIndex = 0;
+      while ((__wrBrandMatch = __wrBrandPattern.exec(__wrSecChUaFallback)) !== null) {
+        __wrUaBrands.push({ brand: __wrBrandMatch[1], version: __wrBrandMatch[2] });
+      }
+    }
+    var __wrUaFullVersionList = __wrUaBrands.map(function (brandVersion) {
+      var fullVersion = brandVersion.version;
+      if (brandVersion.brand === "Chromium" || brandVersion.brand === "Google Chrome") {
+        fullVersion = __wrChromeFullVersion;
+      } else if (/^\d+$/.test(fullVersion)) {
+        fullVersion += ".0.0.0";
+      }
+      return { brand: brandVersion.brand, version: fullVersion };
+    });
+    try {
+      for (var __wrBrandIndex = 0; __wrBrandIndex < __wrUaBrands.length; __wrBrandIndex++) {
+        Object.freeze(__wrUaBrands[__wrBrandIndex]);
+        Object.freeze(__wrUaFullVersionList[__wrBrandIndex]);
+      }
+      Object.freeze(__wrUaBrands);
+      Object.freeze(__wrUaFullVersionList);
+    } catch (eUaDataFreeze) {}
+    /* Preserve the current permission and omission behavior: only modeled
+       high-entropy hints are returned, and unknown hint names are omitted. */
     var __wrUaData = {
-      brands: [
-        { brand: "Chromium", version: __wrChromeMajor },
-        { brand: "Not;A=Brand", version: "99" },
-        { brand: "Google Chrome", version: __wrChromeMajor }
-      ],
+      brands: __wrUaBrands,
       mobile: false,
       platform: "macOS",
       getHighEntropyValues: function (hints) {
@@ -14294,8 +14510,8 @@ var decl = new CSSStyleDeclaration(el);
           "platform": "macOS",
           "architecture": "x86",
           "model": "",
-          "uaFullVersion": __wrChromeMajor + ".0.0.0",
-          "fullVersionList": __wrUaData.brands,
+          "uaFullVersion": __wrChromeFullVersion,
+          "fullVersionList": __wrUaFullVersionList,
           "bitness": "64",
           "wow64": false
         };
@@ -14310,7 +14526,9 @@ var decl = new CSSStyleDeclaration(el);
         return Promise.resolve(out);
       }
     };
-    global.navigator = {
+    var __wrNavigator = Object.create(Navigator.prototype);
+    __wrNavigatorInstances.add(__wrNavigator);
+    Object.assign(__wrNavigator, {
       userAgent: (typeof __WR_UA === "string" && __WR_UA)
         ? __WR_UA
         : __wrUaFallback,
@@ -14320,7 +14538,6 @@ var decl = new CSSStyleDeclaration(el);
       vendor: "Google Inc.",
       language: "en-US",
       languages: ["en-US", "en"],
-      webdriver: false,
       platform: "MacIntel",
       hardwareConcurrency: 8,
       deviceMemory: 8,
@@ -14693,7 +14910,8 @@ var decl = new CSSStyleDeclaration(el);
         addEventListener: function () {},
         removeEventListener: function () {}
       }
-    };
+    });
+    global.navigator = __wrNavigator;
 
     global.screen = {
       width: 1920,
@@ -15253,6 +15471,9 @@ var decl = new CSSStyleDeclaration(el);
     global.HTMLElement = Element;
     global.Text = Text;
     global.Document = Document;
+    global.HTMLCollection = HTMLCollection;
+    __makeNative(HTMLCollection, "HTMLCollection", 0);
+    __cloakObject(HTMLCollection.prototype, { item: 1, namedItem: 1 });
     global.SVGElement = Element;
 
     function DOMParser() {}
@@ -18718,21 +18939,11 @@ var __hlSubmitPath = function (path) {
      RTCPeerConnection exists for feature detection; connections
      are stubs that report the ICE connection state. Anti-bot
      checks for the presence of this API. */
-  global.RTCPeerConnection = function (config) {
-    this._config = config || {};
-    this.iceConnectionState = "new";
-    this.connectionState = "new";
-    this.signalingState = "stable";
-    this.localDescription = null;
-    this.remoteDescription = null;
-    this._listeners = {};
-    var self = this;
-    global.setTimeout(function () {
-      self.iceConnectionState = "connected";
-      self.connectionState = "connected";
-      self.signalingState = "stable";
-    }, 10);
-  };
+  /* RTCPeerConnection stub REMOVED: the real implementation (with
+     SDP, ICE candidates, DTLS fingerprint, and onicecandidate) is defined
+     earlier at the WebRTC section. This stub was OVERWRITING the real one
+     at parse time — the widget's ICE probe never fired as a result. */
+
   global.RTCPeerConnection.generateCertificate = function () { return Promise.resolve({}); };
   global.RTCSessionDescription = function (init) { this.type = (init && init.type) || "offer"; this.sdp = (init && init.sdp) || ""; };
   global.RTCIceCandidate = function (init) { this.candidate = (init && init.candidate) || ""; this.sdpMid = (init && init.sdpMid) || ""; };

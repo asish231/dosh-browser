@@ -1,0 +1,7 @@
+- [x] Refresh skill and repository guidance; inspect current worktree — status: done (evidence: evidence.md#baseline)
+- [x] Reproduce the page-visible Navigator and DDG challenge observations — status: done (evidence: evidence.md#live-baseline)
+- [x] Map runtime, persona configuration, callers, and tests — status: done (evidence: evidence.md#context-map)
+- [x] Challenge native implementation plan and record risks — status: done (evidence: evidence.md#plan-review)
+- [x] Add regressions for Navigator prototype, UAData coherence, and `document.scripts` collection behavior — status: done (evidence: evidence.md#targeted-regressions)
+- [x] Implement browser-native Navigator, UAData, and live HTMLCollection behavior — status: done (evidence: evidence.md#targeted-regressions)
+- [ ] Run requested verification and inspect final diff — status: in progress (evidence: evidence.md#verification)

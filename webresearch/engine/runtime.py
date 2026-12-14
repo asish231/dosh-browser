@@ -1347,8 +1347,13 @@ async def run_scripts(
         except Exception:
             pass
     else:
+        # __load constructs Navigator from these realm inputs, so use the
+        # same request headers before the document is loaded. Keep the UA at
+        # its existing lifecycle seam and pass UA-CH beside it.
         ua = client.headers.get("user-agent", "")
-        ctx.eval(f"globalThis.__WR_UA = {json.dumps(ua)};")
+        sec_ch_ua = client.headers.get("sec-ch-ua", "")
+        ctx.eval(f"globalThis.__WR_UA = {json.dumps(ua)}; true")
+        ctx.eval(f"globalThis.__WR_SEC_CH_UA = {json.dumps(sec_ch_ua)}; true")
         ctx.eval("globalThis.__WR_MODS = {};")
         ctx.eval(f"globalThis.__WR_DEVICE = {json.dumps(_device_block())};")
         # Child-frame realms get the parent bridge; top-level documents get
