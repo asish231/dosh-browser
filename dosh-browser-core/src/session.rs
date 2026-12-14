@@ -2376,8 +2376,12 @@ impl Session {
                     None => "[]".to_string(),
                 };
                 let js = format!(
-                    "if (typeof window.__receiveMessage === 'function') \
-                     window.__receiveMessage({data}, {origin}, {torigin}, {source}, {ports});",
+                    "if (typeof window.__receiveMessage === 'function') {{ \
+                       try {{ window.__receiveMessage({data}, {origin}, {torigin}, {source}, {ports}); }} catch (eF2p) {{ \
+                         globalThis.__wrF2PErrs = globalThis.__wrF2PErrs || []; \
+                         globalThis.__wrF2PErrs.push(String(eF2p && eF2p.message || eF2p).slice(0, 160)); \
+                       }} \
+                     }}",
                     data = data_json,
                     origin = origin_json,
                     torigin = target_origin_json,
