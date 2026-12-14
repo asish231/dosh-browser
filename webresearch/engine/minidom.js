@@ -808,6 +808,117 @@
     this.removeChild(old);
     return old;
   };
+  /* Node.parentElement — spec: the parent node when it is an ELEMENT,
+     null otherwise. Missing entirely: document.body.parentElement read as
+     null/undefined while every real browser returns the <html> element —
+     the CF turnstile api.js's requestExtraParams handler reads
+     O(document.body.parentElement) in its parameter bundle, the undefined
+     crashed the handler (a `.length` read on the helper's result), and the
+     extraParams reply never posted — the widget starved and declared
+     widgetStale. */
+  Object.defineProperty(Node.prototype, "parentElement", {
+    get: function () {
+      var p = this.parentNode;
+      return p && p.nodeType === 1 ? p : null;
+    },
+    configurable: true
+  });
+  /* ---- The element-traversal family (spec: ChildNode/ParentNode mixins).
+     previousElementSibling / nextElementSibling / firstElementChild /
+     lastElementChild / childElementCount were ALL missing — zero
+     occurrences. The CF turnstile api.js's widget-signature builder (_a)
+     walks previousElementSibling chains and the extraParams bundle reads
+     them via its helpers; every read returned undefined and the handler
+     crashed. */
+  Object.defineProperty(Node.prototype, "previousElementSibling", {
+    get: function () {
+      var sibs = this.parentNode ? __kidsOf(this.parentNode) : [];
+      for (var i = sibs.indexOf(this) - 1; i >= 0; i--) {
+        if (sibs[i].nodeType === 1) return sibs[i];
+      }
+      return null;
+    },
+    configurable: true
+  });
+  Object.defineProperty(Node.prototype, "nextElementSibling", {
+    get: function () {
+      var sibs = this.parentNode ? __kidsOf(this.parentNode) : [];
+      for (var i = sibs.indexOf(this) + 1; i < sibs.length; i++) {
+        if (sibs[i].nodeType === 1) return sibs[i];
+      }
+      return null;
+    },
+    configurable: true
+  });
+  Object.defineProperty(Node.prototype, "firstElementChild", {
+    get: function () {
+      var sibs = __kidsOf(this);
+      for (var i = 0; i < sibs.length; i++) {
+        if (sibs[i].nodeType === 1) return sibs[i];
+      }
+      return null;
+    },
+    configurable: true
+  });
+  Object.defineProperty(Node.prototype, "lastElementChild", {
+    get: function () {
+      var sibs = __kidsOf(this);
+      for (var i = sibs.length - 1; i >= 0; i--) {
+        if (sibs[i].nodeType === 1) return sibs[i];
+      }
+      return null;
+    },
+    configurable: true
+  });
+  Object.defineProperty(Node.prototype, "childElementCount", {
+    get: function () {
+      var sibs = __kidsOf(this);
+      var n = 0;
+      for (var i = 0; i < sibs.length; i++) {
+        if (sibs[i].nodeType === 1) n++;
+      }
+      return n;
+    },
+    configurable: true
+  });
+  /* ---- NodeFilter + the document traversal API (NodeIterator /
+     TreeWalker). The api.js's DOM-signature hasher (Oa) walks the subtree
+     with createNodeIterator(root, SHOW_ELEMENT | SHOW_TEXT) — the missing
+     API crashed the extraParams bundle build. */
+  var __NodeFilter = {
+    FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
+    SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4,
+    SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32,
+    SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256,
+    SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048
+  };
+  try { Object.defineProperty(__NodeFilter, Symbol.toStringTag, { value: "NodeFilter" }); } catch (eNf) {}
+  global.NodeFilter = __NodeFilter;
+  function __wrCollectTree(root, mask, out) {
+    var walk = function (n) {
+      var kids = n.childNodes || [];
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        var t = k.nodeType;
+        var bit = (t === 1 ? 1 : (t === 3 ? 4 : (t === 8 ? 128 : (t === 9 ? 256 : (t === 10 ? 512 : (t === 11 ? 1024 : 0))))));
+        if (bit && (mask & bit)) out.push(k);
+        walk(k);
+      }
+    };
+    walk(root);
+  }
+  function __wrNodeIterator(root, mask) {
+    var nodes = [];
+    __wrCollectTree(root, mask === undefined ? 0xFFFFFFFF : mask, nodes);
+    var idx = -1;
+    var it = {
+      root: root, whatToShow: mask === undefined ? 0xFFFFFFFF : mask,
+      nextNode: function () { idx++; return idx < nodes.length ? nodes[idx] : null; },
+      previousNode: function () { idx--; return idx >= 0 && idx < nodes.length ? nodes[idx] : null; }
+    };
+    try { Object.defineProperty(it, Symbol.toStringTag, { value: "NodeIterator" }); } catch (eIt) {}
+    return it;
+  }
   /* ---- ParentNode/ChildNode insertion methods ----
      Real production scripts call these (example.com's s.js calls
      document.body.prepend(...); GitHub and most React trees use append).
@@ -1337,6 +1448,33 @@
 
   function Element(tag, attrs, kids) {
     Node.call(this, 1, tag, attrs || {}, kids || []);
+    /* NamedNodeMap parity: real browsers make el.attributes ITERABLE —
+       [...el.attributes] yields {name, value} Attr records, and the CF
+       api.js's DOM-signature hasher iterates attributes with
+       attributes[Symbol.iterator]() (the for..of desugar). A plain object
+       threw "m.attributes[Symbol.iterator] is not a function" and killed
+       the extraParams bundle build after the transform fix. */
+    try {
+      var __attrsObj = this.attributes;
+      if (__attrsObj && __attrsObj[Symbol.iterator] === undefined) {
+        __attrsObj[Symbol.iterator] = function () {
+          var keys = [];
+          for (var k in __attrsObj) {
+            if (Object.prototype.hasOwnProperty.call(__attrsObj, k)) keys.push(k);
+          }
+          var i = 0;
+          return {
+            next: function () {
+              if (i < keys.length) {
+                var key = keys[i++];
+                return { value: { name: key, value: __attrsObj[key] }, done: false };
+              }
+              return { value: undefined, done: true };
+            }
+          };
+        };
+      }
+    } catch (eAttrIter) {}
     this.style = new Proxy(new CSSStyleDeclaration(this), __styleProxyHandler);
     if (this.attributes.style) {
       this.style.__parseFromAttr(this.attributes.style);
@@ -2758,6 +2896,16 @@
    * kerning-aware text metrics, smooth scroll, CSS transitions + @keyframes.
    * Disclosed limits: no Unicode bidi algorithm, no glyph shaping, no
    * animation events. Reported via __layoutInfo. */
+  var __NON_RENDERED = { head:1, style:1, script:1, title:1, meta:1, link:1, template:1, noscript:0 };
+  function __nonRendered(el) {
+    var tag = String((el && el.nodeName) || "").toLowerCase();
+    if (tag === "input") {
+      var type = el.getAttribute ? el.getAttribute("type") : (el.attributes && el.attributes.type);
+      if (String(type || "").toLowerCase() === "hidden") return true;
+    }
+    return !!__NON_RENDERED[tag];
+  }
+  try { global.__nonRendered = __nonRendered; } catch (e) {}
   var __BLOCK_TAGS = { address:1, article:1, aside:1, blockquote:1, body:1, br:0, canvas:0, dd:1, details:1, dialog:1, div:1, dl:1, dt:1, fieldset:1, figcaption:1, figure:1, footer:1, form:1, h1:1, h2:1, h3:1, h4:1, h5:1, h6:1, header:1, hgroup:1, hr:1, html:1, iframe:0, img:0, input:0, legend:1, li:1, main:1, nav:1, noscript:1, ol:1, option:0, output:0, p:1, pre:1, section:1, select:0, table:1, tbody:1, td:1, textarea:0, tfoot:1, th:1, thead:1, tr:1, ul:1, video:0, button:0 };
   var __REPLACED_TAGS = { img:1, iframe:1, canvas:1, video:1, input:1, select:1, textarea:1, button:1, object:1, embed:1 };
   function __parsePx(v, base, fontSize) {
@@ -3220,6 +3368,9 @@ borderSpacing: null,
       var prop2 = __normalizeProp(k2);
       if (prop2 in st) st[prop2] = inline[k2];
     }
+    /* HTML nodes with no rendered box remain non-rendered regardless of
+       author CSS. `input[type=hidden]` is likewise form data, never layout. */
+    if (__nonRendered(el)) st.display = "none";
     /* overflow is a shorthand: resolve the longhands the scroll lane and page
        code read (getComputedStyle(el).overflowY), unless a longhand already
        set them. */
@@ -3394,11 +3545,6 @@ var pos = (st.position || "").toLowerCase();
   /* The property-test twin: __glyphPositions' last entry ≡ __textWidth —
      both pure helpers, no trust surface. */
   try { global.__textWidthProbe = __textWidth; } catch (eTw) {}
-  var __NON_RENDERED = { head:1, style:1, script:1, title:1, meta:1, link:1, template:1, noscript:0 };
-  /* Live DOM nodeName is UPPERCASE ('STYLE'); the map keys are lowercase.
-     Normalize before every lookup or the exclusion never fires. */
-  function __nonRendered(el) { return __NON_RENDERED[String((el && el.nodeName) || '').toLowerCase()]; }
-  try { global.__nonRendered = __nonRendered; } catch (e) {}
   function __ensureLayout(doc) {
     var vw = (typeof global.innerWidth === "number" && global.innerWidth > 0) ? global.innerWidth : 1280;
     if (__SNAP_wmapGet.call(__LAYOUT_CACHE, doc) && __SNAP_wmapGet.call(__LAYOUT_CACHE, doc).vw === vw && __SNAP_wmapGet.call(__LAYOUT_CACHE, doc).v === __SNAP_wmapGet.call(__LAYOUT_VERSION, doc)) return __SNAP_wmapGet.call(__LAYOUT_CACHE, doc);
@@ -4904,6 +5050,21 @@ var pos = (st.position || "").toLowerCase();
       d.dispatchEvent(ev);
     } catch (e) {}
     return true;
+  };
+  Document.prototype.createNodeIterator = function (root, mask) {
+    return __wrNodeIterator(root, mask);
+  };
+  Document.prototype.createTreeWalker = function (root, mask) {
+    var nodes = [];
+    __wrCollectTree(root, mask === undefined ? 0xFFFFFFFF : mask, nodes);
+    var idx = nodes.length;
+    var walker = {
+      root: root, whatToShow: mask === undefined ? 0xFFFFFFFF : mask, currentNode: root,
+      nextNode: function () { idx++; if (idx < nodes.length) { this.currentNode = nodes[idx]; return nodes[idx]; } return null; },
+      previousNode: function () { idx--; if (idx >= 0 && idx < nodes.length) { this.currentNode = nodes[idx]; return nodes[idx]; } return null; }
+    };
+    try { Object.defineProperty(walker, Symbol.toStringTag, { value: "TreeWalker" }); } catch (eTw) {}
+    return walker;
   };
   Document.prototype.createElement = function (tag, options) {
     /* TEMPORARY diagnostic: the CF VM stage's exit path creates a SECOND
@@ -6651,6 +6812,16 @@ var decl = new CSSStyleDeclaration(el);
           for (var ak in el.__animProps) {
             if (el.__animProps[ak] != null) decl[ak] = String(el.__animProps[ak]);
           }
+        }
+        /* Chrome's computed style ALWAYS reports the used/default value for
+           these properties — an engine whose cascade produces no value
+           leaves them undefined and page code that reads them with string
+           methods crashes (the CF api.js's ni() reads
+           ti(computedStyle.transform) — ti calls .length on it — and the
+           undefined killed the whole requestExtraParams bundle). */
+        var __csDefaults = { transform: "none", contentVisibility: "visible" };
+        for (var dk in __csDefaults) {
+          if (decl[dk] == null) decl[dk] = __csDefaults[dk];
         }
       } finally {
         decl.__parsing = false;
@@ -16304,6 +16475,9 @@ var decl = new CSSStyleDeclaration(el);
       }
       (windowListeners[event.type] || []).slice().forEach(function (fn) {
         try {
+          if (event && event.type === "message") {
+            try { globalThis.__wrWalkLog = globalThis.__wrWalkLog || []; if (globalThis.__wrWalkLog.length < 40) globalThis.__wrWalkLog.push("walk: fn=" + String(fn).slice(0,40).replace(/\s+/g," ") + " ev=" + (event.data && event.data.event) + " t=" + event.isTrusted); } catch (eWlk) {}
+          }
           var ret = fn.call(global, event);
           if (event && event.type === "message") {
             globalThis.__WR_MSG_RETURNS = globalThis.__WR_MSG_RETURNS || [];
@@ -16923,9 +17097,10 @@ var decl = new CSSStyleDeclaration(el);
     var entries = [];
     var domSeq = 0;
     function collect(node, ctxPath) {
-      if (!node || node.nodeType !== 1) return;
+      if (!node || node.nodeType !== 1 || __nonRendered(node)) return;
       var seq = domSeq++;
       var cs = __computedStyle(node, rules, 16);
+      if (cs.display === "none") return;
       var entry = {
         node: node,
         path: ctxPath.slice(),
@@ -18374,6 +18549,7 @@ var __hlSubmitPath = function (path) {
       if (!el || el.nodeType !== 1) return;
       var seq = ++orderSeq;
       var tag = (el.nodeName || "").toLowerCase();
+      if (__nonRendered(el)) return;
       if (tag === "head" || tag === "script" || tag === "style" || tag === "meta" || tag === "link") return;
 
       var cs = (typeof global.getComputedStyle === "function") ? global.getComputedStyle(el) : {};
