@@ -844,7 +844,32 @@ impl Session {
         // 1. Fetch the URL through the central NetworkEngine (SSRF, rate limiting, cache, singleflight)
         // Bounded by the transport deadline (T_doc): the fetch cannot hang.
         let fetch_started = std::time::Instant::now();
-        let req = crate::network::NetworkRequest::new(url);
+        let mut req = crate::network::NetworkRequest::new(url);
+        // Chrome reload semantics on page-initiated navigations (the CF
+        // cleared-request contract): the challenge page fires
+        // location.reload() after the widget solves, and Chrome sends
+        // sec-fetch-site: same-origin + Referer + Cache-Control: max-age=0
+        // — NOT the address-bar "none" profile. The old code sent "none"
+        // on exactly the request CF scrutinizes hardest.
+        if mint_site == "goto_induced" {
+            let initiator = self.current_tab().url.clone();
+            let initiator_origin = crate::shell::get_origin(&initiator);
+            let target_origin = crate::shell::get_origin(url);
+            let site = if initiator_origin == target_origin && !initiator_origin.is_empty() {
+                "same-origin"
+            } else if !initiator_origin.is_empty() && !target_origin.is_empty() {
+                "cross-site"
+            } else {
+                "none"
+            };
+            req.headers.insert("sec-fetch-site".to_string(), site.to_string());
+            req.headers.insert("referer".to_string(), initiator.clone());
+            req.headers.insert("cache-control".to_string(), "max-age=0".to_string());
+            // Script-initiated reloads carry NO sec-fetch-user (MDN: sent
+            // only on user-activation-initiated requests). Set an empty
+            // marker so the dispatch can strip it.
+            req.headers.insert("sec-fetch-user".to_string(), "".to_string());
+        }
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(crate::nav_ledger::DEFAULT_T_DOC_MS as u64),
             self.network.fetch(req),

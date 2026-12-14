@@ -830,6 +830,13 @@ impl NetworkEngine {
                         .unwrap_or(HeaderValue::from_static("dosh-browser")),
                 );
                 for (k, v) in &req.headers {
+                    // Empty value = explicit "strip this header" marker
+                    // (the Chrome reload contract: sec-fetch-user is absent on
+                    // script-initiated navigations — MDN).
+                    if v.is_empty() {
+                        hop_headers.remove(k.as_str());
+                        continue;
+                    }
                     if let (Ok(kh), Ok(vh)) = (HeaderName::try_from(k.as_str()), HeaderValue::try_from(v.as_str())) {
                         hop_headers.insert(kh, vh);
                     }
@@ -840,6 +847,20 @@ impl NetworkEngine {
                         wreq::header::HeaderValue::from_str(&ordered),
                     ) {
                         hop_headers.insert(ck, cv);
+                    }
+                }
+                // Chrome 146 always sends accept-encoding on every request.
+                // The chrome_146 emulation profile includes it only under
+                // the emulation-compression feature — if the feature is off,
+                // the header silently vanishes from the wire, and a Chrome-UA
+                // GET without it is a textbook bot rule (the CF clearance
+                // validation sees it as the #1 non-browser signal).
+                if !hop_headers.contains_key("accept-encoding") {
+                    if let (Ok(ek), Ok(ev)) = (
+                        wreq::header::HeaderName::from_lowercase(b"accept-encoding"),
+                        wreq::header::HeaderValue::from_str("gzip, deflate, br, zstd"),
+                    ) {
+                        hop_headers.insert(ek, ev);
                     }
                 }
                 let mut builder_p = pclient.request(current_method.clone(), current_url.clone());

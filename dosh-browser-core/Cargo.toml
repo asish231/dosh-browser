@@ -10,8 +10,8 @@ doshgentv8-core = { path = "../doshgentv8/core" }
 # Topic 01 §2: the wreq parity lane (BoringSSL, the Chrome146 profile).
 # Feature-gated: the base build stays reqwest; a WR_TLS=parity selection on
 # a non-parity build refuses loudly instead of silently degrading.
-wreq = { version = "6.0.0-rc.29", optional = true }
-wreq-util = { version = "3.0.0-rc.12", optional = true }
+wreq = { version = "6.0.0-rc.29", optional = true, features = ["gzip", "brotli", "deflate", "zstd"] }
+wreq-util = { version = "3.0.0-rc.12", optional = true, features = ["emulation-compression"] }
 
 # HTTP & transport (replaces curl_cffi / httpx)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "stream", "json", "http2", "brotli", "gzip", "multipart"] }
