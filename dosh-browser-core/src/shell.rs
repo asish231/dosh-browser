@@ -2054,11 +2054,38 @@ pub async fn execute_command(
                         "challenge": d.is_challenge(),
                         "loaded_realm": session.frame_runtimes.contains_key(&d.ref_id),
                         "delivered_count": d.delivered_count,
+                        "pending_posts": session
+                            .frame_runtimes
+                            .get(&d.ref_id)
+                            .and_then(|rt| rt.seam.0.post_messages.lock().ok().map(|p| p.len()))
+                            .unwrap_or(0),
+                        "frame_timer_pending": session
+                            .frame_runtimes
+                            .get(&d.ref_id)
+                            .and_then(|rt| rt.engine.eval("globalThis.__wrTimerDelays ? globalThis.__wrTimerDelays() : '[]'").ok())
+                            .unwrap_or_default()
+                            .chars().take(40).collect::<String>(),
                         "error": d.error,
                     })
                 })
                 .collect();
-            Ok(serde_json::json!({ "frames": frames_view, "total": frames_view.len() }))
+            let tab_id = session.current_tab().id.clone();
+            let parent_pending = session
+                .runtimes
+                .get(&tab_id)
+                .and_then(|rt| rt.seam.0.post_messages.lock().ok().map(|p| p.len()))
+                .unwrap_or(0);
+            let parent_dropped = session
+                .runtimes
+                .get(&tab_id)
+                .and_then(|rt| rt.engine.eval("JSON.stringify((globalThis.__WR_WINDOW_MSGS || []).length)").ok())
+                .unwrap_or_default();
+            Ok(serde_json::json!({
+                "frames": frames_view,
+                "total": frames_view.len(),
+                "parent_pending_posts": parent_pending,
+                "parent_dropped_msgs": parent_dropped
+            }))
         }
         "tabs" => {
             if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
@@ -2165,7 +2192,18 @@ pub async fn execute_command(
             let url_need = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let text_need = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let ref_need = args.get("ref").and_then(|v| v.as_str()).unwrap_or("");
-            let timeout_secs = args.get("timeout").and_then(|v| v.as_f64()).unwrap_or(5.0).clamp(0.0, 30.0);
+            // A condition-less wait means "pump for this long" (an agent's
+            // settle). It must NOT report vacuous success on the first poll —
+            // every challenge continuation (timer callbacks, appended
+            // scripts, frame realms, message delivery) lives in the pump
+            // loop, so a 1-poll no-op starves the page. `ms` is accepted as
+            // a convenience alias (milliseconds).
+            let has_condition = !url_need.is_empty() || !text_need.is_empty() || !ref_need.is_empty();
+            let mut timeout_secs = args.get("timeout").and_then(|v| v.as_f64()).unwrap_or(5.0);
+            if let Some(ms) = args.get("ms").and_then(|v| v.as_u64()) {
+                timeout_secs = ms as f64 / 1000.0;
+            }
+            let timeout_secs = timeout_secs.clamp(0.0, 120.0);
 
             let start = std::time::Instant::now();
             let mut polls = 0u32;
@@ -2181,7 +2219,9 @@ pub async fn execute_command(
                 let actions = crate::actions::extract_actions(&cur_html, &cur_url, 500);
                 ok_ref = ref_need.is_empty() || actions.iter().any(|a| a.ref_id == ref_need);
 
-                if (ok_url && ok_text && ok_ref) || start.elapsed().as_secs_f64() >= timeout_secs {
+                let conditions_met = ok_url && ok_text && ok_ref;
+                let timed_out = start.elapsed().as_secs_f64() >= timeout_secs;
+                if (has_condition && conditions_met) || timed_out {
                     break;
                 }
                 // Advance the resident runtime's timer queue by 50ms and re-serialize

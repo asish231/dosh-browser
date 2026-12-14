@@ -2195,7 +2195,20 @@ impl Session {
             }
         }
         if !matched.html.is_empty() {
-            let _ = rt.run_scripts(&matched.html, &matched.url);
+            match rt.run_scripts(&matched.html, &matched.url) {
+                Ok((_mut, info)) => {
+                    if !info.error_messages.is_empty() {
+                        // Frame-realm script errors used to be DISCARDED —
+                        // a widget boot that parked mid-way left no trace.
+                        // Surface them in the realm for diagnostics.
+                        let js = serde_json::to_string(&info.error_messages).unwrap_or_default();
+                        let _ = rt.engine.eval(&format!(
+                            "globalThis.__WR_INJECTED_ERRORS = (globalThis.__WR_INJECTED_ERRORS || []).concat({js}); true"
+                        ));
+                    }
+                }
+                Err(_) => {}
+            }
             self.drain_runtime_telemetry(&rt);
         }
         self.frame_runtimes.insert(matched.ref_id.clone(), rt.clone());
@@ -2417,8 +2430,21 @@ impl Session {
                 // Pump pending async work in the frame realm (the
                 // challenge's device-check fetch resolves into promise
                 // continuations that must run before verdict handling).
+                //
+                // The frame realm has its OWN virtual clock: nothing else
+                // in the codebase advances it (__advanceTimerClock sites
+                // all target the parent runtime). Without this the CF
+                // turnstile widget's verification timers — a setTimeout
+                // PoW/state loop — never become due, the solve never
+                // finishes, and the token message is never posted. The
+                // 250ms step matches the parent's settle cadence.
                 if let Some(rt) = self.frame_runtimes.get_mut(ref_id) {
+                    /* Advance at the PARENT's cadence (50ms per pump): a
+                       faster step (250ms) accelerated the widget's own
+                       watchdogs ~10x and it bailed without posting. */
+                    let _ = rt.engine.eval("globalThis.__wrFrameClockTicks = (globalThis.__wrFrameClockTicks || 0) + 1; __advanceTimerClock(50); __drainTimers()");
                     let _ = rt.drain_timers();
+                    let _ = rt.engine.pump_jobs();
                 }
             }
             // Deliver the window-lane traffic both directions.

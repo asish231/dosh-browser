@@ -12650,6 +12650,12 @@ var decl = new CSSStyleDeclaration(el);
         var cw = {
           postMessage: function (data, targetOrigin, transfer) {
             var t = __wrExtractTransfer(targetOrigin, transfer);
+            try {
+              globalThis.__wrCwPostLog = globalThis.__wrCwPostLog || [];
+              if (globalThis.__wrCwPostLog.length < 40) {
+                globalThis.__wrCwPostLog.push(String(data && data.event ? data.event : typeof data).slice(0, 30) + '@' + new Date().toISOString().slice(11, 19));
+              }
+            } catch (eCwLog) {}
             if (typeof host_post_message === "function") {
               var msgData = __wrWireEncode(data);
               var portsMeta = t.ports.length ? JSON.stringify(__wrPrepareOutPorts(t.ports)) : "[]";
