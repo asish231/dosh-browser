@@ -13415,7 +13415,18 @@ var decl = new CSSStyleDeclaration(el);
            Same-engine references (the timer queue is shared, the same
            origin's contract) — exactly what a real same-origin about:blank
            child realm exposes. */
-        cw.eval = global.eval;
+        /* Realm-integrity parity: a real browser's iframe gets its OWN
+           intrinsic eval — window.eval !== iframe.contentWindow.eval in
+           ANY real browser (two realms, two function objects). Sharing the
+           parent's eval object made the CF widget VM's realm-integrity
+           check read the sandbox as "not a fresh realm" — the same
+           spin-wait class the orchestrate VM decoded at opcode 109
+           (/tmp/vm_disassembly.txt): the loop exits only when the
+           sandbox's eval is a DISTINCT, native-looking intrinsic. Give
+           the stub its own cloaked function: different identity
+           (window.eval !== cw.eval), native toString via __makeNative,
+           same global-eval semantics via the indirect-call form. */
+        cw.eval = __makeNative(function (x) { return (0, global.eval)(x); }, "eval", 1);
         cw.setTimeout = global.setTimeout;
         cw.clearTimeout = global.clearTimeout;
         cw.setInterval = global.setInterval;
