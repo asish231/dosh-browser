@@ -460,9 +460,30 @@
       if (seen[s]) continue;
       seen[s] = true;
       out.push(s);
+      __wrNoteRuntimeFrameSrc(s);
       if (out.length >= 16) break;
     }
     return JSON.stringify(out);
+  };
+  /* Ring buffer of every runtime iframe src EVER created in this document —
+     including elements already torn down. The CF challenge's widget iframe
+     lives ~300ms inside goto's settle passes; the session's realm-creation
+     pass (ensure_frame_docs) runs AFTER the settle and found only a dead
+     DOM — so the widget NEVER got a real frame realm, no matter how many
+     times it rendered. The host reads this list to seed realms for frames
+     that existed earlier in the pass. */
+  var __wrRuntimeFrameRing = [];
+  function __wrNoteRuntimeFrameSrc(s) {
+    try {
+      var str = String(s || "");
+      if (!str || str.indexOf("about:") === 0 || str.indexOf("javascript:") === 0) return;
+      if (__SNAP_arrIndexOf.call(__wrRuntimeFrameRing, str) >= 0) return;
+      __SNAP_arrPush.call(__wrRuntimeFrameRing, str);
+      if (__wrRuntimeFrameRing.length > 16) __SNAP_arrSplice.call(__wrRuntimeFrameRing, 0, __wrRuntimeFrameRing.length - 16);
+    } catch (eRing) {}
+  }
+  global.__wrSeenRuntimeFrames = function () {
+    return JSON.stringify(__wrRuntimeFrameRing.slice());
   };
 
   global.__wrPendingFrames = function () {
@@ -474,6 +495,7 @@
     for (var i = 0; i < frames.length; i++) {
       var src = __wrFrameSrc(frames[i]);
       if (!src || src.indexOf("about:") === 0 || src.indexOf("javascript:") === 0) continue;
+      __wrNoteRuntimeFrameSrc(src);
       if (seen[src]) continue;
       out.push({
         src: src,
@@ -505,6 +527,16 @@
       }
     }
     if (!el) return false;
+    /* The cw stub (and its __injectFrameContent) materializes on the FIRST
+       contentWindow access. Before api.js's first meow (its ~900ms watchcat
+       tick) nobody has touched contentWindow — the hydrate found the element
+       but no injector, returned false, and the drain re-FETCHED the same
+       document every pump for the whole watchcat interval (30 observed
+       network fetches for one iframe). A real browser loads the frame's
+       document regardless; materialize the stub here. */
+    if (typeof el.__injectFrameContent !== "function") {
+      try { void el.contentWindow; } catch (eMat) {}
+    }
     var injected = false;
     if (typeof el.__injectFrameContent === "function") {
       try { injected = !!el.__injectFrameContent(html, executeScripts); } catch (e) { injected = false; }
@@ -608,19 +640,37 @@
          sender resolver must use the same shadow-aware enumeration. */
       var frames = __wrAllIframes();
       var wantCb = (want.match(/[?&]cb=([^&]*)/) || [undefined, ""])[1];
-      var wantPath = String(want).replace(/^https?:\/\/[^/]+/i, "");
+      /* CF turnstile widget-family normalization: each render mints a fresh
+         widgetId into its rch URL (.../rch/<widgetId>/<sitekey>/...). The
+         hint's src (from the frame doc's seed) is an EARLIER render's URL;
+         the live iframes carry the CURRENT render's — the path-prefix compare
+         diverges exactly at the id segment and every widget->parent message
+         resolved to a null source. Strip the per-render id segment from both
+         sides before comparing. */
+      var normRch = function (u) {
+        var s = String(u);
+        var p = s.indexOf("/rch/");
+        if (p < 0) return s;
+        var rest = s.slice(p + 5);
+        var parts = rest.split("/");
+        if (parts.length > 2) return s.slice(0, p + 5) + "<id>/" + parts.slice(2).join("/");
+        return s;
+      };
+      var wantN = normRch(want);
+      var wantPath = String(wantN).replace(/^https?:\/\/[^/]+/i, "");
       var best = null;
       var bestScore = 0;
       for (var i = 0; i < frames.length; i++) {
         var se = (frames[i].getAttribute && frames[i].getAttribute("src")) || "";
         if (!se) continue;
+        var seN = normRch(se);
         var score = 0;
-        if (se === want) score = 1000;
+        if (seN === wantN) score = 1000;
         else {
           var seCb = (se.match(/[?&]cb=([^&]*)/) || [undefined, ""])[1];
           if (wantCb && seCb === wantCb) score = 800;
           else {
-            var sePath = String(se).replace(/^https?:\/\/[^\/]+/i, "");
+            var sePath = String(seN).replace(/^https?:\/\/[^\/]+/i, "");
             var sp = sePath.split("?")[0];
             var wp = wantPath.split("?")[0];
             if (sp && wp && (sp === wp || wp.indexOf(sp) === 0 || sp.indexOf(wp) === 0)) score = 400;
@@ -705,6 +755,12 @@
        `=== "SCRIPT"` check never matched and the entire injection lane was
        dead (re-audit 2026-10-27). */
     __noteInjectedScripts(child);
+    /* Runtime-frame src ring buffer: note the iframe at CREATION time (the
+       session's realm lane reads the buffer even after the element is torn
+       down — a live-only query always missed the ~300ms-lived widget). */
+    if (String(child.nodeName || "").toLowerCase() === "iframe") {
+      try { __wrNoteRuntimeFrameSrc(child.getAttribute("src") || child.src || ""); } catch (eNrf) {}
+    }
     return child;
   };
   Node.prototype.removeChild = function (child) {
@@ -16328,6 +16384,22 @@ var decl = new CSSStyleDeclaration(el);
     };
     if (globalThis.__WR_IS_FRAME) {
       global.parent = __wrParentBridge;
+      /* `top` for a frame realm must be the TOP WINDOW, not self. The CF
+         turnstile widget's init driver gates on `window.self === window.top`
+         (the "am I framed?" check, decoded at the v0 stage): with top === self
+         it takes the top-level error path, its error box crashes on a null
+         container, and the whole attestation dies. A plain assignment
+         (`global.top = ...`) SILENTLY FAILED against the non-writable `top`
+         own property the earlier window-property pass defines — use
+         defineProperty so it lands. Spec: for a depth-1 frame,
+         window.top === window.parent (the same top window), both !== self. */
+      try {
+        Object.defineProperty(global, "top", {
+          get: function () { return global.parent; },
+          set: function (v) { /* read-only in spec */ },
+          configurable: true, enumerable: true
+        });
+      } catch (eTop) { global.top = global.parent; }
     } else {
       Object.defineProperty(global, "parent", {
         get: function () { return global; },

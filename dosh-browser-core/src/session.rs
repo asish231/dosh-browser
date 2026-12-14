@@ -2128,6 +2128,33 @@ impl Session {
                     }
                 }
             }
+            // The EVER-SEEN ring buffer: runtime iframes that lived and died
+            // EARLIER in the pass (the CF widget iframe survives ~300ms inside
+            // goto's settle; a live-only query at realm-creation time finds a
+            // dead DOM and the widget never got a real frame realm). The
+            // buffer carries their srcs so the realms still boot.
+            if let Ok(raw) = rt.engine.eval(
+                "globalThis.__wrSeenRuntimeFrames ? globalThis.__wrSeenRuntimeFrames() : '[]'",
+            ) {
+                if let Ok(srcs) = serde_json::from_str::<Vec<String>>(&raw) {
+                    let tab_url = self.current_tab().url.clone();
+                    for s in srcs {
+                        if s.is_empty() || known.contains(&s) {
+                            continue;
+                        }
+                        known.insert(s.clone());
+                        seeds.push(crate::frames::FrameSeed {
+                            parent_ref: "top".to_string(),
+                            parent_url: tab_url.clone(),
+                            depth: 1,
+                            src: s,
+                            srcdoc: String::new(),
+                            title: String::new(),
+                            name: String::new(),
+                        });
+                    }
+                }
+            }
         }
         if seeds.is_empty() {
             return self.frame_docs.clone();
@@ -2271,7 +2298,7 @@ impl Session {
             // The frame document fetch: same navigation contract the
             // initial iframe load uses.
             let mut req = crate::network::NetworkRequest::new(&target);
-            req.caused_by = Some("iframe_load".to_string());
+            req.caused_by = Some("iframe_nav".to_string());
             req.is_subresource = true;
             req.is_navigation = true;
             let parent_origin = crate::shell::get_origin(&self.current_tab().url);
@@ -2392,10 +2419,30 @@ impl Session {
                 let strip_q = |s: &str| -> String {
                     s.split('?').next().unwrap_or(s).trim_end_matches('/').to_string()
                 };
+                // CF turnstile widget-family normalization: each render gets a
+                // fresh widgetId in its rch URL
+                // (.../turnstile/f/av0/rch/<widgetId>/<sitekey>/...), so the
+                // parent's reply targets the CURRENT render's URL while the
+                // frame realm was seeded from an EARLIER render's src — the
+                // exact match fails and every reply was dropped (observed:
+                // delivered_count 0, parent_dropped 6, the widget posted
+                // widgetStale + overrunBegin and died). Comparing with the
+                // per-render widgetId segment removed routes the reply to the
+                // live realm across renders.
+                let norm_rch = |s: &str| -> String {
+                    if let Some(pos) = s.find("/rch/") {
+                        let rest = &s[pos + 5..];
+                        let after_id = rest.splitn(3, '/').nth(2).unwrap_or("");
+                        if !after_id.is_empty() {
+                            return format!("{}{}{}", &s[..pos + 5], "<id>/", after_id);
+                        }
+                    }
+                    s.to_string()
+                };
                 let tgt = e.target.trim();
-                let tgt_base = strip_q(tgt);
-                let fur_base = strip_q(&frame_url);
-                let seed_base = strip_q(&seed_src);
+                let tgt_base = strip_q(&norm_rch(tgt));
+                let fur_base = strip_q(&norm_rch(&frame_url));
+                let seed_base = strip_q(&norm_rch(&seed_src));
                 let target_ok = tgt.is_empty()
                     || tgt == "*"
                     || (!tgt_base.is_empty()
@@ -2417,8 +2464,12 @@ impl Session {
                     None => "[]".to_string(),
                 };
                 let js = format!(
-                    "if (typeof window.__receiveMessage === 'function') \
-                     window.__receiveMessage({data}, {origin}, {torigin}, {source}, {ports});",
+                    "if (typeof window.__receiveMessage === 'function') {{ \
+                       try {{ window.__receiveMessage({data}, {origin}, {torigin}, {source}, {ports}); }} catch (eDeliv) {{ \
+                         globalThis.__wrFrameDeliverErrs = globalThis.__wrFrameDeliverErrs || []; \
+                         globalThis.__wrFrameDeliverErrs.push(String(eDeliv && eDeliv.message || eDeliv).slice(0, 120)); \
+                       }} \
+                     }}",
                     data = data_json,
                     origin = origin_json,
                     torigin = target_origin_json,

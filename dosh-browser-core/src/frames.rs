@@ -274,7 +274,7 @@ pub async fn load_frames_with_network(
         };
 
         let mut req = crate::network::NetworkRequest::new(&resolved_url);
-        req.caused_by = Some("iframe_load".to_string());
+        req.caused_by = Some("iframe_seed".to_string());
         req.is_subresource = true;
         // An iframe document load is a NAVIGATION, not a CORS fetch: real
         // browsers load cross-origin frame documents (every captcha/embed
