@@ -15586,6 +15586,48 @@ var decl = new CSSStyleDeclaration(el);
        value; an always-empty timeline made that reduce undefined. */
     var __resourceEntries = [];
     var __markEntries = [];
+    /* PerformanceEntry hierarchy (W3C Performance Timeline, Level 2).
+       Library code gates on instanceof before trusting an entry: api.js's
+       resource-timing lookup filters with `d instanceof
+       PerformanceResourceTiming`, and with the global undefined that read
+       THREW inside its try/catch, so every lookup came back undefined and
+       the widget's extraParams carried no apiJsResourceTiming. Chrome's
+       entries are all real instances of these classes. */
+    function PerformanceEntry() { throw new TypeError("Illegal constructor"); }
+    function PerformanceResourceTiming() { throw new TypeError("Illegal constructor"); }
+    function PerformanceNavigationTiming() { throw new TypeError("Illegal constructor"); }
+    function PerformancePaintTiming() { throw new TypeError("Illegal constructor"); }
+    function PerformanceMark() { throw new TypeError("Illegal constructor"); }
+    function PerformanceMeasure() { throw new TypeError("Illegal constructor"); }
+    [
+      [PerformanceResourceTiming, "PerformanceResourceTiming", PerformanceEntry],
+      [PerformanceNavigationTiming, "PerformanceNavigationTiming", PerformanceEntry],
+      [PerformancePaintTiming, "PerformancePaintTiming", PerformanceEntry],
+      [PerformanceMark, "PerformanceMark", PerformanceEntry],
+      [PerformanceMeasure, "PerformanceMeasure", PerformanceEntry]
+    ].forEach(function (pair) {
+      var cls = pair[0], name = pair[1], base = pair[2];
+      cls.prototype = Object.create(base.prototype, {
+        constructor: { value: cls, configurable: true, writable: true }
+      });
+      try { Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name }); } catch (eTag) {}
+      __makeNative(cls, name, 0);
+      global[name] = cls;
+    });
+    PerformanceEntry.prototype.toJSON = function () {
+      var out = {};
+      for (var k in this) {
+        if (Object.prototype.hasOwnProperty.call(this, k)) out[k] = this[k];
+      }
+      return out;
+    };
+    try { Object.defineProperty(PerformanceEntry.prototype, Symbol.toStringTag, { value: "PerformanceEntry" }); } catch (eTag2) {}
+    __makeNative(PerformanceEntry, "PerformanceEntry", 0);
+    global.PerformanceEntry = PerformanceEntry;
+    function __perfEntry(cls, obj) {
+      try { Object.setPrototypeOf(obj, cls.prototype); } catch (eProto) {}
+      return obj;
+    }
     global.performance = {
       timeOrigin: startTime,
       /* Chrome's performance.now() is a SUB-MILLISECOND float: 100µs
@@ -15627,7 +15669,7 @@ var decl = new CSSStyleDeclaration(el);
               if (__resourceEntries[i].name === nm) { exists = true; break; }
             }
             if (exists) return;
-            __resourceEntries.push({
+            __resourceEntries.push(__perfEntry(PerformanceResourceTiming, {
               name: nm,
               entryType: "resource",
               initiatorType: String(r.initiatorType || "other"),
@@ -15640,7 +15682,7 @@ var decl = new CSSStyleDeclaration(el);
               encodedBodySize: Number(r.transferSize) || 0,
               decodedBodySize: Number(r.transferSize) || 0,
               nextHopProtocol: "", workerStart: 0
-            });
+            }));
           });
         } catch (e) {}
       },
@@ -15695,7 +15737,7 @@ var decl = new CSSStyleDeclaration(el);
             var resp = 80 + (docLen % 400);
             var dcl = resp + 60 + (docLen % 200);
             var load = dcl + 40 + (docLen % 150);
-            this.__wrNavEntry = {
+            this.__wrNavEntry = __perfEntry(PerformanceNavigationTiming, {
               name: (global.location ? global.location.href : ""),
               entryType: "navigation",
               startTime: 0,
@@ -15716,7 +15758,7 @@ var decl = new CSSStyleDeclaration(el);
               domContentLoadedEventStart: dcl, domContentLoadedEventEnd: dcl + 4.8,
               domComplete: load, loadEventStart: load, loadEventEnd: load + 3.1,
               serverTiming: []
-            };
+            });
           }
           return [this.__wrNavEntry];
         }
@@ -15724,8 +15766,8 @@ var decl = new CSSStyleDeclaration(el);
           if (!this.__wrPaintEntries) {
             var d0 = (this.__wrNavEntry && this.__wrNavEntry.responseEnd) ? this.__wrNavEntry.responseEnd : 100;
             this.__wrPaintEntries = [
-              { name: "first-paint", entryType: "paint", startTime: d0 + 18.7, duration: 0 },
-              { name: "first-contentful-paint", entryType: "paint", startTime: d0 + 21.3, duration: 0 }
+              __perfEntry(PerformancePaintTiming, { name: "first-paint", entryType: "paint", startTime: d0 + 18.7, duration: 0 }),
+              __perfEntry(PerformancePaintTiming, { name: "first-contentful-paint", entryType: "paint", startTime: d0 + 21.3, duration: 0 })
             ];
           }
           return this.__wrPaintEntries.slice();
@@ -15738,12 +15780,12 @@ var decl = new CSSStyleDeclaration(el);
         });
       },
       mark: function (name) {
-        var mk = { name: String(name || ""), entryType: "mark", startTime: this.now(), duration: 0 };
+        var mk = __perfEntry(PerformanceMark, { name: String(name || ""), entryType: "mark", startTime: this.now(), duration: 0 });
         __markEntries.push(mk);
         return mk;
       },
       measure: function (name) {
-        var ms = { name: String(name || ""), entryType: "measure", startTime: 0, duration: 0 };
+        var ms = __perfEntry(PerformanceMeasure, { name: String(name || ""), entryType: "measure", startTime: 0, duration: 0 });
         __markEntries.push(ms);
         return ms;
       }

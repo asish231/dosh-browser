@@ -119,6 +119,10 @@ pub struct InnerSeam {
     /// cross-origin leak fix: a cookie set by JS on origin A must never
     /// be visible to origin B. The drain consults this to scope re-adds.
     pub cookie_origins: Mutex<HashMap<String, String>>,
+    /// Resource-timing entries fetched by this realm but not yet flushed into
+    /// the live performance timeline (PerformanceResourceTiming parity).
+    /// Collected at the real fetch sites, flushed between evals.
+    pub resource_timing: Mutex<Vec<Value>>,
 }
 
 /// Thread-safe wrapper implementing HostSeam.
@@ -630,7 +634,16 @@ impl HostSeam for SharedSeam {
                 };
 
                 match result {
-                    Ok(res) => Ok(Some(res.to_json())),
+                    Ok(res) => {
+                        if let Ok(mut list) = self.0.resource_timing.lock() {
+                            list.push(json!({
+                                "url": res.final_url,
+                                "transferSize": res.body.len(),
+                                "initiatorType": "fetch"
+                            }));
+                        }
+                        Ok(Some(res.to_json()))
+                    }
                     Err(e) => Ok(Some(json!({"status": 599, "body": format!("Fetch error: {e}")}).to_string())),
                 }
             }
@@ -692,6 +705,13 @@ impl HostSeam for SharedSeam {
                 let res = run_async_host_call(do_fetch);
                 match res {
                     Ok(r) if r.status >= 200 && r.status < 300 => {
+                        if let Ok(mut list) = self.0.resource_timing.lock() {
+                            list.push(json!({
+                                "url": r.final_url,
+                                "transferSize": r.body.len(),
+                                "initiatorType": "script"
+                            }));
+                        }
                         let translated = crate::modules::translate_module(&r.body, &r.final_url, &import_map);
                         Ok(Some(
                             json!({
@@ -907,6 +927,7 @@ impl Runtime {
             active_cause: Mutex::new(None),
             nav_ledger: std::sync::Mutex::new(crate::nav_ledger::NavLedgerHandle::default()),
             cookie_origins: Mutex::new(HashMap::new()),
+            resource_timing: Mutex::new(Vec::new()),
         }));
 
         let engine = DoshActor::spawn(seam.clone(), 128 * 1024 * 1024)?;
@@ -1061,6 +1082,38 @@ impl Runtime {
         Ok(())
     }
 
+    /// Record one subresource fetch for the live performance timeline. The
+    /// entry is flushed into the page by `flush_resource_timing` after the
+    /// current script pass (the timeline is page state, so it must be written
+    /// between evals, never re-entrantly from a host callable).
+    pub fn record_resource_timing(&self, url: &str, bytes: usize, initiator: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if let Ok(mut list) = self.seam.0.resource_timing.lock() {
+            list.push(serde_json::json!({
+                "url": url,
+                "transferSize": bytes,
+                "initiatorType": initiator,
+            }));
+        }
+    }
+
+    /// Flush collected resource-timing entries into the page's performance
+    /// timeline. minidom merges by URL, so repeated passes never duplicate.
+    pub fn flush_resource_timing(&mut self) {
+        let entries = match self.seam.0.resource_timing.lock() {
+            Ok(mut l) if !l.is_empty() => std::mem::take(&mut *l),
+            _ => return,
+        };
+        let js = format!(
+            "if (globalThis.performance && typeof performance.__setResourceEntries === 'function') \
+               performance.__setResourceEntries({}); true",
+            serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+        );
+        let _ = self.engine.eval(&js);
+    }
+
     /// Drain pending timers and microtasks.
     pub fn drain_timers(&mut self) -> Result<(), String> {
         // N2 parity with the Python lane's `_pump_websockets`: deliver queued
@@ -1154,6 +1207,7 @@ impl Runtime {
         }
         let _ = self.engine.eval("__notifyIntersections(); true");
         self.engine.pump_jobs();
+        self.flush_resource_timing();
         Ok(())
     }
 
@@ -1215,6 +1269,7 @@ impl Runtime {
                                 ..Default::default()
                             });
                             if rule.status >= 200 && rule.status < 300 && !rule.body.trim().is_empty() {
+                                self.record_resource_timing(&abs_url, rule.body.len(), "script");
                                 return Some((abs_url, rule.body));
                             }
                             return None;
@@ -1305,7 +1360,15 @@ impl Runtime {
             .map(|r| (r.final_url, r.body)),
         };
         match res {
-            Some(r) if !r.1.trim().is_empty() => Some(r),
+            Some(r) if !r.1.trim().is_empty() => {
+                // A frame document is a navigation of its own realm, not a
+                // subresource of this one: Chrome never lists it in the
+                // parent's resource timeline.
+                if caused_by != "iframe_load" {
+                    self.record_resource_timing(&r.0, r.1.len(), "script");
+                }
+                Some(r)
+            }
             _ => None,
         }
     }
@@ -1519,6 +1582,9 @@ impl Runtime {
             match served {
                 Some((status, final_url, bytes)) => {
                     let ok = status == 200 && !bytes.is_empty();
+                    if ok {
+                        self.record_resource_timing(&final_url, bytes.len(), "img");
+                    }
                     let (w, h) = if ok {
                         Self::sniff_image_dims(&bytes).unwrap_or((0, 0))
                     } else {
@@ -1947,6 +2013,10 @@ impl Runtime {
                 let _ = self.engine.eval("globalThis.__WR_HISTORY_MOVE = 0; true");
             }
         }
+
+        // Subresources fetched during this pass join the live performance
+        // timeline (real URLs and byte sizes; timing values stay 0).
+        self.flush_resource_timing();
 
         Ok((serialized, info))
     }
@@ -2393,6 +2463,78 @@ mod tests {
         assert!(state.contains("\"w\":6"), "true dims must decode, got: {state}");
         assert!(state.contains("\"h\":4"), "true dims must decode, got: {state}");
         assert!(state.contains("\"c\":true"), "complete must land, got: {state}");
+    }
+
+    #[test]
+    fn test_resource_timing_entries_from_real_fetches() {
+        // PerformanceResourceTiming parity: every subresource this realm
+        // fetches (script, fetch/XHR, image) joins the live performance
+        // timeline with its real URL and byte size. api.js computes
+        // `apiJsResourceTiming` from exactly this list; an always-empty
+        // timeline made it undefined.
+        let client = Client::new();
+        let net = Arc::new(crate::network::NetworkEngine::new(Default::default()));
+        let mut rt =
+            Runtime::new_with_network(client, "https://res.example.com", Some(net)).unwrap();
+        if let Some(ref net) = rt.seam.0.network {
+            if let Ok(mut ledger) = net.ledger.try_lock() {
+                ledger.add_rule(
+                    "https://res.example.com/app.js",
+                    "mock",
+                    200,
+                    "globalThis.__scriptRan = true;",
+                    "text/javascript",
+                    "",
+                );
+            }
+        }
+        let html = "<html><head><script src=\"/app.js\"></script></head><body><p>x</p></body></html>";
+        rt.run_scripts(html, "https://res.example.com/page.html")
+            .unwrap();
+        assert_eq!(
+            rt.eval("String(globalThis.__scriptRan)").unwrap(),
+            "true",
+            "the mock script must have executed"
+        );
+        let timeline = rt
+            .eval(
+                "JSON.stringify(performance.getEntriesByType('resource').map(function (e) { \
+                   return { n: e.name, t: e.transferSize, i: e.initiatorType }; }))",
+            )
+            .unwrap();
+        assert!(
+            timeline.contains("https://res.example.com/app.js"),
+            "the fetched script must appear in the resource timeline: {timeline}"
+        );
+        assert!(
+            timeline.contains("\"i\":\"script\""),
+            "initiatorType must identify the script lane: {timeline}"
+        );
+        assert!(
+            !timeline.contains("page.html"),
+            "the main document is a navigation entry, never a resource: {timeline}"
+        );
+        // The entries are real instances of the PerformanceEntry hierarchy
+        // (api.js gates its lookups on instanceof).
+        for (probe, want) in [
+            ("performance.getEntriesByType('resource')[0] instanceof PerformanceResourceTiming", "true"),
+            ("performance.getEntriesByType('navigation')[0] instanceof PerformanceNavigationTiming", "true"),
+            ("performance.getEntriesByType('paint')[0] instanceof PerformancePaintTiming", "true"),
+            ("performance.mark('m1') instanceof PerformanceMark", "true"),
+            ("PerformanceResourceTiming.prototype instanceof PerformanceEntry", "true"),
+        ] {
+            assert_eq!(rt.eval(probe).unwrap(), want, "probe: {probe}");
+        }
+        // A second pass merges by URL instead of duplicating or wiping.
+        rt.run_scripts(html, "https://res.example.com/page.html")
+            .unwrap();
+        let count = rt
+            .eval(
+                "performance.getEntriesByType('resource')\
+                   .filter(function (e) { return e.name.indexOf('app.js') >= 0; }).length",
+            )
+            .unwrap();
+        assert_eq!(count, "1", "the timeline merges by URL across passes");
     }
 
     fn make_test_png(w: u32, h: u32) -> Vec<u8> {
