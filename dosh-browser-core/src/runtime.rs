@@ -487,6 +487,16 @@ impl HostSeam for SharedSeam {
                     if let Ok(mut origins) = self.0.cookie_origins.lock() {
                         origins.insert(pc.name.clone(), page_origin);
                     }
+                    if std::env::var("WR_CF_DEBUG").is_ok() {
+                        let attrs: Vec<&str> = raw.split(';').skip(1).map(|s| s.trim()).collect();
+                        eprintln!(
+                            "[cf-debug] document.cookie write name={} vlen={} attrs={:?} expired={}",
+                            pc.name,
+                            pc.value.len(),
+                            attrs,
+                            pc.is_expired(crate::session::epoch_secs_f64())
+                        );
+                    }
                     let now = crate::session::epoch_secs_f64();
                     let expired = pc.is_expired(now);
                     if let Ok(mut map) = self.0.cookies.lock() {
@@ -572,6 +582,18 @@ impl HostSeam for SharedSeam {
                 let method = args.get(1).cloned().unwrap_or_else(|| "GET".into());
                 let body = args.get(2).cloned();
                 let headers_json = args.get(3).cloned().unwrap_or_default();
+                // The 5th argument is the base64 form of a binary body
+                // (ArrayBuffer/typed array/Blob/multipart). The Python lane
+                // decoded it; the Rust seam ignored it — a JS binary payload
+                // (Cloudflare's fo POST Uint8Array) went out as the lossy
+                // "50,210,..." text form and the server answered 400.
+                let body_bytes: Option<Vec<u8>> = args
+                    .get(4)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD.decode(s).ok()
+                    });
 
                 let page_url = self.0.url.lock().map(|u| u.clone()).unwrap_or_default();
                 let abs_url = if req_url.starts_with("http://") || req_url.starts_with("https://") {
@@ -605,6 +627,7 @@ impl HostSeam for SharedSeam {
                     if let Some(net) = network_opt {
                         let mut req = crate::network::NetworkRequest::new(&abs_url);
                         req.method = method;
+                        req.body_bytes = body_bytes.clone();
                         req.body = body;
                         req.client_origin = Some(page_origin);
                         req.caused_by = active_cause;
@@ -618,7 +641,7 @@ impl HostSeam for SharedSeam {
                             Err(e) => Err(format!("Network error: {e}")),
                         }
                     } else {
-                        fetch::fetch(&client, &abs_url, &method, body, &headers_json, 8_000_000)
+                        fetch::fetch_raw(&client, &abs_url, &method, body, body_bytes, &headers_json, 8_000_000)
                             .await
                             .map_err(|e| e.to_string())
                     }
@@ -1211,8 +1234,30 @@ impl Runtime {
         Ok(())
     }
 
-    /// Fetch an external script or module source through the central NetworkEngine
-    /// rule table (mock/block) or the live script transport.
+    /// Attribute a script's stack frames to its URL, as a browser's script
+    /// origin does. V8 reads the trailing `//# sourceURL` comment, so a frame
+    /// from this code reads `https://host/app.js:1:1234` instead of
+    /// `<anonymous>:1:1234`. An inline script is attributed to the document
+    /// URL and an external one to its own URL, per the HTML spec.
+    fn with_source_url(code: &str, url: &str) -> String {
+        // A sourceURL must be a single token; a URL with whitespace would
+        // truncate mid-frame and read worse than no attribution at all.
+        let clean: String = url.chars().filter(|c| !c.is_whitespace()).collect();
+        if clean.is_empty() {
+            return code.to_string();
+        }
+        let mut out = String::with_capacity(code.len() + clean.len() + 24);
+        out.push_str(code);
+        // Never let a trailing line comment swallow the directive.
+        if !code.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("//# sourceURL=");
+        out.push_str(&clean);
+        out
+    }
+
+    /// Fetch an external script or module source through the central NetworkEngine    /// rule table (mock/block) or the live script transport.
     fn fetch_script_source(&self, script_src: &str, base_url: &str, caused_by: &str) -> Option<(String, String)> {
         if !self.engine.is_network_allowed().unwrap_or(true) {
             return None;
@@ -1708,11 +1753,13 @@ impl Runtime {
                     } else {
                         text.to_string()
                     };
+                    let code = Self::with_source_url(&code, &base_url);
                     let _ = self.engine.eval(&code);
                 } else if !src.is_empty() {
                     if let Some((final_url, fetched_code)) = self.fetch_script_source(src, &base_url, "injected_script") {
                         if is_mod {
                             let code = crate::modules::translate_module(&fetched_code, &final_url, &empty_map);
+                            let code = Self::with_source_url(&code, &final_url);
                             let _ = self.engine.eval(&code);
                         } else {
                             // currentScript for injected scripts: set in a
@@ -1735,7 +1782,8 @@ impl Runtime {
                                  }})();",
                                 src_json = src_json,
                             ));
-                            let eval_res = self.engine.eval(&fetched_code);
+                            let code_url = Self::with_source_url(&fetched_code, &final_url);
+                            let eval_res = self.engine.eval(&code_url);
                             // TEMPORARY diagnostic (see run_scripts): key-count
                             // trace for _cf_chl_opt after each injected script.
                             if eval_res.is_ok() {
@@ -1890,6 +1938,20 @@ impl Runtime {
             } else {
                 raw_code
             };
+            /* A browser attributes every frame to the script that produced
+               it: an external script to its own URL, an inline script to the
+               document URL. V8 honours `//# sourceURL`, so without this every
+               frame we produce reads `<anonymous>:1:1234`. That is not
+               cosmetic — challenge scripts collect `Error().stack` as
+               telemetry (the turnstile handshake carries a `cs` array of
+               [type, elapsed, stack] captures) and stack attribution is part
+               of what they validate. */
+            let trace_url = if script_url.is_empty() {
+                self.url.clone()
+            } else {
+                script_url.clone()
+            };
+            let exec_code = Self::with_source_url(&exec_code, &trace_url);
 
             match self.engine.eval(&exec_code) {
                 Ok(_) => {

@@ -2394,13 +2394,30 @@
   };
   (function __wrapEval() {
     try {
+      /* The Trusted-Types gate below is only meaningful when the document
+         actually carries a `require-trusted-types-for` policy. Installing it
+         unconditionally cost three things that pages read back:
+           - every `eval` call became an INDIRECT eval: `eval("localVar")`
+             inside a function threw ReferenceError, and an eval'd `var`
+             leaked onto the global object instead of the caller's scope;
+           - `global.Function` stopped being the intrinsic, so
+             `(function(){}).constructor === Function` was FALSE — a realm
+             integrity probe, and a false result there is exactly the shape
+             of a bare `throw new TypeError` from a challenge VM;
+           - the wrappers carried a `.prototype` that `eval` must not have.
+         When no policy requires enforcement there is nothing to enforce, so
+         the intrinsics stay untouched and direct eval keeps working. */
+      var __ttCfg0 = __ttConfig();
+      if (!__ttCfg0 || !__ttCfg0.required) return;
       var __origEval = global.eval;
-      global.eval = function (x) {
+      /* An arrow carries no `prototype` property, which is what intrinsic
+         `eval` looks like. (`function eval(){}` would expose one.) */
+      global.eval = (x) => {
         var cfg = __ttConfig();
         if (cfg.required && typeof x === "string") {
           x = __ttEnforce("eval", x, "TrustedScript");
         }
-        return __origEval.call(this, x);
+        return __origEval.call(global, x);
       };
       var __OrigFunction = global.Function;
       global.Function = function () {
@@ -2414,6 +2431,15 @@
         return __OrigFunction.apply(this, args);
       };
       global.Function.prototype = __OrigFunction.prototype;
+      /* Keep the identity chain intact under the gate: a function's
+         `.constructor` resolves through Function.prototype, so re-pointing it
+         at the wrapper restores
+         (function(){}).constructor === Function && Function.prototype.constructor === Function. */
+      try {
+        Object.defineProperty(__OrigFunction.prototype, "constructor", {
+          value: global.Function, writable: true, enumerable: false, configurable: true
+        });
+      } catch (eCtor) {}
       /* Fingerprint conformance: real Chrome's eval/Function report
          [native code] via toString; the Trusted-Types wrappers above
          exposed their JS source (a live DataDome device-check probe
@@ -19760,4 +19786,183 @@ var __hlSubmitPath = function (path) {
     delete global.__hostLane;
     return JSON.stringify({ name: __HL_NAME, secret: __HL_SECRET });
   };
+
+  /* ------------------------------------------------------------------
+     Parser-insertion and legacy script surface.
+
+     `document.write` is how the classic script-injection flows work, and
+     Cloudflare's challenge bootstrap is one of them; a document without it
+     stops those flows dead, and `typeof document.write === 'function'` is a
+     realm probe a challenge VM can assert on (its failure surfaces as a bare
+     `throw new TypeError` with no message, far from the cause).
+
+     Spec shape: while the document is being written, markup is parsed and
+     inserted at the insertion point — the currently executing script's
+     parent — and a first write after load implicitly calls open(), which
+     clears the document. A written <script> element is queued to the same
+     injected-script list the runtime drains, so it actually executes. */
+  function __wrDocOpen(doc) {
+    try {
+      var kids = __kidsOf(doc).slice();
+      for (var i = 0; i < kids.length; i++) kids[i].parentNode = null;
+      __SNAP_wmapSet.call(__CHILDREN, doc, []);
+    } catch (eKids) {}
+    doc.documentElement = null;
+    doc.body = null;
+    doc.head = null;
+    doc._wrWriting = true;
+    return doc;
+  }
+  function __wrDocWrite(doc, html) {
+    if (!doc._wrWriting) __wrDocOpen(doc);
+    var parent = null;
+    try {
+      var cs = doc.currentScript;
+      parent = (cs && cs.parentNode) || null;
+    } catch (eCs) {}
+    if (!parent) parent = doc.body || doc.documentElement || doc;
+    var frag = hydrate(parseHtmlFragment(html));
+    var kids = __kidsOf(frag).slice();
+    var scripts = [];
+    for (var i = 0; i < kids.length; i++) {
+      var node = kids[i];
+      try { parent.appendChild(node); } catch (eApp) { continue; }
+      if (!node) continue;
+      if (node.nodeType === 1 && String(node.nodeName).toLowerCase() === "script") {
+        scripts.push(node);
+      } else if (node.querySelectorAll) {
+        var inner = node.querySelectorAll("script");
+        for (var j = 0; j < inner.length; j++) scripts.push(inner[j]);
+      }
+    }
+    if (scripts.length) {
+      globalThis.__WR_INJECTED_SCRIPTS = globalThis.__WR_INJECTED_SCRIPTS || [];
+      for (var k = 0; k < scripts.length; k++) {
+        var el = scripts[k];
+        var src = (el.getAttribute && el.getAttribute("src")) || "";
+        var text = el.textContent || "";
+        var type = ((el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
+        if (src || text) globalThis.__WR_INJECTED_SCRIPTS.push({ src: src, text: text, type: type });
+      }
+    }
+    return kids.length;
+  }
+  Document.prototype.write = function () {
+    var html = "";
+    for (var i = 0; i < arguments.length; i++) {
+      html += String(arguments[i] == null ? "" : arguments[i]);
+    }
+    __wrDocWrite(this, html);
+  };
+  Document.prototype.writeln = function () {
+    var html = "";
+    for (var i = 0; i < arguments.length; i++) {
+      html += String(arguments[i] == null ? "" : arguments[i]);
+    }
+    __wrDocWrite(this, html + "\n");
+  };
+  Document.prototype.open = function () {
+    return __wrDocOpen(this);
+  };
+  Document.prototype.close = function () {
+    this._wrWriting = false;
+  };
+  /* createEvent(type) returns the interface's event with an empty type; the
+     page then initialises it, per spec. */
+  Document.prototype.createEvent = function (type) {
+    var key = String(type == null ? "" : type).toLowerCase();
+    var map = {
+      event: "Event", events: "Event", htmlevents: "Event",
+      mouseevent: "MouseEvent", mouseevents: "MouseEvent",
+      keyboardevent: "KeyboardEvent", keyboards: "KeyboardEvent",
+      uievent: "UIEvent", uievents: "UIEvent",
+      customevent: "CustomEvent",
+      focusevent: "FocusEvent", focus: "FocusEvent",
+      inputevent: "InputEvent",
+      messageevent: "MessageEvent", message: "MessageEvent",
+      pointerevent: "PointerEvent", pointerevents: "PointerEvent",
+      touchevent: "TouchEvent", touch: "TouchEvent",
+      dragevent: "DragEvent", drag: "DragEvent",
+      wheelevent: "WheelEvent", wheel: "WheelEvent",
+      animationevent: "AnimationEvent",
+      transitionevent: "TransitionEvent",
+      storageevent: "StorageEvent",
+      popstateevent: "PopStateEvent",
+      errorevent: "ErrorEvent",
+      progressevent: "ProgressEvent",
+      hashchangeevent: "HashChangeEvent",
+      pagetransitionevent: "PageTransitionEvent",
+      submitevent: "SubmitEvent",
+      compositionevent: "CompositionEvent",
+      clipboardevent: "ClipboardEvent"
+    };
+    var name = map[key];
+    if (!name) {
+      throw new TypeError("Failed to execute 'createEvent' on 'Document': The provided event type ('" + String(type) + "') is invalid.");
+    }
+    var Ctor = global[name] || global.Event;
+    return new Ctor("");
+  };
+  Document.prototype.importNode = function (node, deep) {
+    if (!node || typeof node.nodeType !== "number") {
+      throw new TypeError("Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'.");
+    }
+    if (typeof node.cloneNode === "function") return node.cloneNode(deep !== false);
+    /* Fallback for node kinds the clone path does not cover yet: rebuild the
+       serialized subtree so the result is a real node of THIS document
+       rather than an alias of the original. */
+    var frag = hydrate(parseHtmlFragment(serializeNode(node, String(node.nodeName || "div").toLowerCase())));
+    var kids = __kidsOf(frag).slice();
+    return kids[0] || null;
+  };
+  Document.prototype.adoptNode = function (node) {
+    if (!node || typeof node.nodeType !== "number") {
+      throw new TypeError("Failed to execute 'adoptNode' on 'Document': parameter 1 is not of type 'Node'.");
+    }
+    if (node.parentNode && typeof node.parentNode.removeChild === "function") {
+      node.parentNode.removeChild(node);
+    }
+    return node;
+  };
+  Node.prototype.getRootNode = function (opts) {
+    var composed = !!(opts && opts.composed);
+    var n = this;
+    while (n) {
+      if (n.parentNode) { n = n.parentNode; continue; }
+      if (composed && n.nodeType === 11 && n.host) { n = n.host; continue; }
+      return n;
+    }
+    return this;
+  };
+  /* Window methods a browser always exposes. stop() aborts in-flight loads
+     (nothing here is cancellable, so it is an honest no-op), and
+     moveTo/resizeTo are ignored for a non-popup window — but they are
+     callable, which is what pages feature-detect. */
+  global.stop = function () { return undefined; };
+  global.moveTo = function () { return undefined; };
+  global.resizeTo = function () { return undefined; };
+  global.reportError = function (err) {
+    try {
+      var ev = typeof global.ErrorEvent === "function"
+        ? new global.ErrorEvent("error", { message: String((err && err.message) || err), error: err, cancelable: true })
+        : new global.Event("error", { cancelable: true });
+      global.dispatchEvent(ev);
+      if (!ev.defaultPrevented) {
+        globalThis.__WR_EVENT_ERRORS = globalThis.__WR_EVENT_ERRORS || [];
+        if (globalThis.__WR_EVENT_ERRORS.length < 50) {
+          globalThis.__WR_EVENT_ERRORS.push("reportError: " + String((err && err.message) || err).slice(0, 300));
+        }
+      }
+    } catch (e) {}
+    return undefined;
+  };
+  /* Chrome keeps webkit-prefixed animation-frame aliases on the same
+     function; pages feature-detect them. */
+  try {
+    if (typeof global.requestAnimationFrame === "function" && !global.webkitRequestAnimationFrame) {
+      global.webkitRequestAnimationFrame = global.requestAnimationFrame;
+      global.webkitCancelAnimationFrame = global.cancelAnimationFrame;
+      global.webkitCancelRequestAnimationFrame = global.cancelAnimationFrame;
+    }
+  } catch (eWk) {}
 })(this);

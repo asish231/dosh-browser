@@ -915,7 +915,10 @@ const EXTENSIONS_SCRIPT: &str = r#"
     }
 
     globalThis.__setCapabilityGate = function(cap, allowed) {
-        if (cap === 'eval') _evalAllowed = !!allowed;
+        if (cap === 'eval') {
+            _evalAllowed = !!allowed;
+            try { __applyCodegenGate(_evalAllowed); } catch (e) {}
+        }
         if (cap === 'wasm') {
             _wasmAllowed = !!allowed;
             if (!_wasmAllowed) {
@@ -1177,22 +1180,41 @@ const EXTENSIONS_SCRIPT: &str = r#"
         _origWebAssembly.Instance.prototype = _v8Instance.prototype;
     }
 
+    /* Codegen gate. The gate must not be a permanent wrapper: `eval` called
+       through a wrapper is an INDIRECT eval, so a page's
+       `eval("localVar")` throws ReferenceError while an eval'd `var` leaks
+       onto the global object, and replacing `Function` breaks
+       `(function(){}).constructor === Function`. Both are realm-integrity
+       probes that challenge VMs run, and a false result there surfaces as a
+       bare `throw new TypeError` with no message. With codegen allowed (the
+       default) the intrinsics stay in place; they are replaced only while
+       the capability is denied, where every call throws anyway. */
     const _origEval = globalThis.eval;
-    globalThis.eval = function(code) {
-        if (!_evalAllowed) {
-            throw new EvalError("Code generation from strings disallowed for this context");
-        }
-        return _origEval.call(this, code);
-    };
-
     const _origFunction = globalThis.Function;
-    globalThis.Function = function(...args) {
-        if (!_evalAllowed) {
-            throw new EvalError("Code generation from strings disallowed for this context");
+    const _codegenDenyText = "Code generation from strings disallowed for this context";
+    function __applyCodegenGate(allowed) {
+        if (allowed) {
+            globalThis.eval = _origEval;
+            globalThis.Function = _origFunction;
+            return;
         }
-        return _origFunction.apply(this, args);
-    };
-    globalThis.Function.prototype = _origFunction.prototype;
+        globalThis.eval = function (code) {
+            if (!_evalAllowed) throw new EvalError(_codegenDenyText);
+            return _origEval.call(this, code);
+        };
+        globalThis.Function = function (...args) {
+            if (!_evalAllowed) throw new EvalError(_codegenDenyText);
+            return _origFunction.apply(this, args);
+        };
+        globalThis.Function.prototype = _origFunction.prototype;
+        try {
+            Object.defineProperty(_origFunction.prototype, 'constructor', {
+                value: globalThis.Function, writable: true, enumerable: false, configurable: true
+            });
+        } catch (e) {}
+    }
+    globalThis.__applyCodegenGate = __applyCodegenGate;
+    __applyCodegenGate(_evalAllowed);
 
     // 6. Proper Tail Calls (PTC / TCO Trampoline)
     globalThis.__tco = function(fn) {
