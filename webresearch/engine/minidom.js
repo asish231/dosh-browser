@@ -8428,12 +8428,57 @@ var decl = new CSSStyleDeclaration(el);
   /* structuredClone is installed after the history codec below, which is the
      implementation. This placeholder keeps the name bound if a script runs
      before that assignment (it does not). */
-  global.structuredClone = function (value) {
+  global.structuredClone = function (value, options) {
+    var out;
     if (typeof global.__structuredCloneEncode === "function") {
-      return global.__structuredCloneDecode(global.__structuredCloneEncode(value));
+      out = global.__structuredCloneDecode(global.__structuredCloneEncode(value));
+    } else if (value === undefined) {
+      out = undefined;
+    } else {
+      out = JSON.parse(JSON.stringify(value));
     }
-    if (value === undefined) return undefined;
-    return JSON.parse(JSON.stringify(value));
+    /* The transfer list hands ownership to the clone: the clone keeps the
+       bytes and the source buffer is DETACHED (byteLength 0). Cloning without
+       detaching left the source live, which a page can read back — and
+       campaigns move their own buffers this way. Duplicates and
+       non-transferable entries are rejected as the spec requires. */
+    try {
+      var list = options && options.transfer;
+      if (list && typeof list.length === "number") {
+        var seen = [];
+        for (var i = 0; i < list.length; i++) {
+          var item = list[i];
+          if (item == null || (typeof item !== "object" && typeof item !== "function")) {
+            throw new TypeError("Failed to execute 'structuredClone': Value at index " + i +
+              " in transfer list is not an object.");
+          }
+          var buf = (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView && ArrayBuffer.isView(item))
+            ? item.buffer
+            : item;
+          if (!buf || typeof buf.byteLength !== "number" || typeof buf.slice !== "function") {
+            throw new TypeError("Failed to execute 'structuredClone': Value at index " + i +
+              " in transfer list is not an ArrayBuffer.");
+          }
+          for (var s = 0; s < seen.length; s++) {
+            if (seen[s] === buf) {
+              throw new TypeError("Failed to execute 'structuredClone': Transfer list contains duplicate ArrayBuffer.");
+            }
+          }
+          seen.push(buf);
+        }
+        for (var k = 0; k < seen.length; k++) {
+          var target = seen[k];
+          if (typeof target.transfer === "function") {
+            try { target.transfer(); } catch (eT) {}
+          } else if (typeof target.__wrDetach === "function") {
+            try { target.__wrDetach(); } catch (eD) {}
+          }
+        }
+      }
+    } catch (eOpt) {
+      if (eOpt && eOpt.name === "TypeError") throw eOpt;
+    }
+    return out;
   };
 
   /* ---- J3: WeakRef / FinalizationRegistry — spec-shaped, honestly
