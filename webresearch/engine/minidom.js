@@ -4993,6 +4993,31 @@ var pos = (st.position || "").toLowerCase();
     set: function (v) { this._visibilityState = v ? "hidden" : "visible"; },
     configurable: true
   });
+  /* document.dir: the document element's dir content attribute, live
+     ("", "ltr", "rtl", "auto"). The widget writes element dir for RTL
+     translation and probes the document surface; an undefined read narrows
+     the observable surface for no reason. */
+  Object.defineProperty(Document.prototype, "dir", {
+    get: function () {
+      try {
+        var de = this.documentElement;
+        var v = de && de.getAttribute ? de.getAttribute("dir") : null;
+        v = String(v == null ? "" : v).toLowerCase();
+        return (v === "ltr" || v === "rtl" || v === "auto") ? v : "";
+      } catch (e) { return ""; }
+    },
+    set: function (v) {
+      try {
+        var s = String(v == null ? "" : v).toLowerCase();
+        if (s === "ltr" || s === "rtl" || s === "auto") {
+          if (this.documentElement) this.documentElement.setAttribute("dir", s);
+        } else if (s === "" && this.documentElement && this.documentElement.getAttribute) {
+          this.documentElement.removeAttribute("dir");
+        }
+      } catch (e2) {}
+    },
+    configurable: true
+  });
   /* document.fonts — a real Chrome document always exposes a FontFaceSet
      (size/status/ready/check). Lazily created per document; its absence
      is an old/fake-browser tell (the chl_page audit reads it). */
@@ -5017,16 +5042,21 @@ var pos = (st.position || "").toLowerCase();
     configurable: true
   });
 
-  /* document.readyState — the Document readiness lifecycle. Real Chrome:
-     "loading" while parsing, "interactive" once the DOM is built, and
-     "complete" after load. Our __load builds the WHOLE tree before any
-     script runs, so every script (inline or runtime-appended, like the
-     CF orchestrate) executes against a fully-built document — the
-     honest state from the page's perspective is "complete" by then.
-     Undefined here was a hard old/fake-browser tell. */
+  /* document.readyState — the Document readiness lifecycle. Per spec:
+     "loading" while parsing, "interactive" once the DOM is built (deferred
+     scripts see this), "complete" after load. This used to report "complete"
+     from the very first read because __load builds the whole tree before
+     scripts run — but scripts executing during the parse see "loading" in a
+     real browser, and a state machine that advances on readyState/readystatechange
+     (challenge widgets ship exactly that) takes the wrong branch when the
+     first read already says "complete": it skips the steps it defers to the
+     interactive phase and the later stages run against half-built state. The
+     host drives the transitions in run_scripts (interactive before
+     DOMContentLoaded, complete before window load); the default here is the
+     spec's initial value. */
   Object.defineProperty(Document.prototype, "readyState", {
     get: function () {
-      if (!this._readyState) this._readyState = "complete";
+      if (!this._readyState) this._readyState = "loading";
       return this._readyState;
     },
     set: function (v) {
@@ -9598,7 +9628,7 @@ var decl = new CSSStyleDeclaration(el);
           /* Run the worker script in the realm: pass every shadowed global
              as a positional argument matching the new Function signature. */
           try {
-            item.wrapper(
+            var captured = item.wrapper(
               item.realm,                     /* self */
               item.realm.postMessage,         /* postMessage */
               item.realm.close,               /* close */
@@ -9612,8 +9642,18 @@ var decl = new CSSStyleDeclaration(el);
               item.realm.addEventListener,    /* addEventListener */
               item.realm.removeEventListener, /* removeEventListener */
               item.realm.dispatchEvent,       /* dispatchEvent */
-              null                            /* onmessage (read-only via defineProperty) */
+              null,                           /* onmessage (captured on return) */
+              null                            /* onerror (captured on return) */
             );
+            /* Install the handlers a bare `onmessage =`/`onerror =`
+               assignment created. Through the accessor, so queued
+               parent->worker messages flush in spec order. */
+            if (captured && typeof captured.onmessage === "function") {
+              item.realm.onmessage = captured.onmessage;
+            }
+            if (captured && typeof captured.onerror === "function") {
+              try { item.realm.onerror = captured.onerror; } catch (eOe) {}
+            }
           } catch (e) {
             try {
               globalThis.__wrWorkerErrors = globalThis.__wrWorkerErrors || [];
@@ -9663,33 +9703,6 @@ var decl = new CSSStyleDeclaration(el);
     self._listeners = {};
     self._id = "worker-" + (++__workerSeq);
 
-    self.addEventListener = function (type, fn) {
-      if (type === "message") {
-        (self._listeners[type] = self._listeners[type] || []).push(fn);
-      }
-    };
-    self.removeEventListener = function (type, fn) {
-      var arr = self._listeners[type];
-      if (arr) self._listeners[type] = arr.filter(function (l) { return l !== fn; });
-    };
-
-    self.postMessage = function (data) {
-      if (self._terminated) return;
-      __workerQueue.push({ worker: self, kind: "toWorker", data: data });
-    };
-
-    self.terminate = function () {
-      self._terminated = true;
-      if (self._realm) self._realm._started = false;
-      self._toWorkerQueue = [];
-      /* Cancel realm timers */
-      if (self._realm) {
-        for (var i = 0; i < self._realm._timers.length; i++) {
-          __timerDead[self._realm._timers[i].id] = true;
-        }
-      }
-    };
-
     /* Resolve the URL */
     var resolvedUrl;
     try {
@@ -9707,11 +9720,21 @@ var decl = new CSSStyleDeclaration(el);
       self._realm = realm;
       /* Build the wrapper: a function whose parameters shadow the page's
          globals with the worker realm's API. The script runs inside it. */
+      /* Classic worker scripts set their message handler with a BARE
+         `onmessage = fn` — the same thing as self.onmessage in a real
+         browser. Because the parameters below shadow the page globals, that
+         assignment landed on this function's parameter and the engine never
+         saw it: bare-onmessage workers simply never received a message
+         (only `self.onmessage = fn` worked, because self IS the realm). The
+         body now RETURNS the handlers the script assigned so the start
+         delivery can install them on the realm, and `onerror` is shadowed
+         too so a bare assignment cannot leak onto the page's window. */
       var wrapper = new Function(
         "self", "postMessage", "close", "importScripts",
         "setTimeout", "setInterval", "clearTimeout", "clearInterval",
-        "console", "location", "addEventListener", "removeEventListener", "dispatchEvent", "onmessage",
-        "\"use strict\";\n" + String(scriptSource || "")
+        "console", "location", "addEventListener", "removeEventListener", "dispatchEvent", "onmessage", "onerror",
+        "\"use strict\";\n" + String(scriptSource || "") +
+        "\n;return { onmessage: (typeof onmessage === \"function\" ? onmessage : null), onerror: (typeof onerror === \"function\" ? onerror : null) };"
       );
       /* Queue the start event (async, like a real Worker) */
       __workerQueue.push({ worker: self, kind: "start", wrapper: wrapper, realm: realm });
@@ -9760,6 +9783,46 @@ var decl = new CSSStyleDeclaration(el);
 
   /* SharedWorker: same execution model, but the port is explicit (not
      implicit postMessage/onmessage on the Worker object itself). */
+  /* Interface methods live on the PROTOTYPE, exactly as in a browser.
+     A challenge VM's environment scan records
+     <Ctor>.prototype.postMessage for its interface-presence set — own
+     instance properties made that read `undefined` where Chrome reports a
+     function, and the recorded constant then failed a
+     `typeof === "function"` invoke guard inside the widget's VM, aborting
+     the challenge with one bare TypeError. Behaviour is unchanged for
+     instances; the prototype layer is what a page (and a VM) reads. */
+  Worker.prototype.postMessage = function (data) {
+    if (this._terminated) return;
+    __workerQueue.push({ worker: this, kind: "toWorker", data: data });
+  };
+  Worker.prototype.terminate = function () {
+    this._terminated = true;
+    if (this._realm) this._realm._started = false;
+    this._toWorkerQueue = [];
+    /* Cancel realm timers */
+    if (this._realm) {
+      for (var i = 0; i < this._realm._timers.length; i++) {
+        __timerDead[this._realm._timers[i].id] = true;
+      }
+    }
+  };
+  Worker.prototype.addEventListener = function (type, fn) {
+    if (type === "message") {
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    }
+  };
+  Worker.prototype.removeEventListener = function (type, fn) {
+    var arr = this._listeners[type];
+    if (arr) this._listeners[type] = arr.filter(function (l) { return l !== fn; });
+  };
+  /* IDL defaults, visible through the prototype exactly as in Chrome. */
+  Worker.prototype.onmessage = null;
+  Worker.prototype.onerror = null;
+  try { __makeNative(Worker.prototype.postMessage, "postMessage", 1); } catch (eWm1) {}
+  try { __makeNative(Worker.prototype.terminate, "terminate", 0); } catch (eWm2) {}
+  try { __makeNative(Worker.prototype.addEventListener, "addEventListener", 2); } catch (eWm3) {}
+  try { __makeNative(Worker.prototype.removeEventListener, "removeEventListener", 2); } catch (eWm4) {}
+
   global.SharedWorker = function SharedWorker(url, name) {
     var self = this;
     Worker.call(this, url);
@@ -15036,7 +15099,14 @@ var decl = new CSSStyleDeclaration(el);
           if (typeof host_set_cookie === "function") host_set_cookie(String(v));
         }
       });
-      Object.defineProperty(doc, "readyState", { get: function () { return "complete"; }, configurable: true });
+      /* readyState is the Document-prototype lifecycle (loading →
+         interactive → complete) driven by the host in run_scripts. The old
+         own-property override here hard-coded "complete" from the first
+         read, so every parse-time script saw a finished document and any
+         state machine gated on the transitions skipped its interactive-phase
+         steps — which is exactly the shape of the Cloudflare widget's boot.
+         Deleting the own property lets the prototype accessor own the value. */
+      try { delete doc.readyState; } catch (eRS) {}
       doc.createElementNS = function (_ns, tag) { return new Element(String(tag).toLowerCase()); };
       doc.createEvent = function (type) {
         return new global.Event(String(type || "Event").replace(/^on/i, "").toLowerCase());
@@ -15578,6 +15648,45 @@ var decl = new CSSStyleDeclaration(el);
       }
     });
     global.navigator = __wrNavigator;
+    /* window.clientInformation is a Chrome synonym for navigator — the widget's
+       global-surface enumerator reads `window.clientInformation ||
+       window.navigator`; an absent property narrows the observable global
+       surface for no gain. */
+    try {
+      Object.defineProperty(global, "clientInformation", {
+        get: function () { return global.navigator; },
+        set: function (v) { /* read-only alias in practice */ },
+        configurable: true,
+        enumerable: true
+      });
+    } catch (eCI) {}
+    /* ServiceWorkerClient: Chrome exposes the `Client` interface constructor.
+       The widget probes the interface-presence set
+       ['Worker','MessagePort','BroadcastChannel','ServiceWorker','Client'] —
+       ours answered 4/5 where Chrome answers 5/5. Honest minimal interface: a
+       Client is what a ServiceWorker sees its controlled page as. */
+    global.Client = function Client() {
+      if (!(this instanceof Client)) throw new TypeError("Illegal constructor");
+      this.id = "";
+      this.type = "window";
+      this.url = "";
+    };
+    /* The interface-presence scan reads Client.prototype.postMessage; this
+       engine has no receiving client context (it is the browser, not the
+       SW), so the method exists — Chrome returns undefined from it — but
+       nothing is ever reported as delivered. */
+    global.Client.prototype.postMessage = function () { return undefined; };
+    global.Client.prototype.frameType = "window";
+    try { __makeNative(global.Client, "Client", 0); } catch (eC) {}
+    try { __makeNative(global.Client.prototype.postMessage, "postMessage", 1); } catch (eCl1) {}
+    /* Chrome's rest-state handler slots: `window.onerror` and
+       `window.onclick` exist with value null before anyone assigns them, and
+       window.status is ''. Their absence narrows the observable surface. */
+    try {
+      if (global.onerror === undefined) { global.onerror = null; }
+      if (global.onclick === undefined) { global.onclick = null; }
+      if (global.status === undefined) { global.status = ""; }
+    } catch (eSlots) {}
 
     global.screen = {
       width: 1920,
@@ -15761,39 +15870,50 @@ var decl = new CSSStyleDeclaration(el);
         this._listeners = [];
         this._closed = false;
         (__bcRegistry[this.name] = __bcRegistry[this.name] || []).push(this);
-        this.postMessage = function (data) {
-          /* Spec: postMessage on a closed channel is a no-op. */
-          if (this._closed) return;
-          var list = __bcRegistry[this.name] || [];
-          for (var i = 0; i < list.length; i++) {
-            if (list[i] === this) continue;
-            (function (ch) {
-              var ev = new global.MessageEvent("message", { data: data });
-              Promise.resolve().then(function () {
-                try {
-                  if (typeof ch.onmessage === "function") ch.onmessage(ev);
-                } catch (e) {}
-                ch._listeners.forEach(function (fn) {
-                  try { fn(ev); } catch (e) {}
-                });
-              });
-            })(list[i]);
-          }
-        };
-        this.addEventListener = function (type, fn) { if (type === "message") this._listeners.push(fn); };
-        this.removeEventListener = function (type, fn) {
-          this._listeners = this._listeners.filter(function (f) { return f !== fn; });
-        };
-        this.close = function () {
-          /* `this` inside the filter callback is not the channel — the old
-             callback compared against a non-bound `this` and removed
-             nothing, so closed channels kept receiving (re-audit finding). */
-          this._closed = true;
-          var self = this;
-          var list = __bcRegistry[this.name] || [];
-          __bcRegistry[this.name] = list.filter(function (ch) { return ch !== self; });
-        };
       };
+      /* Methods on the PROTOTYPE (see Worker.prototype): a page — and a
+         challenge VM's interface-presence scan — reads
+         BroadcastChannel.prototype.postMessage, and own instance properties
+         made that read `undefined` where Chrome reports a function. */
+      global.BroadcastChannel.prototype.postMessage = function (data) {
+        /* Spec: postMessage on a closed channel is a no-op. */
+        if (this._closed) return;
+        var self = this;
+        var list = __bcRegistry[this.name] || [];
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] === self) continue;
+          (function (ch) {
+            var ev = new global.MessageEvent("message", { data: data });
+            Promise.resolve().then(function () {
+              try {
+                if (typeof ch.onmessage === "function") ch.onmessage(ev);
+              } catch (e) {}
+              ch._listeners.forEach(function (fn) {
+                try { fn(ev); } catch (e) {}
+              });
+            });
+          })(list[i]);
+        }
+      };
+      global.BroadcastChannel.prototype.addEventListener = function (type, fn) {
+        if (type === "message") this._listeners.push(fn);
+      };
+      global.BroadcastChannel.prototype.removeEventListener = function (type, fn) {
+        this._listeners = this._listeners.filter(function (f) { return f !== fn; });
+      };
+      global.BroadcastChannel.prototype.close = function () {
+        /* `this` inside the filter callback is not the channel — the old
+           callback compared against a non-bound `this` and removed
+           nothing, so closed channels kept receiving (re-audit finding). */
+        this._closed = true;
+        var self = this;
+        var list = __bcRegistry[this.name] || [];
+        __bcRegistry[this.name] = list.filter(function (ch) { return ch !== self; });
+      };
+      global.BroadcastChannel.prototype.onmessage = null;
+      global.BroadcastChannel.prototype.onmessageerror = null;
+      try { __makeNative(global.BroadcastChannel.prototype.postMessage, "postMessage", 1); } catch (eBc1) {}
+      try { __makeNative(global.BroadcastChannel.prototype.close, "close", 0); } catch (eBc2) {}
     })();
 
     /* window.print: dispatches the beforeprint/afterprint event pair, the
@@ -16063,6 +16183,35 @@ var decl = new CSSStyleDeclaration(el);
         var mk = __perfEntry(PerformanceMark, { name: String(name || ""), entryType: "mark", startTime: this.now(), duration: 0 });
         __markEntries.push(mk);
         return mk;
+      },
+      /* User Timing Level 2 clearers. mark/measure existed without them, and a
+         challenge widget's payload-timing helper calls
+         performance.clearMarks(name) UNGUARDED between building and sending its
+         result — a bare TypeError there, from an API every real browser has,
+         is exactly the kind of fault that looks like a detection and is just a
+         missing spec surface. With a name, only that entry goes; without, all
+         of that type do. Returns undefined, per spec. */
+      clearMarks: function (name) {
+        if (name === undefined) {
+          __markEntries.length = 0;
+        } else {
+          var n = String(name);
+          __markEntries = __markEntries.filter(function (e) { return !(e.entryType === "mark" && e.name === n); });
+        }
+        return undefined;
+      },
+      clearMeasures: function (name) {
+        if (name === undefined) {
+          __markEntries.length = 0;
+        } else {
+          var n2 = String(name);
+          __markEntries = __markEntries.filter(function (e) { return !(e.entryType === "measure" && e.name === n2); });
+        }
+        return undefined;
+      },
+      clearResourceTimings: function () {
+        __resourceEntries.length = 0;
+        return undefined;
       },
       measure: function (name) {
         var ms = __perfEntry(PerformanceMeasure, { name: String(name || ""), entryType: "measure", startTime: 0, duration: 0 });
@@ -19529,12 +19678,37 @@ var __hlSubmitPath = function (path) {
   };
 
   /* ---- ServiceWorker (constructor) ---- */
-  global.ServiceWorker = function () {
+  global.ServiceWorker = function (scriptURL) {
     this.state = "activated";
-    this.scriptURL = "";
-    this.addEventListener = function () {};
-    this.removeEventListener = function () {};
+    this.scriptURL = scriptURL ? String(scriptURL) : "";
+    this.onmessage = null;
+    this._listeners = {};
   };
+  /* ServiceWorker's interface surface belongs on the prototype like every
+     browser interface — the widget VM's scan reads
+     ServiceWorker.prototype.postMessage. Delivery: into the active SW
+     realm's message lane when one exists; an honest no-op when none does
+     (there is nothing to deliver to, and this engine never reports that a
+     no-op was a delivery). */
+  global.ServiceWorker.prototype.postMessage = function (data) {
+    try {
+      var lane = global.__wrActiveSW && global.__wrActiveSW._onMessage;
+      if (typeof lane === "function") lane({ data: data, type: "message" });
+    } catch (e) {}
+    return undefined;
+  };
+  global.ServiceWorker.prototype.addEventListener = function (type, fn) {
+    (this._listeners[type] = this._listeners[type] || []).push(fn);
+  };
+  global.ServiceWorker.prototype.removeEventListener = function (type, fn) {
+    var arr = this._listeners[type];
+    if (arr) this._listeners[type] = arr.filter(function (f) { return f !== fn; });
+  };
+  global.ServiceWorker.prototype.onmessage = null;
+  global.ServiceWorker.prototype.onerror = null;
+  try { __makeNative(global.ServiceWorker.prototype.postMessage, "postMessage", 1); } catch (eSw1) {}
+  try { __makeNative(global.ServiceWorker.prototype.addEventListener, "addEventListener", 2); } catch (eSw2) {}
+  try { __makeNative(global.ServiceWorker.prototype.removeEventListener, "removeEventListener", 2); } catch (eSw3) {}
   global.ServiceWorkerContainer = function () {
     this.controller = null;
     this.ready = Promise.resolve({ active: null });

@@ -1941,11 +1941,30 @@ impl Runtime {
         let mut ran_count = 0;
         let mut mod_count = 0;
         let mut skipped_by_budget = 0u64;
+        /* Spec: classic scripts execute during 'loading'; when the parser is
+           done the document becomes 'interactive' (that is what deferred
+           scripts see) and readystatechange fires BEFORE DOMContentLoaded.
+           Scripts that drive a state machine off this transition — challenge
+           widgets do — previously saw 'complete' from the first read and
+           skipped their interactive-phase steps. */
+        let classic_len = classic.len();
+        let mut processed_classic = 0usize;
+        let mut interactive_fired = false;
         for s in classic
             .into_iter()
             .chain(deferred.into_iter())
             .chain(async_scripts.into_iter())
         {
+            if !interactive_fired && processed_classic >= classic_len {
+                interactive_fired = true;
+                let _ = self.engine.eval(
+                    r#"if (typeof document !== 'undefined' && document) {
+                        document.readyState = 'interactive';
+                        try { document.dispatchEvent(new Event('readystatechange')); } catch (e) {}
+                    }"#,
+                );
+            }
+            processed_classic += 1;
             if ran_count >= MAX_SCRIPTS {
                 break;
             }
@@ -2083,11 +2102,21 @@ impl Runtime {
         info.modules = mod_count;
         info.scripts_skipped_by_budget = skipped_by_budget;
 
-        // 2. Dispatch DOM events
+        // 2. Dispatch DOM events — spec order: interactive (already set at the
+        // end of the classic pass; repeat defensively when no classic script
+        // ran) → readystatechange → DOMContentLoaded → complete →
+        // readystatechange → window load. 'complete' precedes the load event
+        // the way it does in a browser.
         let _ = self.engine.eval(
             r#"
             if (typeof document !== 'undefined' && document && document.dispatchEvent) {
+                if (document.readyState === 'loading') {
+                    document.readyState = 'interactive';
+                    try { document.dispatchEvent(new Event('readystatechange')); } catch (e) {}
+                }
                 document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true, cancelable: true }));
+                document.readyState = 'complete';
+                try { document.dispatchEvent(new Event('readystatechange')); } catch (e) {}
             }
             if (typeof window !== 'undefined' && window && window.dispatchEvent) {
                 window.dispatchEvent(new Event('load'));
