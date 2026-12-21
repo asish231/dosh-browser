@@ -5825,7 +5825,16 @@ var pos = (st.position || "").toLowerCase();
       try {
         if (t.args) { t.fn.apply(null, t.args); }
         else { t.fn(); }
-      } catch (e) {}
+      } catch (e) {
+        try {
+          globalThis.__wrTimerErrors = globalThis.__wrTimerErrors || [];
+          if (globalThis.__wrTimerErrors.length < 30) {
+            globalThis.__wrTimerErrors.push(
+              String((e && e.stack) || e).slice(0, 500) + " |fn=" + String(t.fn).slice(0, 160)
+            );
+          }
+        } catch (eTE) {}
+      }
       if (t.repeat && !__timerDead[t.id] && timers.length < 2000) {
         t.due = __timerNow + t.ms;
         timers.push(t);
@@ -9394,6 +9403,16 @@ var decl = new CSSStyleDeclaration(el);
   function _fireWorkerMessage(worker, data) {
     if (worker._terminated || !worker._realm) return;
     var realm = worker._realm;
+    try {
+      globalThis.__wrWorkerMsgLog = globalThis.__wrWorkerMsgLog || [];
+      if (globalThis.__wrWorkerMsgLog.length < 40) {
+        globalThis.__wrWorkerMsgLog.push(
+          "toWorker onmessage=" + (typeof realm.onmessage)
+          + " listeners=" + ((realm._listeners && realm._listeners.message) ? realm._listeners.message.length : 0)
+          + " data=" + String(typeof data === "object" ? JSON.stringify(data) : data).slice(0, 60)
+        );
+      }
+    } catch (eWML) {}
     var evt = { type: "message", data: data, origin: "", ports: [], isTrusted: true };
     realm.dispatchEvent("message", evt);
   }
@@ -9431,8 +9450,18 @@ var decl = new CSSStyleDeclaration(el);
       for (var i = 0; i < q.length; i++) {
         var item = q[i];
         var w = item.worker;
-        if (w._terminated) continue;
+        if (w._terminated) {
+          try {
+            globalThis.__WR_WORKER_LOG = globalThis.__WR_WORKER_LOG || [];
+            if (globalThis.__WR_WORKER_LOG.length < 20) globalThis.__WR_WORKER_LOG.push("SKIPPED-TERMINATED " + String(w._id || "?") + " kind=" + item.kind);
+          } catch (eWL7) {}
+          continue;
+        }
         if (item.kind === "start") {
+          try {
+            globalThis.__WR_WORKER_LOG = globalThis.__WR_WORKER_LOG || [];
+            if (globalThis.__WR_WORKER_LOG.length < 20) globalThis.__WR_WORKER_LOG.push("start " + String(w._id || "?"));
+          } catch (eWL3) {}
           /* Run the worker script in the realm: pass every shadowed global
              as a positional argument matching the new Function signature. */
           try {
@@ -9453,6 +9482,14 @@ var decl = new CSSStyleDeclaration(el);
               null                            /* onmessage (read-only via defineProperty) */
             );
           } catch (e) {
+            try {
+              globalThis.__wrWorkerErrors = globalThis.__wrWorkerErrors || [];
+              globalThis.__wrWorkerErrors.push(String(e && e.stack || e).slice(0, 400));
+            } catch (eWE) {}
+            try {
+              globalThis.__WR_WORKER_LOG = globalThis.__WR_WORKER_LOG || [];
+              globalThis.__WR_WORKER_LOG.push("start-ERROR " + String(w._id || "?") + " " + String(e && e.message || e).slice(0, 80));
+            } catch (eWL2) {}
             if (typeof w.onerror === "function") w.onerror({ type: "error", message: String(e) });
           }
           /* After the script ran, mark started; flush queued messages */
@@ -9470,6 +9507,12 @@ var decl = new CSSStyleDeclaration(el);
         } else if (item.kind === "toParent") {
           /* Worker -> parent: always deliver even if the worker called close()
              (messages already posted to the parent are never dropped). */
+          try {
+            globalThis.__WR_WORKER_LOG = globalThis.__WR_WORKER_LOG || [];
+            if (globalThis.__WR_WORKER_LOG.length < 20) {
+              globalThis.__WR_WORKER_LOG.push("toParent " + String(w._id || "?") + " " + String(JSON.stringify(item.data) || "").slice(0, 80));
+            }
+          } catch (eWL) {}
           _fireParentMessage(w, item.data);
         }
       }
@@ -9523,6 +9566,10 @@ var decl = new CSSStyleDeclaration(el);
     }
 
     function _loadScript(scriptSource) {
+      try {
+        globalThis.__wrWorkerLog = globalThis.__wrWorkerLog || [];
+        globalThis.__wrWorkerLog.push({ url: String(resolvedUrl).slice(0, 80), len: String(scriptSource || "").length, head: String(scriptSource || "").slice(0, 100) });
+      } catch (eWL) {}
       var realm = _workerRealm(self, scriptSource, resolvedUrl);
       self._realm = realm;
       /* Build the wrapper: a function whose parameters shadow the page's
@@ -9540,9 +9587,25 @@ var decl = new CSSStyleDeclaration(el);
     if (resolvedUrl.indexOf("blob:") === 0) {
       /* Blob URL: read from the object store */
       var blob = __objectURLs[resolvedUrl];
+      try {
+        globalThis.__WR_WORKER_LOG = globalThis.__WR_WORKER_LOG || [];
+        globalThis.__WR_WORKER_LOG.push("blob-branch found=" + !!(blob && blob._content) + " len=" + String(blob && blob._content ? blob._content.length : 0));
+      } catch (eWL5) {}
       if (blob && blob._content) {
-        _loadScript(blob._content);
+        try {
+          _loadScript(blob._content);
+        } catch (eLS) {
+          try {
+            globalThis.__WR_WORKER_LOG = globalThis.__WR_WORKER_LOG || [];
+            globalThis.__WR_WORKER_LOG.push("LOADSCRIPT-THREW " + String(eLS && eLS.message || eLS).slice(0, 120));
+          } catch (eWL6) {}
+          throw eLS;
+        }
       } else {
+        try {
+          globalThis.__WR_WORKER_LOG = globalThis.__WR_WORKER_LOG || [];
+          globalThis.__WR_WORKER_LOG.push("BLOB-NOT-FOUND " + String(resolvedUrl).slice(0, 60));
+        } catch (eWL4) {}
         setTimeout(function () {
           if (typeof self.onerror === "function") self.onerror({ type: "error", message: "Blob URL not found: " + resolvedUrl });
         }, 0);
@@ -13261,8 +13324,14 @@ var decl = new CSSStyleDeclaration(el);
             var t = __wrExtractTransfer(targetOrigin, transfer);
             try {
               globalThis.__wrCwPostLog = globalThis.__wrCwPostLog || [];
-              if (globalThis.__wrCwPostLog.length < 40) {
-                globalThis.__wrCwPostLog.push(String(data && data.event ? data.event : typeof data).slice(0, 30) + '@' + new Date().toISOString().slice(11, 19));
+              if (globalThis.__wrCwPostLog.length < 400) {
+                var __cwPrev = "";
+                try {
+                  __cwPrev = (data && typeof data === "object")
+                    ? JSON.stringify(data).slice(0, 240)
+                    : String(data).slice(0, 120);
+                } catch (eCwPrev) { __cwPrev = String(typeof data); }
+                globalThis.__wrCwPostLog.push(__cwPrev + '@' + new Date().toISOString().slice(11, 19));
               }
             } catch (eCwLog) {}
             if (typeof host_post_message === "function") {
@@ -14199,6 +14268,33 @@ var decl = new CSSStyleDeclaration(el);
     return Promise.resolve(mods[resolved]);
   };
 
+  /* Request-body wire serialization: real XHR/fetch transmit the EXACT bytes
+     of binary bodies (ArrayBuffer / any ArrayBufferView). The old path ran
+     String(body) on a Uint8Array, which yields "50,210,153,..." — a comma
+     list, not the payload. Cloudflare's orchestrate sends its challenge
+     payload as a Uint8Array to the fo POST; the server answered 400 to the
+     stringified list and the whole challenge died before the widget.
+     Returns { text, b64 } (b64 = the exact bytes, host_fetch's binary arg)
+     for binary inputs, null for everything else. */
+  function __wrBinaryBody(body) {
+    if (body == null) return null;
+    var u8 = null;
+    try {
+      if (typeof ArrayBuffer !== "undefined" && body instanceof ArrayBuffer) {
+        u8 = new Uint8Array(body);
+      } else if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView && ArrayBuffer.isView(body)) {
+        u8 = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+      }
+    } catch (eBin) { u8 = null; }
+    if (!u8) return null;
+    var s = "";
+    for (var i = 0; i < u8.length; i += 0x8000) {
+      var chunk = u8.subarray(i, Math.min(i + 0x8000, u8.length));
+      s += String.fromCharCode.apply(null, chunk);
+    }
+    return { text: s, b64: global.btoa(s) };
+  }
+
   global.fetch = function (url, opts) {
     opts = opts || {};
     // AbortSignal support: an already-aborted signal rejects immediately
@@ -14243,8 +14339,14 @@ var decl = new CSSStyleDeclaration(el);
         customHeaders["content-type"] = sfd.contentType;
       }
     } else {
-      body = opts.body == null ? "" : (opts.body._content != null ? opts.body._content : String(opts.body));
-      if (opts.body && opts.body._binary) bodyB64 = global.btoa(body);
+      var binBody = __wrBinaryBody(opts.body);
+      if (binBody) {
+        body = binBody.text;
+        bodyB64 = binBody.b64;
+      } else {
+        body = opts.body == null ? "" : (opts.body._content != null ? opts.body._content : String(opts.body));
+        if (opts.body && opts.body._binary) bodyB64 = global.btoa(body);
+      }
     }
     /* N9 (Phase 1): capture the JS call site at dispatch time so the
        network ledger can show what code launched this request. The stack
@@ -14297,6 +14399,11 @@ var decl = new CSSStyleDeclaration(el);
     var raw = typeof host_fetch === "function" ? host_fetch(String(url), method, body, JSON.stringify(customHeaders), bodyB64, initiatorStack) : "{\"status\":599,\"body\":\"\"}";
     var res = typeof raw === "string" ? JSON.parse(raw) : raw;
     var respHeaders = new Headers();
+    if (res.headers && typeof res.headers === "object") {
+      for (var rhk in res.headers) {
+        try { respHeaders.set(String(rhk).toLowerCase(), String(res.headers[rhk])); } catch (eRh) {}
+      }
+    }
     if (res.content_type) respHeaders.set("content-type", res.content_type);
     var response = new Response(res.body || "", {
       status: res.status || 0,
@@ -14560,6 +14667,7 @@ var decl = new CSSStyleDeclaration(el);
     this._url = "";
     this._headers = {};
     this._listeners = {};
+    this._responseHeaders = {};
   }
   XMLHttpRequest.UNSENT = 0;
   XMLHttpRequest.OPENED = 1;
@@ -14585,8 +14693,23 @@ var decl = new CSSStyleDeclaration(el);
   XMLHttpRequest.prototype.setRequestHeader = function (header, value) {
     if (header) this._headers[String(header)] = String(value);
   };
-  XMLHttpRequest.prototype.getResponseHeader = function () { return null; };
-  XMLHttpRequest.prototype.getAllResponseHeaders = function () { return ""; };
+  XMLHttpRequest.prototype.getResponseHeader = function (name) {
+    /* Real XHR exposes the response headers; the old stub always returned
+       null, so a challenge script that gates on a response header (the CF
+       orchestrate reads the fo reply's headers) took the failure branch. */
+    if (name == null) return null;
+    var key = String(name).toLowerCase();
+    var v = this._responseHeaders && this._responseHeaders[key];
+    return v == null ? null : String(v);
+  };
+  XMLHttpRequest.prototype.getAllResponseHeaders = function () {
+    var out = [];
+    var h = this._responseHeaders || {};
+    for (var k in h) {
+      if (Object.prototype.hasOwnProperty.call(h, k)) out.push(k + ": " + h[k]);
+    }
+    return out.length ? out.join("\r\n") + "\r\n" : "";
+  };
   XMLHttpRequest.prototype.addEventListener = function (type, fn) {
     if (!this._listeners[type]) this._listeners[type] = [];
     this._listeners[type].push(fn);
@@ -14631,8 +14754,16 @@ var decl = new CSSStyleDeclaration(el);
           this._headers["content-type"] = sfd.contentType;
         }
       } else {
-        reqBody = body == null ? "" : (body._content != null ? body._content : String(body));
-        if (body && body._binary) reqBodyB64 = global.btoa(reqBody);
+        var binReq = __wrBinaryBody(body);
+        if (binReq) {
+          /* Exact bytes: the b64 rides host_fetch's binary argument so no
+             JS→host string conversion can corrupt the payload. */
+          reqBody = binReq.text;
+          reqBodyB64 = binReq.b64;
+        } else {
+          reqBody = body == null ? "" : (body._content != null ? body._content : String(body));
+          if (body && body._binary) reqBodyB64 = global.btoa(reqBody);
+        }
       }
       var raw = typeof host_fetch === "function"
         ? host_fetch(this._url, this._method, reqBody, JSON.stringify(this._headers), reqBodyB64, (function () { try { return (new Error()).stack || ""; } catch (e) { return ""; } })())
@@ -14641,9 +14772,25 @@ var decl = new CSSStyleDeclaration(el);
       this.status = res.status || 0;
       this.responseURL = res.url || this._url;
       this.responseText = res.body || "";
-      this.response = this.responseType === "json"
-        ? JSON.parse(this.responseText || "null")
-        : this.responseText;
+      this._responseHeaders = {};
+      if (res.headers && typeof res.headers === "object") {
+        for (var rhk in res.headers) {
+          if (Object.prototype.hasOwnProperty.call(res.headers, rhk)) {
+            this._responseHeaders[String(rhk).toLowerCase()] = String(res.headers[rhk]);
+          }
+        }
+      }
+      if (this.responseType === "json") {
+        try { this.response = JSON.parse(this.responseText || "null"); } catch (eJson) { this.response = null; }
+      } else if (this.responseType === "arraybuffer") {
+        var encX = new TextEncoder();
+        var bytesX = encX.encode(this.responseText);
+        this.response = bytesX.buffer.slice(bytesX.byteOffset, bytesX.byteOffset + bytesX.byteLength);
+      } else if (this.responseType === "blob") {
+        this.response = new Blob([this.responseText], { type: this._responseHeaders["content-type"] || "" });
+      } else {
+        this.response = this.responseText;
+      }
       this.readyState = 4;
       if (typeof this.onreadystatechange === "function") this.onreadystatechange();
       if (typeof this.onload === "function") this.onload();
@@ -16554,7 +16701,11 @@ var decl = new CSSStyleDeclaration(el);
           catch (err) {
             globalThis.__WR_INNER_THROWS = globalThis.__WR_INNER_THROWS || [];
             if (globalThis.__WR_INNER_THROWS.length < 6) {
-              globalThis.__WR_INNER_THROWS.push(String((err && err.message) || err).slice(0, 180));
+              globalThis.__WR_INNER_THROWS.push(
+                String((err && err.message) || err).slice(0, 180)
+                + " |this=" + String(this && this.constructor && this.constructor.name)
+                + " |args=" + (function(){ try { return Array.prototype.map.call(arguments, function(a){ return String(a).slice(0, 60); }).join(","); } catch (je) { return ""; } })()
+              );
             }
             throw err;
           }
@@ -16580,6 +16731,9 @@ var decl = new CSSStyleDeclaration(el);
             globalThis.__WR_EVENT_ERRORS = globalThis.__WR_EVENT_ERRORS || [];
             globalThis.__WR_EVENT_ERRORS.push(
               String(event && event.type) + ": " + String((e && e.message) || e)
+              + " |fn=" + String(fn).slice(0, 240)
+              + " |data=" + (function(){ try { return JSON.stringify(event && event.data).slice(0, 240); } catch (je) { return String(event && event.data).slice(0, 120); } })()
+              + " |stack=" + String((e && e.stack) || "").split("\n").slice(0, 4).join(" @ ")
             );
           } catch (_) {}
         }
@@ -16731,6 +16885,12 @@ var decl = new CSSStyleDeclaration(el);
       return __wrPortTable[localId | 0] || null;
     };
     global.__receiveMessage = function (data, origin, targetOrigin, sourceWindow, portsJson) {
+      /* Diagnostic gate: Cloudflare's extraParams/execute messages carry a
+         `cs` telemetry stack sample. Strip it to isolate whether the widget
+         VM chokes on that field (never enabled in normal operation). */
+      if (globalThis.__WR_STRIP_CS && data && typeof data === "object") {
+        try { delete data.cs; } catch (eStripCs) {}
+      }
       if (targetOrigin && targetOrigin !== "*") {
         var myOrigin = (global.location && global.location.origin) || "";
         /* targetOrigin may be given as a full URL ('https://host/path') — the
@@ -16747,7 +16907,7 @@ var decl = new CSSStyleDeclaration(el);
         if (myOrigin && wantOrigin !== myOrigin) {
           try {
             globalThis.__WR_WINDOW_MSGS = globalThis.__WR_WINDOW_MSGS || [];
-            if (globalThis.__WR_WINDOW_MSGS.length < 12) {
+            if (globalThis.__WR_WINDOW_MSGS.length < 60) {
               globalThis.__WR_WINDOW_MSGS.push({
                 data: String(data).slice(0, 40),
                 origin: String(origin || ""),
@@ -16792,7 +16952,7 @@ var decl = new CSSStyleDeclaration(el);
       try { globalThis.__WR_LAST_PORTS = recvIds; } catch (e) {}
       try {
         globalThis.__WR_WINDOW_MSGS = globalThis.__WR_WINDOW_MSGS || [];
-        if (globalThis.__WR_WINDOW_MSGS.length < 12) {
+        if (globalThis.__WR_WINDOW_MSGS.length < 60) {
           var matched = null;
           var frames = __wrAllIframes();
           for (var fi = 0; fi < frames.length; fi++) {
@@ -16801,8 +16961,15 @@ var decl = new CSSStyleDeclaration(el);
               try { globalThis.__WR_SRC_EL = frames[fi]; } catch (eEl) {}
             }
           }
+          var __wrMsgPreview = "";
+          try {
+            var __wrDecoded = __wrWireDecode(data);
+            __wrMsgPreview = (__wrDecoded && typeof __wrDecoded === "object")
+              ? JSON.stringify(__wrDecoded).slice(0, 1500)
+              : String(__wrDecoded).slice(0, 200);
+          } catch (ePrev) { __wrMsgPreview = String(data).slice(0, 40); }
           globalThis.__WR_WINDOW_MSGS.push({
-            data: String(__wrWireDecode(data)).slice(0, 40),
+            data: __wrMsgPreview,
             origin: String(origin || ""),
             ports: recvPorts.length,
             source: resolvedSource ? (matched == null ? "other" : "iframe" + matched) : "none",
