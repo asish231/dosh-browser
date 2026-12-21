@@ -27,6 +27,7 @@ pub mod trackers;
 pub mod search;
 pub mod captcha;
 pub mod device;
+pub mod limitations;
 pub mod extract;
 pub mod kinematics;
 pub mod onion;

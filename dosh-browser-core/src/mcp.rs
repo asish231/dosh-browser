@@ -508,6 +508,31 @@ pub fn get_tools_list() -> Value {
             }
         },
         {
+            "name": "browser_report_limitation",
+            "description": "File a capability limitation in DOSH's self-improvement ledger (~/.dosh/limitations/): one markdown file per issue, new sightings appended with date and evidence. Use it whenever DOSH cannot do something a real browser would — report what you expected, what actually happened, and the output that proves it. Same-title reports append to the same file; distinct issues create new files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "One-line summary of the limitation (identical titles append to the same issue file)" },
+                    "category": { "type": "string", "enum": ["capability-gap", "engine-bug", "fidelity-gap", "network", "dom", "js-engine", "other"], "description": "What kind of gap this is" },
+                    "url": { "type": "string", "description": "The URL where it surfaced, if any" },
+                    "expected": { "type": "string", "description": "What a real browser does here" },
+                    "actual": { "type": "string", "description": "What DOSH did instead" },
+                    "evidence": { "type": "string", "description": "The command output / console / stack that proves it" },
+                    "reported_by": { "type": "string", "description": "Your agent/CLI name, so the report is attributable" }
+                },
+                "required": ["title"]
+            }
+        },
+        {
+            "name": "browser_limitations",
+            "description": "Read DOSH's capability-limitation ledger: the index of every open issue plus the markdown of each issue file, so agents can check known gaps instead of re-reporting them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
             "name": "browser_caps",
             "description": "Per-page capability manifest: live counts of controls/frames/dialogs/tabs plus every unavailable capability WITH its reason — the honest 'what can I do here' surface. The agent never plans against invisible gaps.",
             "inputSchema": {
@@ -1011,6 +1036,64 @@ pub async fn handle_mcp_message(
                     execute_command("cookies", &args, &mut sess, &store).await
                         .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
                         .map_err(|e| e.to_string())
+                }
+                "browser_report_limitation" => {
+                    // Self-improvement ledger: the agent files what DOSH could
+                    // not do, with the evidence that proves it. One markdown
+                    // file per issue under ~/.dosh/limitations/, new sightings
+                    // appended to the same file.
+                    let rep = crate::limitations::LimitationReport {
+                        title: arguments["title"].as_str().unwrap_or("").to_string(),
+                        category: arguments["category"].as_str().unwrap_or("capability-gap").to_string(),
+                        url: arguments["url"].as_str().unwrap_or("").to_string(),
+                        expected: arguments["expected"].as_str().unwrap_or("").to_string(),
+                        actual: arguments["actual"].as_str().unwrap_or("").to_string(),
+                        evidence: arguments["evidence"].as_str().unwrap_or("").to_string(),
+                        reported_by: arguments["reported_by"].as_str().unwrap_or("").to_string(),
+                    };
+                    crate::limitations::report(&rep)
+                        .map(|out| {
+                            serde_json::json!({
+                                "file": out.file,
+                                "created": out.created,
+                                "reports": out.reports,
+                                "index": out.index,
+                                "note": if out.created {
+                                    "New limitation file created in the DOSH ledger"
+                                } else {
+                                    "Appended to the existing limitation file (recurring issue)"
+                                }
+                            })
+                            .to_string()
+                        })
+                        .map_err(|e| format!("Limitation report error: {}", e))
+                }
+                "browser_limitations" => {
+                    // Read the ledger: the index plus each open issue file, so
+                    // an agent can see known gaps before assuming a page bug.
+                    let dir = crate::limitations::limitations_dir();
+                    let mut out = serde_json::Map::new();
+                    out.insert("dir".to_string(), json!(dir.to_string_lossy()));
+                    match std::fs::read_to_string(dir.join("INDEX.md")) {
+                        Ok(idx) => { out.insert("index".to_string(), json!(idx)); }
+                        Err(_) => { out.insert("index".to_string(), json!("(no limitations recorded yet)")); }
+                    }
+                    let mut files: Vec<String> = Vec::new();
+                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                        let mut names: Vec<String> = rd
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().to_string())
+                            .filter(|n| n.ends_with(".md") && n != "README.md" && n != "INDEX.md")
+                            .collect();
+                        names.sort();
+                        for n in names {
+                            if let Ok(t) = std::fs::read_to_string(dir.join(&n)) {
+                                files.push(format!("--- {} ---\n{}", n, t));
+                            }
+                        }
+                    }
+                    out.insert("issues".to_string(), json!(files));
+                    Ok(serde_json::to_string_pretty(&Value::Object(out)).unwrap_or_default())
                 }
                 "browser_caps" => {
                     let mut sess = session.lock().await;

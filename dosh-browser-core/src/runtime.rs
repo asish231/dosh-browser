@@ -1398,6 +1398,24 @@ impl Runtime {
                         "globalThis.__WR_INJECTED_ERRORS = globalThis.__WR_INJECTED_ERRORS || []; globalThis.__WR_INJECTED_ERRORS.push({}); true",
                         serde_json::to_string(&msg).unwrap_or_default()
                     ));
+                    // A caught limitation is filed in the self-improvement
+                    // ledger automatically; the agent-facing tool files the
+                    // ones only the agent can see.
+                    crate::limitations::engine_report(
+                        &crate::limitations::LimitationReport {
+                            title: "Response body truncated at the network cap".to_string(),
+                            category: "network".to_string(),
+                            url: r.final_url.clone(),
+                            expected: "A browser loads the response body in full".to_string(),
+                            actual: format!(
+                                "Body cut at {} bytes (cap {}); the script was not executed",
+                                r.body.len(),
+                                crate::network::configured_max_body_bytes()
+                            ),
+                            evidence: msg.clone(),
+                            reported_by: String::new(),
+                        },
+                    );
                     None
                 } else {
                     Some((r.final_url, r.body))
@@ -1439,6 +1457,21 @@ impl Runtime {
                         "globalThis.__WR_INJECTED_ERRORS = globalThis.__WR_INJECTED_ERRORS || []; globalThis.__WR_INJECTED_ERRORS.push({}); true",
                         serde_json::to_string(&msg).unwrap_or_default()
                     ));
+                    crate::limitations::engine_report(
+                        &crate::limitations::LimitationReport {
+                            title: "Response body truncated at the network cap".to_string(),
+                            category: "network".to_string(),
+                            url: r.final_url.clone(),
+                            expected: "A browser loads the response body in full".to_string(),
+                            actual: format!(
+                                "Body cut at {} bytes (cap {}); the script was not executed",
+                                r.body.len(),
+                                crate::network::configured_max_body_bytes()
+                            ),
+                            evidence: msg.clone(),
+                            reported_by: String::new(),
+                        },
+                    );
                     None
                 } else {
                     Some((r.final_url, r.body))
