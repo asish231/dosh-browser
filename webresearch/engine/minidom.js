@@ -16948,6 +16948,54 @@ var decl = new CSSStyleDeclaration(el);
         }
       }
     };
+    /* Cross-origin Window facade for `parent` / `top`.
+       Inside a cross-origin iframe a real browser still exposes a WindowProxy
+       with a fixed, spec-defined surface: window/self/top/parent/frames all
+       resolve to that SAME proxy, `closed` is false, `length` is a number, and
+       focus/blur/close/postMessage are callable. `document` stays unreachable
+       cross-origin. Our bridge only carried postMessage, so
+       `typeof top.focus` was "undefined" where Chrome says "function" — and a
+       challenge VM that wraps one of those callables asserts
+       `typeof x === "function"` and dies with a bare, message-less TypeError
+       far from the cause. */
+    (function __wrWindowFacade() {
+      var f = __wrParentBridge;
+      var put = function (name, value) {
+        try {
+          Object.defineProperty(f, name, { value: value, writable: false, enumerable: true, configurable: true });
+        } catch (e) { try { f[name] = value; } catch (e2) {} }
+      };
+      put("window", f);
+      put("self", f);
+      put("top", f);
+      put("parent", f);
+      put("frames", f);
+      put("closed", false);
+      /* The facade stands for the depth-1 top window, whose document contains
+         this one frame — so its child-frame count is 1, never undefined. */
+      put("length", 1);
+      put("opener", null);
+      put("name", "");
+      put("focus", function () { return undefined; });
+      put("blur", function () { return undefined; });
+      put("close", function () { return undefined; });
+      /* Cross-origin Location: replace() and the href SETTER are reachable;
+         reading href throws SecurityError, as in Chrome. */
+      var loc = { replace: function () { return undefined; } };
+      try {
+        Object.defineProperty(loc, "href", {
+          get: function () {
+            var err = new Error("Blocked a frame from accessing a cross-origin frame.");
+            err.name = "SecurityError";
+            throw err;
+          },
+          set: function (v) { /* navigation is owned by the host lane */ },
+          configurable: true,
+          enumerable: true
+        });
+      } catch (eLoc) {}
+      put("location", loc);
+    })();
     if (globalThis.__WR_IS_FRAME) {
       global.parent = __wrParentBridge;
       /* `top` for a frame realm must be the TOP WINDOW, not self. The CF
@@ -16979,6 +17027,27 @@ var decl = new CSSStyleDeclaration(el);
     __wrParentBridgeRef = __wrParentBridge;
     global.top = global.parent;
     global.self = global;
+    /* `window.length` is the child-frame count — a NUMBER, never undefined.
+       Detectors read it directly, and `undefined` there is a classic
+       non-browser tell. `opener` is null for a frame nobody opened. */
+    try {
+      if (global.length === undefined) {
+        Object.defineProperty(global, "length", {
+          get: function () {
+            try {
+              return global.document && global.document.querySelectorAll
+                ? global.document.querySelectorAll("iframe,frame").length
+                : 0;
+            } catch (e) { return 0; }
+          },
+          configurable: true,
+          enumerable: true
+        });
+      }
+    } catch (eLen) {}
+    try {
+      if (global.opener === undefined) global.opener = null;
+    } catch (eOp) {}
     global.__wrPortReceive = function (localId, data, senderNonce, portsJson) {
       var port = __wrPortTable[localId | 0];
       if (!port || port._closed) return false;
