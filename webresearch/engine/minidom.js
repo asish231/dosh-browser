@@ -15863,7 +15863,7 @@ var decl = new CSSStyleDeclaration(el);
     (function () {
       var __bcRegistry = {};
       var __bcSeq = 0;
-      global.BroadcastChannel = function (name) {
+      global.BroadcastChannel = function BroadcastChannel(name) {
         this.name = String(name);
         this._id = ++__bcSeq;
         this.onmessage = null;
@@ -19678,7 +19678,7 @@ var __hlSubmitPath = function (path) {
   };
 
   /* ---- ServiceWorker (constructor) ---- */
-  global.ServiceWorker = function (scriptURL) {
+  global.ServiceWorker = function ServiceWorker(scriptURL) {
     this.state = "activated";
     this.scriptURL = scriptURL ? String(scriptURL) : "";
     this.onmessage = null;
@@ -20329,4 +20329,5 @@ var __hlSubmitPath = function (path) {
       global.webkitCancelRequestAnimationFrame = global.cancelAnimationFrame;
     }
   } catch (eWk) {}
+
 })(this);
