@@ -5705,6 +5705,18 @@ var pos = (st.position || "").toLowerCase();
   var timers = [];
   var __timerSeq = 1;
   var __timerNow = 0;
+  /* The virtual timer clock may run AHEAD of wall time so agent work does not
+     wait in real seconds, but never more than __wrClockLeadCap ahead. A real
+     browser's clock IS wall time; a page that measures elapsed time (challenge
+     watchdogs, request timeouts, animation budgets) reads a runaway clock as a
+     broken client. Measured before this cap existed: the clock ran ~16-20x
+     wall time (the CF turnstile widget's own 120 s watchdog expired 7 s in,
+     and its challenge fetch looked ~20x slower than it was, tripping a false
+     request timeout). The lead is the agent affordance; the cap is the parity.
+     Anchored lazily on first use so it is correct even if this file is
+     re-evaluated / the host Date is replaced later. */
+  var __clockWallAnchor = null;
+  var __wrClockLeadCap = 5000;
   var __timerDead = {};
   function __timerDrop(id) {
     var n = Number(id);
@@ -5846,12 +5858,62 @@ var pos = (st.position || "").toLowerCase();
      __drainTimers pass only runs what is already due, so a 20ms abort does
      not fire in the same turn as the click that armed it. */
   global.__advanceTimerClock = function (ms) {
-    __timerNow += Math.max(0, Number(ms) || 0);
+    var want = Math.max(0, Number(ms) || 0);
+    /* Pace to wall time under a bounded lead (see __wrClockLeadCap). The
+       request is clamped, never rejected: a short advance always lands. */
+    try {
+      var wall = Date.now();
+      if (__clockWallAnchor === null) __clockWallAnchor = wall;
+      var wallElapsed = wall - __clockWallAnchor;
+      var allowed = wallElapsed + __wrClockLeadCap;
+      if (__timerNow + want > allowed) {
+        want = allowed > __timerNow ? allowed - __timerNow : 0;
+      }
+    } catch (ePace) {}
+    __timerNow += want;
     return global.__drainTimers();
   };
+  global.__setClockLeadCap = function (ms) {
+    __wrClockLeadCap = Math.max(0, Number(ms) || 0);
+    return __wrClockLeadCap;
+  };
+  global.__clockState = function () {
+    var wall = Date.now();
+    if (__clockWallAnchor === null) __clockWallAnchor = wall;
+    return JSON.stringify({
+      virtual: __timerNow,
+      wall: wall - __clockWallAnchor,
+      lead: __timerNow - (wall - __clockWallAnchor),
+      cap: __wrClockLeadCap
+    });
+  };
+  /* Quiescence probe for the host's settle loop, which fast-forwards the
+     virtual clock a step at a time while the page has unfinished work. Two
+     exclusions, both learned from a real failure:
+       - a REPEATING interval does not mean unfinished work, it means the page
+         is alive; an interval re-arms on every drain, so including it made the
+         list permanently non-empty and each drain burned its whole 12 s
+         virtual budget (the CF widget's 120 s watchdog expired 7 s in);
+       - a one-shot armed far in the future is not work that is "about to
+         run": jumping to it spends the page's whole timing budget to fast
+         forward an idle timer.
+     Real browsers do not fast-forward at all, so anything this skips is work
+     the page would still be waiting on in a browser. */
   global.__wrTimerDelays = function () {
     var out = [];
-    for (var i = 0; i < timers.length && out.length < 20; i++) out.push(timers[i].ms);
+    for (var i = 0; i < timers.length && out.length < 20; i++) {
+      var t = timers[i];
+      if (t.repeat) continue;
+      if (t.due - __timerNow > 5000) continue;
+      out.push(t.ms);
+    }
+    return JSON.stringify(out);
+  };
+  global.__wrTimerQueue = function () {
+    var out = [];
+    for (var i = 0; i < timers.length && out.length < 40; i++) {
+      out.push({ ms: timers[i].ms, repeat: !!timers[i].repeat, in: timers[i].due - __timerNow });
+    }
     return JSON.stringify(out);
   };
 
@@ -16733,7 +16795,10 @@ var decl = new CSSStyleDeclaration(el);
               String(event && event.type) + ": " + String((e && e.message) || e)
               + " |fn=" + String(fn).slice(0, 240)
               + " |data=" + (function(){ try { return JSON.stringify(event && event.data).slice(0, 240); } catch (je) { return String(event && event.data).slice(0, 120); } })()
-              + " |stack=" + String((e && e.stack) || "").split("\n").slice(0, 4).join(" @ ")
+              /* 4 frames used to be enough to see the page's own code, but a
+                 bytecode VM throws from inside its own interpreter: the useful
+                 frame is 6-12 levels down, so keep 14 (bounded, capped). */
+              + " |stack=" + String((e && e.stack) || "").split("\n").slice(0, 14).join(" @ ").slice(0, 1800)
             );
           } catch (_) {}
         }
@@ -16784,6 +16849,24 @@ var decl = new CSSStyleDeclaration(el);
         var t = __wrExtractTransfer(origin, transfer);
         var targetOrigin = t.bag ? __resolveTargetOrigin(t.bag) : __resolveTargetOrigin(origin);
         var senderOrigin = (global.location && global.location.origin) || "";
+        /* Outbound log the meow/food liveness pump cannot flood. The
+           receive-side log caps at 60 entries and the pump fills it before
+           the handshake completes, which hid the widget's terminal report. A
+           substantive message keeps its payload, so a 'fail' (code/xhrError)
+           or a 'complete' (token) stays readable after the run. */
+        try {
+          var __cwEv = (data && typeof data === "object") ? String(data.event || "") : "";
+          if (__cwEv === "food" || __cwEv === "meow") {
+            globalThis.__wrCwOutHeartbeats = (globalThis.__wrCwOutHeartbeats || 0) + 1;
+          } else {
+            globalThis.__wrCwOutLog = globalThis.__wrCwOutLog || [];
+            if (globalThis.__wrCwOutLog.length < 40) {
+              var __cwStr;
+              try { __cwStr = JSON.stringify(data); } catch (eStr) { __cwStr = "<unserializable>"; }
+              globalThis.__wrCwOutLog.push(String(__cwEv + "|" + String(__cwStr).slice(0, 3000)));
+            }
+          }
+        } catch (eCwOut) {}
         var msgData = __wrWireEncode(data);
         /* Transferred ports ride along on the recorded message so the router
            can split the channel: the receiving realm gets a proxy end and the
