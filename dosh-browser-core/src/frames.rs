@@ -233,6 +233,73 @@ pub async fn load_frames(
     docs
 }
 
+/// TEMPORARY DIAGNOSTIC (revert with the WR_CF_GUARD_LOG hook): rewrite the
+/// bare `if(!X(Y))throw new TypeError` type-guards of a challenge document so
+/// the operand is logged the moment one fires. The Cloudflare widget VM
+/// throws one such bare TypeError whose operand has never been observed;
+/// this names it.
+pub fn instrument_guard_sites(html: &str) -> String {
+    if !html.contains("throw new TypeError") {
+        return html.to_string();
+    }
+    let needle = "throw new TypeError";
+    let mut out = String::with_capacity(html.len() + 16384);
+    let mut i = 0usize;
+    while i < html.len() {
+        if html[i..].starts_with(needle) {
+            // Backward window: extract the operand when the guard has the
+            // `if(!X(args))` shape. ALWAYS log the stack; only evaluate the
+            // operand when it is a simple identifier (a literal "-" would be
+            // a syntax error).
+            let start = i.saturating_sub(200);
+            let window = &html[start..i];
+            let mut operand = String::new();
+            let mut fname = String::from("-");
+            let mut args = String::from("-");
+            if let Some(p) = window.rfind("if(!") {
+                let after = &window[p + 4..];
+                if let Some(op_paren) = after.find('(') {
+                    let f2 = &after[..op_paren];
+                    if !f2.is_empty() && f2.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                        if let Some(close) = after[op_paren..].find(')') {
+                            fname = f2.to_string();
+                            args = after[op_paren + 1..op_paren + close].to_string();
+                            let last = args.rsplit(',').next().unwrap_or("").trim();
+                            if !last.is_empty() && last.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                                operand = last.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            // A bare throw inside `if(..)throw new TypeError;else ...` cannot be
+            // wrapped in a block (the trailing `;else` would orphan). Skip those.
+            let tail = html[i + needle.len()..].trim_start();
+            let skip = tail.starts_with(";else") || tail.starts_with("else");
+            let ins = if skip {
+                needle.to_string()
+            } else if operand.is_empty() {
+                "{globalThis.__GL=globalThis.__GL||[];globalThis.__GL.push({fn:0,st:String(new Error().stack).slice(0,700)});throw new TypeError}".to_string()
+            } else {
+                let opn = operand.as_str();
+                let fnm = fname.as_str();
+                format!(
+                    "{{globalThis.__GL=globalThis.__GL||[];globalThis.__GL.push({{fn:1,fname:\"{fnm}\",op:\"{opn}\",tv:typeof {opn},v:String({opn}).slice(0,200),st:String(new Error().stack).slice(0,700)}});throw new TypeError}}"
+                )
+            };
+            out.push_str(&ins);
+            i += needle.len();
+            continue;
+        }
+        let b = html.as_bytes()[i];
+        let ch_len = if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else { 4 };
+        let end = (i + ch_len).min(html.len());
+        out.push_str(&html[i..end]);
+        i = end;
+    }
+    out
+}
+
 /// Fetch and load frame documents through the central NetworkEngine (SSRF, rules, ledger).
 pub async fn load_frames_with_network(
     network: &crate::network::NetworkEngine,
@@ -287,6 +354,19 @@ pub async fn load_frames_with_network(
 
         match network.fetch(req).await {
             Ok(res) => {
+                // TEMPORARY DIAGNOSTIC (env-gated, revert after the trace):
+                // instrument the LIVE widget document's bare type-guards so
+                // the operand that fails `typeof === "function"` is logged at
+                // the throw. Only applies when WR_CF_GUARD_LOG is set.
+                let body_out = if std::env::var("WR_CF_GUARD_LOG").is_ok()
+                    && resolved_url.contains("challenges.cloudflare.com/cdn-cgi/challenge-platform")
+                {
+                    let patched = crate::frames::instrument_guard_sites(&res.body);
+                    let _ = std::fs::write(format!("/tmp/live_widget_doc_{}.html", std::process::id()), &patched);
+                    patched
+                } else {
+                    res.body.clone()
+                };
                 docs.push(FrameDocument {
                     ref_id,
                     parent_ref: seed.parent_ref.clone(),
@@ -296,7 +376,7 @@ pub async fn load_frames_with_network(
                     depth: seed.depth,
                     status: res.status,
                     content_type: res.content_type,
-                    html: res.body,
+                    html: body_out,
                     error: String::new(),
                     origin_url: resolved_url,
                     seed_src: seed.src.clone(),
