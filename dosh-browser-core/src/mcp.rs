@@ -6,7 +6,35 @@ use tokio::sync::Mutex;
 use crate::session::Session;
 use crate::shell::{execute_command, ShellStore};
 
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// The MCP revisions this server implements.
+///
+/// `initialize` ECHOES the client's requested revision when it appears here and
+/// otherwise answers with the newest one supported — exactly what the spec
+/// requires ("if the server does not support the requested version it MUST
+/// respond with the latest version it supports"). A server that answers with a
+/// revision the client does not implement must be disconnected by that client,
+/// so a hardcoded string is not cosmetic: every client newer than 2024-11-05
+/// asked for its own revision, was told 2024-11-05, and dropped the connection
+/// during the handshake — which is why no coding CLI could use this server
+/// while `tools/list` and `tools/call` worked perfectly when driven by hand.
+pub const MCP_PROTOCOL_SUPPORTED: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+
+/// Newest revision implemented. Advertised when the client's request cannot be
+/// honoured, and used when a client omits `protocolVersion` entirely.
+pub const MCP_PROTOCOL_VERSION: &str = MCP_PROTOCOL_SUPPORTED[MCP_PROTOCOL_SUPPORTED.len() - 1];
+
+/// Pick the revision for this connection: the client's own when supported,
+/// otherwise our newest.
+pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(v) => MCP_PROTOCOL_SUPPORTED
+            .iter()
+            .find(|s| **s == v)
+            .copied()
+            .unwrap_or(MCP_PROTOCOL_VERSION),
+        None => MCP_PROTOCOL_VERSION,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
@@ -93,7 +121,7 @@ pub fn get_tools_list() -> Value {
         },
         {
             "name": "browser_shell",
-            "description": "Execute a dosh-browser terminal command.",
+                        "description": "Execute a dosh-browser terminal command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -522,21 +550,68 @@ pub async fn handle_mcp_message(
 ) -> Option<JsonRpcResponse> {
     let id = req.id;
     match req.method.as_str() {
-        "initialize" => Some(JsonRpcResponse {
+        "initialize" => {
+            let requested = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str());
+            let version = negotiate_protocol_version(requested);
+            Some(JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id,
+                result: Some(json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "dosh-browser-core",
+                        "version": "1.0.0"
+                    }
+                })),
+                error: None,
+            })
+        }
+        /* Liveness. Clients send `ping` as a keepalive and treat silence as a
+           dead server, so it must be answered — an empty result is the spec's
+           reply. */
+        "ping" => Some(JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
             id,
-            result: Some(json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "dosh-browser-core",
-                    "version": "1.0.0"
-                }
-            })),
+            result: Some(json!({})),
             error: None,
         }),
+        /* Capability probes. This server advertises only `tools`, but clients
+           ask about the other primitives at startup; answering with an empty
+           list is the spec's "capability not present" answer, while
+           method-not-found (the old behaviour) makes some clients log a
+           startup error and mark the server unhealthy. */
+        "prompts/list" => Some(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(json!({ "prompts": [] })),
+            error: None,
+        }),
+        "resources/list" => Some(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(json!({ "resources": [] })),
+            error: None,
+        }),
+        "resources/templates/list" => Some(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(json!({ "resourceTemplates": [] })),
+            error: None,
+        }),
+        "logging/setLevel" => Some(JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: Some(json!({})),
+            error: None,
+        }),
+        "notifications/cancelled" => None,
         "notifications/initialized" => None,
         "tools/list" => Some(JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
@@ -1063,6 +1138,74 @@ mod tests {
         assert_eq!(r.jsonrpc, "2.0");
         assert_eq!(r.id, Some(json!(1)));
         assert_eq!(r.result.unwrap()["serverInfo"]["name"], "dosh-browser-core");
+    }
+
+    /// The handshake must answer in the CLIENT's revision. Answering with a
+    /// revision the client does not implement is a spec violation that clients
+    /// enforce by disconnecting — the failure that made every CLI unusable.
+    #[tokio::test]
+    async fn test_mcp_initialize_negotiates_protocol_version() {
+        let store = Arc::new(ShellStore::new(None).unwrap());
+        let session = Arc::new(Mutex::new(Session::new(Client::new())));
+
+        for requested in MCP_PROTOCOL_SUPPORTED {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: "initialize".to_string(),
+                params: Some(json!({
+                    "protocolVersion": requested,
+                    "capabilities": {},
+                    "clientInfo": { "name": "probe", "version": "1" }
+                })),
+            };
+            let resp = handle_mcp_message(req, &session, &store).await.unwrap();
+            assert_eq!(
+                resp.result.unwrap()["protocolVersion"], requested,
+                "a supported client revision must be echoed back"
+            );
+        }
+
+        // Unknown revision: answer with the newest supported, never with one
+        // we do not implement.
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "initialize".to_string(),
+            params: Some(json!({ "protocolVersion": "1999-01-01" })),
+        };
+        let resp = handle_mcp_message(req, &session, &store).await.unwrap();
+        assert_eq!(resp.result.unwrap()["protocolVersion"], MCP_PROTOCOL_VERSION);
+    }
+
+    /// Keepalives and capability probes must be answered: silence reads as a
+    /// dead server, and method-not-found makes clients log a startup failure.
+    #[tokio::test]
+    async fn test_mcp_ping_and_empty_capability_lists() {
+        let store = Arc::new(ShellStore::new(None).unwrap());
+        let session = Arc::new(Mutex::new(Session::new(Client::new())));
+
+        for (method, key) in [
+            ("ping", None),
+            ("prompts/list", Some("prompts")),
+            ("resources/list", Some("resources")),
+            ("resources/templates/list", Some("resourceTemplates")),
+        ] {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(9)),
+                method: method.to_string(),
+                params: None,
+            };
+            let resp = handle_mcp_message(req, &session, &store)
+                .await
+                .unwrap_or_else(|| panic!("{} must be answered, not ignored", method));
+            let result = resp.result.unwrap_or_else(|| panic!("{} must not error", method));
+            if let Some(k) = key {
+                assert!(result[k].is_array(), "{} must return an array at {}", method, k);
+                assert_eq!(result[k].as_array().unwrap().len(), 0);
+            }
+        }
     }
 
     #[tokio::test]

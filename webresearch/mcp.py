@@ -15,7 +15,20 @@ from typing import Any
 
 from webresearch.session import Browser, Session
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+# The MCP revisions this server implements. initialize ECHOES the client's
+# requested revision when it is one of these and otherwise answers with the
+# newest supported one, per the spec: a client must disconnect when the
+# server answers with a revision the client does not implement, so a fixed
+# 2024-11-05 broke the handshake for every newer client.
+MCP_PROTOCOL_SUPPORTED = ("2024-11-05", "2025-03-26", "2025-06-18")
+MCP_PROTOCOL_VERSION = MCP_PROTOCOL_SUPPORTED[-1]
+
+
+def negotiate_protocol_version(requested):
+    """The client's own revision when supported, else the newest we implement."""
+    if requested in MCP_PROTOCOL_SUPPORTED:
+        return requested
+    return MCP_PROTOCOL_VERSION
 
 from copy import deepcopy
 
@@ -377,7 +390,9 @@ class McpServer:
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "protocolVersion": negotiate_protocol_version(
+                            params.get("protocolVersion")
+                        ),
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "dosh-browser", "version": "0.3.0"},
                     },
