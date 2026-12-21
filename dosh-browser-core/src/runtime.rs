@@ -1383,7 +1383,25 @@ impl Runtime {
             };
         let res = match res_engine {
             Some(r) if r.status >= 200 && r.status < 300 && !r.body.trim().is_empty() => {
-                Some((r.final_url, r.body))
+                // Never execute a partial script. A truncated bundle is a
+                // SyntaxError, not page behaviour, and the old code evaluated
+                // it anyway — which is why large SPAs sat on their <noscript>
+                // text with no visible error. Report it instead.
+                if r.truncated {
+                    let msg = format!(
+                        "script truncated at {} bytes (cap {}): {}",
+                        r.body.len(),
+                        crate::network::configured_max_body_bytes(),
+                        r.final_url
+                    );
+                    let _ = self.engine.eval(&format!(
+                        "globalThis.__WR_INJECTED_ERRORS = globalThis.__WR_INJECTED_ERRORS || []; globalThis.__WR_INJECTED_ERRORS.push({}); true",
+                        serde_json::to_string(&msg).unwrap_or_default()
+                    ));
+                    None
+                } else {
+                    Some((r.final_url, r.body))
+                }
             }
             _ => std::thread::scope(|s| {
                 s.spawn(|| {
@@ -1395,14 +1413,37 @@ impl Runtime {
                         .timeout(std::time::Duration::from_secs(20))
                         .build()
                         .ok()?;
-                    rt.block_on(fetch::fetch(&fresh_client, &target_url, "GET", None, &rule_headers_json, 4_000_000))
-                        .ok()
+                    rt.block_on(fetch::fetch(
+                        &fresh_client,
+                        &target_url,
+                        "GET",
+                        None,
+                        &rule_headers_json,
+                        crate::network::configured_max_body_bytes(),
+                    ))
+                    .ok()
                 })
                 .join()
                 .ok()
                 .flatten()
             })
-            .map(|r| (r.final_url, r.body)),
+            .and_then(|r| {
+                if r.truncated {
+                    let msg = format!(
+                        "script truncated at {} bytes (cap {}): {}",
+                        r.body.len(),
+                        crate::network::configured_max_body_bytes(),
+                        r.final_url
+                    );
+                    let _ = self.engine.eval(&format!(
+                        "globalThis.__WR_INJECTED_ERRORS = globalThis.__WR_INJECTED_ERRORS || []; globalThis.__WR_INJECTED_ERRORS.push({}); true",
+                        serde_json::to_string(&msg).unwrap_or_default()
+                    ));
+                    None
+                } else {
+                    Some((r.final_url, r.body))
+                }
+            }),
         };
         match res {
             Some(r) if !r.1.trim().is_empty() => {

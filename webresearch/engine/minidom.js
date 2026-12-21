@@ -20021,7 +20021,8 @@ var __hlSubmitPath = function (path) {
     if (!node || typeof node.nodeType !== "number") {
       throw new TypeError("Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'.");
     }
-    if (typeof node.cloneNode === "function") return node.cloneNode(deep !== false);
+    /* spec: deep defaults to FALSE for both importNode and cloneNode */
+    if (typeof node.cloneNode === "function") return node.cloneNode(!!deep);
     /* Fallback for node kinds the clone path does not cover yet: rebuild the
        serialized subtree so the result is a real node of THIS document
        rather than an alias of the original. */
@@ -20037,6 +20038,81 @@ var __hlSubmitPath = function (path) {
       node.parentNode.removeChild(node);
     }
     return node;
+  };
+  Document.prototype.createComment = function (t) {
+    /* Built through the parser so the node is branded like every other node
+       this engine makes; a hand-rolled object would be rejected at insert. */
+    var safe = String(t == null ? "" : t).replace(/--/g, "- -");
+    var frag = hydrate(parseHtmlFragment("<!--" + safe + "-->"));
+    var kids = __kidsOf(frag).slice();
+    return kids[0] || null;
+  };
+  /* cloneNode(deep) — spec: shallow unless deep is true. Absent entirely
+     before this, which broke real libraries at runtime: jQuery's support
+     tests call it, and one Labour portal bundle opened with
+     "TypeError: d.createElement(...).cloneNode is not a function". */
+  Node.prototype.cloneNode = function (deep) {
+    if (!this || typeof this.nodeType !== "number") throw new TypeError("Illegal invocation");
+    var self = this;
+    var deepFlag = !!deep;
+    if (self.nodeType === 3 || self.nodeType === 4) {
+      return global.document.createTextNode(self.nodeValue != null ? self.nodeValue : (self.textContent || ""));
+    }
+    if (self.nodeType === 8) {
+      return global.document.createComment(self.nodeValue != null ? self.nodeValue : (self.textContent || ""));
+    }
+    if (self.nodeType === 11) {
+      var frag = global.document.createDocumentFragment();
+      if (deepFlag) {
+        var fkids = __kidsOf(self).slice();
+        for (var f = 0; f < fkids.length; f++) {
+          try { frag.appendChild(fkids[f].cloneNode(true)); } catch (eF) {}
+        }
+      }
+      return frag;
+    }
+    if (self.nodeType === 9) {
+      var doc = new Document();
+      var dkids = __kidsOf(self).slice();
+      for (var d = 0; d < dkids.length; d++) {
+        try { doc.appendChild(dkids[d].cloneNode(true)); } catch (eD) {}
+      }
+      return doc;
+    }
+    var tag = String(self.nodeName || self.tagName || "div").toLowerCase();
+    var copy = global.document.createElement(tag);
+    /* Attributes: a plain object in this engine, array-like elsewhere. */
+    try {
+      var attrs = self.attributes;
+      if (attrs) {
+        if (typeof attrs.length === "number") {
+          for (var i = 0; i < attrs.length; i++) {
+            var a = attrs[i];
+            if (a && a.name) copy.setAttribute(a.name, a.value);
+          }
+        } else {
+          for (var k in attrs) {
+            if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+            var av = attrs[k];
+            if (av && typeof av === "object" && "name" in av) copy.setAttribute(av.name, av.value);
+            else if (typeof av === "string") copy.setAttribute(k, av);
+          }
+        }
+      }
+    } catch (eAttrs) {}
+    /* IDL state Chrome carries across a clone. */
+    try {
+      if (typeof self.value === "string" && "value" in copy) copy.value = self.value;
+      if (typeof self.checked === "boolean" && "checked" in copy) copy.checked = self.checked;
+      if (typeof self.selected === "boolean" && "selected" in copy) copy.selected = self.selected;
+    } catch (eState) {}
+    if (deepFlag) {
+      var kids = __kidsOf(self).slice();
+      for (var j = 0; j < kids.length; j++) {
+        try { copy.appendChild(kids[j].cloneNode(true)); } catch (eKid) {}
+      }
+    }
+    return copy;
   };
   Node.prototype.getRootNode = function (opts) {
     var composed = !!(opts && opts.composed);

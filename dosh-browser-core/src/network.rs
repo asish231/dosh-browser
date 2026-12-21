@@ -53,6 +53,19 @@ pub struct NetworkConfig {
     pub user_agent: String,
 }
 
+/// Body-size ceiling for a single response.
+///
+/// Real-world bundles routinely exceed 10 MB — the Labour portal's React build
+/// is 12 MB — and a cap that low cut the source off mid-expression, so the
+/// page's own JavaScript never ran and the SPA stayed on its <noscript> text.
+/// Defaults to 64 MB and is configurable so a hermetic test can pin it down.
+pub fn configured_max_body_bytes() -> usize {
+    std::env::var("WR_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(64 * 1024 * 1024)
+}
+
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
@@ -64,7 +77,7 @@ impl Default for NetworkConfig {
             enable_robots: false,
             enable_tracker_blocking: true,
             bot_auth: None,
-            max_bytes: 10 * 1024 * 1024, // 10 MB cap
+            max_bytes: configured_max_body_bytes(),
             user_agent: crate::persona::PERSONA_UA.to_string(),
         }
     }
